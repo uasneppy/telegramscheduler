@@ -6,6 +6,7 @@ import sqlite3
 import json
 import logging
 import os
+import re
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
@@ -85,7 +86,7 @@ def init_database():
         CREATE TABLE IF NOT EXISTS posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
-            file_path TEXT NOT NULL,
+            file_path TEXT,
             description TEXT,
             scheduled_time TIMESTAMP,
             status TEXT DEFAULT 'pending',
@@ -341,11 +342,127 @@ def init_database():
         )
     ''')
 
+    # --- Content (round 3) migrations ---------------------------------------------------
+    # file_id/file_unique_id: the Telegram file a single post's media came from, so it is
+    # sent by id (a file over 20 MB is never downloaded, so it has no local copy; album
+    # items keep theirs in media_bundle_json). buttons_json: link buttons under the post,
+    # [[{"text": ..., "url": ...}, ...], ...]. Text posts have no file at all, so
+    # posts.file_path may be NULL (_migrate_content_nullable_file_path).
+    content_columns = [
+        ('file_id', 'TEXT'),
+        ('file_unique_id', 'TEXT'),
+        ('buttons_json', 'TEXT'),
+    ]
+    for column_name, column_def in content_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    # A post whose file is replaced (bot edit, web board, ...) no longer has that file's id;
+    # a statement that sets a new file_id along with the file keeps it.
+    cursor.execute('''
+        CREATE TRIGGER IF NOT EXISTS posts_forget_replaced_file_id
+        AFTER UPDATE OF file_path ON posts
+        WHEN NEW.file_path IS NOT OLD.file_path
+             AND NEW.file_id IS OLD.file_id
+             AND OLD.file_id IS NOT NULL
+        BEGIN
+            UPDATE posts SET file_id = NULL, file_unique_id = NULL WHERE id = NEW.id;
+        END
+    ''')
+
     _migrate_datetime_formats(cursor)
 
     conn.commit()
+    # Last, so the rebuilt table keeps every column, index and trigger made above
+    _migrate_content_nullable_file_path(conn)
     conn.close()
     logger.info("Database initialized successfully")
+
+
+def _posts_file_path_not_null(conn) -> bool:
+    for column in conn.execute("PRAGMA table_info(posts)").fetchall():
+        if column[1] == 'file_path':
+            return bool(column[3])
+    return False
+
+
+def _migrate_content_nullable_file_path(conn):
+    """Drop NOT NULL from posts.file_path (text posts have no file).
+
+    SQLite can't alter a column's constraint, so the table is rebuilt the way the
+    SQLite docs describe ("Making Other Kinds Of Table Schema Changes"): its own
+    CREATE statement minus the NOT NULL makes a new table with every column in the
+    same order, the rows are copied with their ids, the old table is dropped and the
+    new one renamed, and the indexes, triggers and views that belong to it are made
+    again from their stored SQL. The AUTOINCREMENT counter is kept, so an id is never
+    reused (backups key restored posts by id). One transaction: an error leaves the
+    old table as it was. Runs once: a nullable file_path is left alone.
+    """
+    if not _posts_file_path_not_null(conn):
+        return
+    old_isolation = conn.isolation_level
+    conn.isolation_level = None  # explicit BEGIN/COMMIT below
+    foreign_keys = conn.execute('PRAGMA foreign_keys').fetchone()[0]
+    conn.execute('PRAGMA foreign_keys=OFF')  # can't change inside a transaction
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if not _posts_file_path_not_null(conn):  # another process did it meanwhile
+                conn.execute('ROLLBACK')
+                return
+            table_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()[0]
+            new_sql, changed = re.subn(r'(\bfile_path\s+TEXT)\s+NOT\s+NULL', r'\1', table_sql,
+                                       count=1, flags=re.IGNORECASE)
+            new_sql, named = re.subn(r'^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?posts["`\]]?',
+                                     'CREATE TABLE posts_content_rebuild', new_sql, count=1,
+                                     flags=re.IGNORECASE)
+            if not (changed and named):
+                raise RuntimeError(f"unexpected posts table definition: {table_sql!r}")
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()]
+            # Everything stored SQL that goes with the table: its indexes and triggers
+            # (dropped with it) and any view or other table's trigger that names it
+            # (dropped here, so the rename doesn't trip over a reference to a missing table)
+            dependents = [
+                (kind, name, sql, table)
+                for kind, name, table, sql in conn.execute(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                    "WHERE type IN ('index', 'trigger', 'view') AND sql IS NOT NULL").fetchall()
+                if table == 'posts' or (kind != 'index' and re.search(r'\bposts\b', sql, re.IGNORECASE))
+            ]
+            sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'posts'").fetchone()
+
+            for kind, name, _sql, table in dependents:
+                if table != 'posts':
+                    conn.execute(f'DROP {kind.upper()} "{name}"')
+            conn.execute(new_sql)
+            column_list = ', '.join(f'"{name}"' for name in columns)
+            conn.execute(f'INSERT INTO posts_content_rebuild ({column_list}) SELECT {column_list} FROM posts')
+            conn.execute('DROP TABLE posts')
+            conn.execute('ALTER TABLE posts_content_rebuild RENAME TO posts')
+            for _kind, _name, sql, _table in dependents:
+                conn.execute(sql)
+            if sequence is not None:
+                updated = conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'posts'",
+                                       (sequence[0],)).rowcount
+                if not updated:
+                    conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('posts', ?)", (sequence[0],))
+            if _posts_file_path_not_null(conn):
+                raise RuntimeError("file_path is still NOT NULL after the rebuild")
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        # Rows were copied as they were, so this only reports what was already there
+        violations = conn.execute('PRAGMA foreign_key_check(posts)').fetchall()
+        if violations:
+            logger.warning(f"posts has {len(violations)} row(s) pointing at a missing batch (kept as they were)")
+        logger.info("Rebuilt the posts table: file_path may now be empty (text posts)")
+    finally:
+        conn.execute(f'PRAGMA foreign_keys={"ON" if foreign_keys else "OFF"}')
+        conn.isolation_level = old_isolation
 
 
 def _migrate_publisher_round2(cursor):
@@ -426,12 +543,18 @@ class Database:
         return conn
     
     @staticmethod
-    def add_post(user_id: int, file_path: str, media_type: str = 'photo', description: Optional[str] = None, 
+    def add_post(user_id: int, file_path: Optional[str], media_type: str = 'photo', description: Optional[str] = None,
                  scheduled_time: Optional[datetime] = None, mode: int = 1, channel_id: Optional[str] = None,
                  is_recurring: bool = False, recurring_interval_hours: Optional[int] = None,
                  recurring_end_date: Optional[datetime] = None, recurring_count: Optional[int] = None,
-                 media_bundle_json: Optional[str] = None, caption_entities: Optional[str] = None) -> int:
-        """Add a new post to the database"""
+                 media_bundle_json: Optional[str] = None, caption_entities: Optional[str] = None,
+                 file_id: Optional[str] = None, file_unique_id: Optional[str] = None,
+                 buttons_json: Optional[str] = None) -> int:
+        """Add a new post to the database.
+
+        file_path is None for a text post (media_type 'text', the text in description)
+        and for a file kept only as a Telegram file_id (too big for the bot to download).
+        """
         
         # SECURITY CHECK: Verify user owns the channel before creating the post
         if channel_id and not Database.user_has_channel(user_id, channel_id):
@@ -445,11 +568,11 @@ class Database:
         cursor.execute('''
             INSERT INTO posts (user_id, file_path, media_type, description, scheduled_time, mode, channel_id,
                              is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, 
-                             media_bundle_json, caption_entities)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             media_bundle_json, caption_entities, file_id, file_unique_id, buttons_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (user_id, file_path, media_type, description, serialize_dt(scheduled_time), mode, channel_id,
               is_recurring, recurring_interval_hours, serialize_dt(recurring_end_date), recurring_count,
-              media_bundle_json, caption_entities))
+              media_bundle_json, caption_entities, file_id, file_unique_id, buttons_json))
         
         post_id = cursor.lastrowid
         conn.commit()
@@ -489,7 +612,8 @@ class Database:
             SELECT id, user_id, file_path, media_type, description, scheduled_time, mode,
                    channel_id, is_recurring, recurring_interval_hours, recurring_end_date,
                    recurring_count, media_bundle_json, status, created_at, posted_at,
-                   batch_id, retry_count, last_retry_at, failure_reason, cleanup_date, caption_entities
+                   batch_id, retry_count, last_retry_at, failure_reason, cleanup_date, caption_entities,
+                   file_id, file_unique_id, buttons_json
             FROM posts
             WHERE id = ?
         ''', (post_id,))
@@ -522,7 +646,10 @@ class Database:
             'last_retry_at': Database._parse_datetime(row[18]),
             'failure_reason': row[19],
             'cleanup_date': Database._parse_datetime(row[20]),
-            'caption_entities': row[21]
+            'caption_entities': row[21],
+            'file_id': row[22],
+            'file_unique_id': row[23],
+            'buttons_json': row[24],
         }
 
     @staticmethod
@@ -550,7 +677,8 @@ class Database:
         
         cursor.execute(f'''
             SELECT id, user_id, file_path, media_type, description, scheduled_time, mode, channel_id,
-                   is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, recurring_posted_count, media_bundle_json
+                   is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, recurring_posted_count, media_bundle_json,
+                   file_id, buttons_json
             FROM posts
             WHERE {where_clause}
             ORDER BY scheduled_time ASC, COALESCE(sort_key, id) ASC
@@ -572,7 +700,9 @@ class Database:
                 'recurring_end_date': datetime.fromisoformat(row[10]) if row[10] else None,
                 'recurring_count': row[11],
                 'recurring_posted_count': row[12] or 0,
-                'media_bundle_json': row[13]
+                'media_bundle_json': row[13],
+                'file_id': row[14],
+                'buttons_json': row[15],
             })
         
         conn.close()
@@ -3001,6 +3131,8 @@ class Database:
         'file_path', 'media_type', 'description', 'caption_entities', 'media_bundle_json',
         'scheduled_time', 'mode', 'channel_id', 'is_recurring', 'recurring_interval_hours',
         'recurring_end_date', 'recurring_count', 'recurring_posted_count', 'batch_id', 'sort_key',
+        # content (round 3)
+        'file_id', 'file_unique_id', 'buttons_json',
     )
 
     # A post in one of these states is "in the schedule": restoring it again would duplicate it
@@ -3231,13 +3363,15 @@ class Database:
                 result['albums_first_file_only'] += 1
 
         file_path, all_found = Database._locate_backup_file(file_path)
+        if media_type == 'text' or entry.get('file_id'):
+            all_found = True  # a text post has no file; a file id is sent without one
         if bundle_json:
             items = json.loads(bundle_json) if isinstance(bundle_json, str) else bundle_json
             if not isinstance(items, list) or not items:
                 raise ValueError("unreadable album")
             for item in items:
                 item['file_path'], found = Database._locate_backup_file(item.get('file_path'))
-                all_found = all_found and found
+                all_found = all_found and (found or bool(item.get('file_id')))
             bundle_json = json.dumps(items)
         if isinstance(caption_entities, (list, dict)):
             caption_entities = json.dumps(caption_entities)
