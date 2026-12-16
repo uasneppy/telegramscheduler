@@ -678,6 +678,24 @@ class Database:
         return key is not None and key in Database.media_paths_in_use(exclude_post_id=exclude_post_id)
 
     @staticmethod
+    def _delete_unused_media(rows, in_use: set) -> int:
+        """Remove the media files of deleted post rows, except those in `in_use`.
+
+        rows are (file_path, media_bundle_json) of rows that are gone; in_use is
+        media_paths_in_use() read after they were deleted, so a file another row
+        still references (shared after a backup restore) is kept. Returns how
+        many files were removed.
+        """
+        from .utils import delete_media_file
+        to_delete = {}  # real path -> path on disk, so a shared file is tried once
+        for file_path, bundle_json in rows:
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is not None and key not in in_use:
+                    to_delete.setdefault(key, Database._media_path_on_disk(path))
+        return sum(1 for path in to_delete.values() if delete_media_file(path))
+
+    @staticmethod
     def purge_deleted_posts() -> int:
         """Hard-delete soft-deleted posts and the media files no other post uses."""
         from .utils import delete_media_file
@@ -1307,8 +1325,6 @@ class Database:
         can never leave rows pointing at missing files. Album bundle files are
         removed as well.
         """
-        from .utils import delete_media_file
-
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -1330,20 +1346,13 @@ class Database:
         count = len(rows)
 
         cursor.execute(f'DELETE FROM posts WHERE {where_clause}', params)
+        # Read in the same transaction: files other rows still use are kept
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
 
         # Now that the rows are gone, remove the files (including album bundles)
-        for _post_id, file_path, bundle_json in rows:
-            if file_path:
-                delete_media_file(file_path)
-            if bundle_json:
-                try:
-                    for item in json.loads(bundle_json):
-                        if item.get('file_path'):
-                            delete_media_file(item['file_path'])
-                except (ValueError, TypeError):
-                    pass
+        Database._delete_unused_media([(file_path, bundle_json) for _id, file_path, bundle_json in rows], in_use)
 
         kind = "scheduled" if scheduled else "unscheduled"
         filter_info = [f"mode {mode}"] if mode else []
@@ -1377,8 +1386,6 @@ class Database:
     @staticmethod
     def delete_scheduled_post(user_id: int, post_id: int) -> bool:
         """Delete a single scheduled post for a user"""
-        from .utils import delete_media_file
-
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -1397,26 +1404,13 @@ class Database:
 
         file_path, media_bundle_json = row
 
-        file_paths = set()
-        if file_path:
-            file_paths.add(file_path)
-
-        if media_bundle_json:
-            try:
-                bundle = json.loads(media_bundle_json)
-                for item in bundle:
-                    bundle_path = item.get('file_path') if isinstance(item, dict) else None
-                    if bundle_path:
-                        file_paths.add(bundle_path)
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to decode media bundle for post {post_id}: {e}")
-
-        for path in file_paths:
-            delete_media_file(path)
-
+        # Rows go first, files after: a failure never leaves a row pointing at nothing,
+        # and a file another post still uses is kept
         cursor.execute('DELETE FROM posts WHERE id = ? AND user_id = ?', (post_id, user_id))
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
+        Database._delete_unused_media([(file_path, media_bundle_json)], in_use)
 
         logger.info(f"Deleted scheduled post {post_id} for user {user_id}")
         return True
@@ -2736,7 +2730,6 @@ class Database:
     @staticmethod
     def delete_batch(batch_id: int, user_id: int) -> bool:
         """Delete a batch and all its posts (only if owned by user_id)"""
-        from .utils import delete_media_file
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -2747,17 +2740,13 @@ class Database:
             logger.warning(f"User {user_id} attempted to delete batch {batch_id} they don't own")
             return False
 
-        # Get file paths of posts in the batch
+        # Media of the batch's pending posts (published ones are left to the media cleanup)
         cursor.execute('''
-            SELECT file_path FROM posts
+            SELECT file_path, media_bundle_json FROM posts
             WHERE batch_id = ? AND user_id = ? AND status = 'pending'
         ''', (batch_id, user_id))
 
-        file_paths = [row[0] for row in cursor.fetchall()]
-
-        # Delete the physical files
-        for file_path in file_paths:
-            delete_media_file(file_path)
+        rows = cursor.fetchall()
 
         # Delete posts in the batch
         cursor.execute('DELETE FROM posts WHERE batch_id = ? AND user_id = ?', (batch_id, user_id))
@@ -2766,8 +2755,12 @@ class Database:
         cursor.execute('DELETE FROM post_batches WHERE id = ? AND user_id = ?', (batch_id, user_id))
         
         success = cursor.rowcount > 0
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
+
+        # Files go after the rows, and only those no other post uses
+        Database._delete_unused_media(rows, in_use)
         
         if success:
             logger.info(f"Deleted batch {batch_id}")

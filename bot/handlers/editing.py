@@ -316,28 +316,22 @@ async def delete_post_from_preview(post_id: int, user_id: int):
     cursor = conn.cursor()
     
     cursor.execute('''
-        SELECT file_path FROM posts 
+        SELECT file_path, media_bundle_json FROM posts 
         WHERE id = ? AND user_id = ?
     ''', (post_id, user_id))
     
     row = cursor.fetchone()
     
     if row:
-        file_path = row[0]
-        
         # Delete the post from database
         cursor.execute('DELETE FROM posts WHERE id = ? AND user_id = ?', (post_id, user_id))
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
-        
-        # Try to delete the file
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-                logger.info(f"Deleted media file: {file_path}")
-        except Exception as e:
-            logger.error(f"Error deleting file {file_path}: {e}")
     
     conn.close()
+    if row:
+        # Its files, unless another post still uses them
+        Database._delete_unused_media([row], in_use)
     return row is not None
 
 async def handle_preview_navigation(query, user, post_index: int):
@@ -1661,14 +1655,9 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
                     except:
                         pass  # Job might not exist
             
-            # Delete media file
-            file_path = post.get('file_path')
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except:
-                    pass
-            
+            # The row is only marked deleted: its media file stays until the daily
+            # purge, which also keeps files that another post still uses
+
             await query.answer("Post deleted successfully!", show_alert=True)
             
             # Update session and navigate

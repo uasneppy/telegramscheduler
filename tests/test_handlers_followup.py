@@ -227,6 +227,127 @@ def test_bulk_edit_heading_with_markdown_channel_name():
     assert _mode(user) == BotStates.WAITING_BULK_EDIT_INPUT
 
 
+# --- 8. deleting a post keeps media files another post still uses ------------------------------
+
+def _shared_pair(user, scheduled_a=None, scheduled_b=None, **b_cols):
+    Database.add_user_channel(user.id, CH, "One")
+    Database.add_user_channel(user.id, CH2, "Two")
+    shared = _file("shared.jpg")
+    a = Database.add_post(user.id, shared, mode=1, channel_id=CH, scheduled_time=scheduled_a)
+    b = Database.add_post(user.id, shared, mode=1, channel_id=CH2, scheduled_time=scheduled_b, **b_cols)
+    return shared, a, b
+
+
+def test_clearing_a_queue_keeps_a_file_another_post_uses():
+    user = FakeUser()
+    shared, a, b = _shared_pair(user)
+    own = _file("own.jpg")
+    Database.add_post(user.id, own, mode=1, channel_id=CH)
+
+    assert Database.clear_queued_posts(user.id, channel_id=CH) == 2
+
+    assert os.path.exists(shared)
+    assert not os.path.exists(own)
+    assert Database.get_post_by_id(b)['status'] == 'pending'
+
+
+def test_clearing_scheduled_posts_keeps_a_shared_album_file():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "One")
+    Database.add_user_channel(user.id, CH2, "Two")
+    shared = _file("item.jpg")
+    bundle = json.dumps([{'file_path': shared, 'media_type': 'photo'}])
+    Database.add_post(user.id, shared, media_type='album', mode=2, channel_id=CH,
+                      scheduled_time=_later(), media_bundle_json=bundle)
+    Database.add_post(user.id, shared, media_type='album', mode=2, channel_id=CH2,
+                      media_bundle_json=bundle)
+
+    assert Database.clear_scheduled_posts(user.id) == 1
+    assert os.path.exists(shared)
+
+
+def test_deleting_one_scheduled_post_keeps_a_shared_file():
+    user = FakeUser()
+    shared, a, b = _shared_pair(user, scheduled_a=_later(), scheduled_b=_later(4))
+
+    assert Database.delete_scheduled_post(user.id, a) is True
+
+    assert Database.get_post_by_id(a) is None
+    assert os.path.exists(shared)
+    # The last user of the file takes it with it
+    assert Database.delete_scheduled_post(user.id, b) is True
+    assert not os.path.exists(shared)
+
+
+def test_deleting_a_batch_keeps_a_shared_file():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "One")
+    shared = _file("shared.jpg")
+    batch_id = Database.create_batch(user.id, "B", CH)
+    Database.add_post_to_batch(user.id, shared, batch_id, mode=1)
+    other = Database.add_post(user.id, shared, mode=1, channel_id=CH)
+
+    assert Database.delete_batch(batch_id, user.id) is True
+
+    assert os.path.exists(shared)
+    assert Database.get_post_by_id(other)['status'] == 'pending'
+
+
+def test_preview_delete_keeps_a_shared_file():
+    user = FakeUser()
+    shared, a, b = _shared_pair(user, scheduled_a=_later())
+
+    query = run(press(user, f"delete_post_{a}"))
+
+    assert "Post Deleted" in query.last_text()
+    assert os.path.exists(shared)
+
+
+def test_deleting_a_recurring_post_leaves_its_file_for_the_purge():
+    """The bot's deletes are soft: the row stays until the daily purge, which removes the file."""
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "One")
+    path = _file("rec.jpg")
+    post_id = Database.add_post(user.id, path, mode=3, channel_id=CH, scheduled_time=_later(),
+                                is_recurring=True, recurring_interval_hours=24)
+
+    run(press(user, f"recur_confirmdel_{post_id}", FakeContext(scheduler=RecordingScheduler())))
+
+    assert Database.get_post_by_id(post_id)['status'] == 'deleted'
+    assert os.path.exists(path)
+    Database.purge_deleted_posts()
+    assert not os.path.exists(path)
+
+
+def test_deleting_from_edit_posts_keeps_a_shared_file():
+    user = FakeUser()
+    shared, a, b = _shared_pair(user, scheduled_a=_later())
+
+    run(press(user, f"editposts_confirmdelete_{a}", FakeContext(scheduler=RecordingScheduler())))
+
+    assert Database.get_post_by_id(a)['status'] == 'deleted'
+    Database.purge_deleted_posts()
+    assert os.path.exists(shared)
+
+
+def test_cleanup_of_old_published_media_keeps_a_file_a_pending_post_uses():
+    from bot.utils import cleanup_old_media_files
+    user = FakeUser()
+    shared, a, b = _shared_pair(user, scheduled_b=_later())
+    own = _file("own.jpg")
+    c = Database.add_post(user.id, own, mode=1, channel_id=CH)
+    old = serialize_dt(get_current_kyiv_time() - timedelta(days=10))
+    conn = Database.get_connection()
+    conn.execute("UPDATE posts SET status = 'posted', posted_at = ? WHERE id IN (?, ?)", (old, a, c))
+    conn.commit()
+    conn.close()
+
+    cleanup_old_media_files()
+
+    assert os.path.exists(shared)
+    assert not os.path.exists(own)
+
+
 # --- 13. the unreachable recur_* setup chain is gone --------------------------------------------
 
 def test_no_unreachable_recur_setup_chain():

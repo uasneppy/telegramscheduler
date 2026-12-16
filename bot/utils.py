@@ -76,13 +76,24 @@ def cleanup_old_media_files():
     cleaned_count = 0
     now_iso = serialize_dt(current_time)
 
+    # Files that a post not yet published (or a deleted one that can be restored)
+    # still uses stay: rows can share a file after a backup restore
+    cursor.execute("SELECT file_path, media_bundle_json FROM posts WHERE status != 'posted'")
+    still_needed = {
+        Database._media_path_key(path)
+        for row in cursor.fetchall()
+        for path in Database._post_media_paths(*row)
+    }
+
     for post_id, file_path, user_id, media_type, posted_at in cleanup_candidates:
         try:
             # Resolve legacy relative paths against DATA_DIR (same rule as the scheduler)
             actual_path = file_path if os.path.isabs(file_path) else os.path.join(DATA_DIR, file_path)
 
             # Delete the file; a missing file also counts as handled
-            if os.path.exists(actual_path):
+            if Database._media_path_key(file_path) in still_needed:
+                logger.info(f"Kept media file {actual_path}: another post still uses it")
+            elif os.path.exists(actual_path):
                 os.remove(actual_path)
                 logger.info(f"Cleaned up media file: {actual_path}")
                 cleaned_count += 1

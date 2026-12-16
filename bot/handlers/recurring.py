@@ -1723,8 +1723,6 @@ async def handle_recurring_confirm_delete(query, user, post_id: int, context=Non
             await query.answer("Post not found")
             return
         
-        file_path = post.get('file_path')
-        
         if context and context.application.bot_data.get('scheduler'):
             try:
                 scheduler = context.application.bot_data['scheduler']
@@ -1735,12 +1733,8 @@ async def handle_recurring_confirm_delete(query, user, post_id: int, context=Non
         success = Database.delete_post(post_id, user.id)
         
         if success:
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except:
-                    pass
-            
+            # The row is only marked deleted: its media file stays until the daily
+            # purge, which also keeps files that another post still uses
             await query.answer("Recurring post deleted!")
             await show_recurring_posts_menu(query, user)
         else:
