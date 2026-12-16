@@ -1143,13 +1143,10 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def handle_bulk_edit_callback(query, user, data):
     """Handle bulk edit callback queries"""
-    try:
-        logger.info(f"Processing bulk edit callback: {data} for user {user.id}")
-        await query.answer()
-    except Exception as e:
-        logger.error(f"Error answering callback query: {e}")
-        pass  # Query might already be answered
-        
+    # Not answered here: the mode pickers answer with a "no posts" alert, and a
+    # query takes only one answer. The dispatcher answers when nothing else did.
+    logger.info(f"Processing bulk edit callback: {data} for user {user.id}")
+
     if data == "bulkedit_all":
         # Redistribute all scheduled posts
         posts = Database.get_scheduled_posts_for_channel(user.id)
@@ -1291,8 +1288,9 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     # Get current scheduling config as default
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
     
+    # Legacy Markdown has no escapes inside bold, so the (escaped) name stays outside it
     message = f"""
-⏰ *Bulk Edit: {escape_markdown(scope_name)}*
+⏰ *Bulk Edit:* {escape_markdown(scope_name)}
 
 *📊 Posts to redistribute:* {len(posts)}
 

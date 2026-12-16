@@ -1047,7 +1047,7 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
         )
 
 
-async def handle_recurring_start_time_input(update: Update, user, text: str, session_data: dict):
+async def handle_recurring_start_time_input(update: Update, user, text: str, session_data: dict, context=None):
     """Handle custom start time input for recurring posts"""
     from datetime import datetime
     
@@ -1078,7 +1078,7 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
             return True
         
         # Finalize the recurring post
-        await finalize_recurring_post_from_message(update, user, session_data, start_time)
+        await finalize_recurring_post_from_message(update, user, session_data, start_time, context)
         return True
         
     except ValueError as e:
@@ -1113,6 +1113,24 @@ def _make_post_recurring(user, post_id, interval_hours, recurring_count, recurri
         conn.close()
 
 
+def _arm_recurring_job(context, post_id, first_post_time):
+    """Give the running scheduler the post's first run now.
+
+    Without it the post waits for the 5-minute monitor, and a start sooner than
+    that is already overdue when the monitor finds it.
+    """
+    scheduler = get_shared_scheduler(context)
+    if scheduler is None:
+        logger.error(f"Shared scheduler unavailable - recurring post {post_id} waits for the monitor")
+        return
+    try:
+        scheduler._schedule_single_post(post_id, first_post_time)
+        logger.info(f"Scheduled recurring post {post_id} via shared scheduler")
+    except Exception as e:
+        # The time is saved; the monitor registers a missing job
+        logger.warning(f"Could not arm recurring post {post_id}: {e}")
+
+
 async def finalize_recurring_post(query, user, session_data: dict, recurring_config: dict, first_post_time, context=None):
     """Finalize and create the recurring post"""
     from datetime import datetime
@@ -1132,11 +1150,7 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
                 raise ValueError(f"post {post_id} is not a pending post of user {user.id}")
             Database.update_user_session(user.id, BotStates.IDLE)
             
-            # Schedule via shared scheduler
-            if context and 'scheduler' in context.application.bot_data:
-                scheduler = context.application.bot_data['scheduler']
-                scheduler._schedule_single_post(post_id, first_post_time)
-                logger.info(f"Scheduled recurring post {post_id} via shared scheduler")
+            _arm_recurring_job(context, post_id, first_post_time)
             
             interval_text = f"{interval_hours} hours"
             if interval_hours == 24:
@@ -1261,7 +1275,8 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
     Database.update_user_session(user.id, BotStates.IDLE)
 
 
-async def finalize_recurring_post_from_message(update: Update, user, session_data: dict, first_post_time):
+async def finalize_recurring_post_from_message(update: Update, user, session_data: dict, first_post_time,
+                                               context=None):
     """Finalize recurring post creation from text message (custom start time)"""
     from datetime import datetime
     
@@ -1282,6 +1297,7 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
                                         recurring_end_date, first_post_time):
                 raise ValueError(f"post {post_id} is not a pending post of user {user.id}")
             Database.update_user_session(user.id, BotStates.IDLE)
+            _arm_recurring_job(context, post_id, first_post_time)
             
             interval_text = f"{interval_hours} hours"
             if interval_hours == 24:

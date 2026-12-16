@@ -58,6 +58,13 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
         # Stops the button's loading spinner if the handler gave no toast of its own
         await query.answer()
 
+def _leave_current_step(user):
+    """Reset the session to idle, as /cancel does: uploads the step never saved as a post are removed."""
+    _mode, session_data = Database.get_user_session(user.id)
+    Database.update_user_session(user.id, BotStates.IDLE)
+    discard_session_uploads(session_data)
+
+
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
     if data in ("schedule_current", "schedule_select_channel"):
@@ -106,12 +113,12 @@ async def _dispatch_callback(query, user, data, context):
         )
     elif data == "cancel":
         # Generic cancel button used by several menus
-        Database.update_user_session(user.id, BotStates.IDLE)
+        _leave_current_step(user)
         await show_main_menu(query, user)
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
         await handle_channel_callback(query, user, data)
-    elif data.startswith("select_channel_") or data.startswith("remove_channel_"):
+    elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
         await handle_reset_callback(query, user)
@@ -119,7 +126,7 @@ async def _dispatch_callback(query, user, data, context):
         await handle_main_menu_callback(query, user, data)
     elif data == "back_to_main":
         # Reset user state when going back to main menu
-        Database.update_user_session(user.id, BotStates.IDLE)
+        _leave_current_step(user)
         await show_main_menu(query, user)
     elif data.startswith("help_"):
         await handle_help_callback(query, user, data)

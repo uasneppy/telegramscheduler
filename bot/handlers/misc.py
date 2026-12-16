@@ -60,7 +60,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif mode == "waiting_recurring_date":
         await handle_recurring_date_input(update, user, text, session_data)
     elif mode == "waiting_recurring_start_time":
-        handled = await handle_recurring_start_time_input(update, user, text, session_data)
+        handled = await handle_recurring_start_time_input(update, user, text, session_data, context)
         if handled:
             return
     elif mode == 'RECURRING_EDIT_CAPTION':
@@ -72,7 +72,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         if handled:
             return
     elif mode == BotStates.WAITING_BULK_EDIT_INPUT:
-        await handle_bulk_edit_input(update, user, text, session_data)
+        await handle_bulk_edit_input(update, user, text, session_data, context)
     elif mode == "waiting_backup_name":
         await handle_backup_name_input(update, user, text)
     elif mode == "awaiting_reschedule_settings":
@@ -605,6 +605,11 @@ async def handle_retry_callback(query, user, data):
             parse_mode='Markdown'
         )
         
+    elif data == "retry_back":
+        # Back from the channel list to the failed-posts menu
+        message, reply_markup = build_retry_menu(user)
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+
     elif data.startswith("retry_channel_"):
         channel_id = data.replace("retry_channel_", "")
         
@@ -703,12 +708,9 @@ Choose which type of posts you want to redistribute:
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
 async def handle_mode_selection(query, user, mode):
-    """Handle selection of posts by mode - show channel options for this mode"""  
-    try:
-        await query.answer()
-    except Exception:
-        pass
-        
+    """Handle selection of posts by mode - show channel options for this mode"""
+    # No early query.answer(): a query takes one answer, and the "no posts"
+    # alert below must be it. The dispatcher answers when nothing else did.
     posts = Database.get_scheduled_posts_for_channel(user.id)
     channels = Database.get_user_channels(user.id)
     
