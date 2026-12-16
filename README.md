@@ -6,7 +6,7 @@
 
 [![CI](https://github.com/uasneppy/telegramscheduler/actions/workflows/ci.yml/badge.svg)](https://github.com/uasneppy/telegramscheduler/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)
-![python-telegram-bot](https://img.shields.io/badge/python--telegram--bot-20.8-26A5E4?logo=telegram&logoColor=white)
+![python-telegram-bot](https://img.shields.io/badge/python--telegram--bot-22.8-26A5E4?logo=telegram&logoColor=white)
 ![APScheduler](https://img.shields.io/badge/APScheduler-3.11-0A7BBB)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-compose-2496ED?logo=docker&logoColor=white)
@@ -113,7 +113,7 @@ flowchart LR
 2. **Conversation state.** Multi-step flows (uploading, typing a date, naming a batch …) are tracked per user in the `user_sessions` table, so a restart doesn't lose your place.
 3. **Upload.** Media is downloaded to `DATA_DIR/uploads/` and recorded as a *queued* post: `pending`, with no time yet.
 4. **Schedule.** Assigning times stores them in the database (Kyiv-time ISO strings) and creates one APScheduler `DateTrigger` job per post.
-5. **Publish.** When a job fires, the post is claimed (`pending → sending`). The bot re-checks that you still own the channel, appends the channel signature (only if the caption stays within 1024 characters), sends the media, and marks the post `posted`. Recurring posts are re-armed instead.
+5. **Publish.** When a job fires, the post is claimed (`pending → sending`), unless it was moved to another time since the job was set, in which case its new job sends it. The bot re-checks that you still own the channel, appends the channel signature (only if the caption stays within 1024 characters), sends the media, and marks the post `posted`. Recurring posts are re-armed instead.
 6. **Housekeeping.** The 5-minute monitor rescues stuck or overdue posts. The 03:00 job deletes published media older than 7 days and purges deleted posts.
 
 ### Post lifecycle
@@ -145,10 +145,11 @@ stateDiagram-v2
 <details>
 <summary><b>Publishing and retry rules</b></summary>
 
-- Each send makes up to **3 retries**.
+- Each send makes up to **3 retries**, but only when a second send cannot duplicate the post.
   - Rate limits wait the `retry after` value Telegram returns, plus 1 s.
-  - Network errors wait 10 s, and unrecognized Telegram errors wait 5 s.
-  - Non-Telegram exceptions back off 2 → 4 → 8 s.
+  - Network errors that happen before the request reaches Telegram (no connection, connection pool full) wait 10 s, and unrecognized Telegram errors wait 5 s.
+  - **A send whose outcome is unknown is never repeated.** When an upload times out or the connection breaks mid-request, the post may already be in the channel, so it is marked `failed` with "may already be in the channel - check, then press Retry". Check the channel before you press **Retry**.
+  - Errors before the send (e.g. reading the post) back off 2 → 4 → 8 s. Nothing after a successful send can trigger another send.
 - **Permanent errors fail at once**, with a diagnosis sent to you: bot blocked or not an admin (`Forbidden`), `chat not found`, file too large, bad request or invalid caption.
 - Jobs that fire late still run within a **1-hour misfire grace period**.
 - **At startup**, posts that came due while the bot was down are sent about 15 s after launch, 3 s apart.
@@ -165,7 +166,7 @@ stateDiagram-v2
 | Layer | Technology |
 |---|---|
 | Language | Python 3.11 (Docker image `python:3.11-slim`; `requires-python >= 3.11`) |
-| Telegram | [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 20.8 (async, long polling, HTTPX with 50-connection pool and 5-minute read/write timeouts) |
+| Telegram | [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 22.8 (async, long polling, HTTPX with 50-connection pool and 5-minute read/write timeouts; different users' updates run concurrently, each user's in order) |
 | Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kiev` |
 | Storage | SQLite (stdlib `sqlite3`, WAL mode, foreign keys on) and media files on local disk |
 | Web board | Optional. [aiohttp](https://github.com/aio-libs/aiohttp) 3.x server inside the bot process, [Pillow](https://github.com/python-pillow/Pillow) for thumbnails, plain JavaScript and CSS with no build step |
@@ -174,7 +175,7 @@ stateDiagram-v2
 | Deployment | Docker and Docker Compose, or plain `python main.py` |
 
 > [!NOTE]
-> The Docker image, CI and `uv.lock` all use **python-telegram-bot 20.8**. `requirements.txt` currently pins `python-telegram-bot==22.3` (plus `aiofiles`, which the code never imports). The commands below install the 20.8 stack that CI tests.
+> `requirements.txt` is the one pinned dependency list: the Docker image, CI and the commands below install it, and `pyproject.toml` / `uv.lock` carry the same versions.
 
 ## 🚀 Getting started
 
@@ -212,8 +213,7 @@ The database and uploaded media persist in `./data` on the host, which is mounte
 git clone https://github.com/uasneppy/telegramscheduler.git
 cd telegramscheduler
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install "python-telegram-bot==20.8" "apscheduler>=3.11.0" "pytz>=2025.2" "tzdata>=2025.2" \
-            "pillow>=11.3.0" "aiohttp>=3.10,<4"
+pip install -r requirements.txt
 
 export BOT_TOKEN="123456789:AA...your-token..."
 export ALLOWED_USER_IDS="123456789"
@@ -225,7 +225,7 @@ python main.py
 > The bot does **not** read `.env` by itself. That file is only for Docker Compose. To reuse it for a native run, load it into your shell first: `set -a; source .env; set +a`.
 
 > [!NOTE]
-> `aiohttp` and `pillow` are used only by the optional [web board](#-web-board): `aiohttp` for its web server and `pillow` for its thumbnails. A bot that leaves `WEB_BASE_URL` unset never imports them and starts without them. Install them before you turn the board on. The Docker image already contains both.
+> `aiohttp` and `pillow` are used only by the optional [web board](#-web-board): `aiohttp` for its web server and `pillow` for its thumbnails. A bot that leaves `WEB_BASE_URL` unset never imports them and starts without them. `requirements.txt` installs both; leave them out of a bot-only install if you like. The Docker image contains both.
 
 ### 4. Connect your first channel
 
@@ -368,7 +368,7 @@ These open from **Schedule now**, `/schedule`, or the end of guided captioning.
 3. Choose the interval: **Daily**, **Every 3 Days**, **Weekly** or **Custom** (1–168 h).
 4. Choose the end condition: **after X posts** (1–1000), **on a date** (e.g. `2026-12-31 18:00`) or **never**.
 5. Choose when the first post goes out: **in 1 minute**, **in 1 hour**, **today 18:00**, **tomorrow 10:00**, or a custom `YYYY-MM-DD HH:MM`.
-6. After each publication, the next run is scheduled *interval* hours later. Edit or stop it under **♻️ Manage recurring**.
+6. After each publication, the next run is scheduled *interval* hours after the previous scheduled time, on the Kyiv clock: a daily 10:00 post stays at 10:00 across DST changes, and a late send does not shift the following runs. Edit or stop it under **♻️ Manage recurring**.
 
 </details>
 
@@ -581,8 +581,8 @@ telegramscheduler/
 ├── docker-compose.yml        # Single "bot" service, ./data mounted at /data
 ├── docker-compose.web.yml    # Optional override: publishes the web board's port on 127.0.0.1 only
 ├── .env.example              # Template for docker compose
-├── pyproject.toml, uv.lock   # Project metadata and locked dependencies (python-telegram-bot 20.8)
-├── requirements.txt          # Alternative pin list (see the note under Tech stack)
+├── pyproject.toml, uv.lock   # Project metadata and the fully locked dependency tree (same pins)
+├── requirements.txt          # Pinned dependencies used by the Dockerfile, CI and native installs
 └── replit.md                 # Legacy Replit notes and changelog (historical)
 ```
 
@@ -592,10 +592,10 @@ Run the same steps as CI:
 
 ```bash
 python3.11 -m venv .venv && source .venv/bin/activate
-pip install "python-telegram-bot==20.8" "apscheduler>=3.11.0" "pytz>=2025.2" "pillow>=11.3.0" "aiohttp>=3.10,<4" pytest
+pip install -r requirements.txt pytest
 
 python -m compileall -q main.py config.py bot/   # compile check
-pytest tests/ -q                                 # 462 tests, no network needed
+pytest tests/ -q                                 # no network needed
 docker build -t telegram-scheduler:dev .         # image build
 ```
 
@@ -613,6 +613,7 @@ docker build -t telegram-scheduler:dev .         # image build
 
   `SMOKE_URL` is the first server's sign-in link and `SMOKE_EMPTY_URL` the second one's. `CHROMIUM_PATH` names a Chromium binary; without it Playwright's own browser is used (`playwright install chromium`). `SMOKE_SHOTS=<folder>` also saves screenshots.
 - CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the compile check and tests on Python 3.11 and builds the Docker image. It triggers on every push to `main` and on every pull request.
+- **Changing a dependency.** Edit the pin in `requirements.txt` and the same pin in `pyproject.toml`, then run `uv lock` so `uv.lock` matches.
 - No linter or formatter is configured. The compile check is the only static gate.
 - **Adding a feature.** Register a command in `main.py` and implement it in the matching `bot/handlers/*` module. For a new button, add its `callback_data` prefix to `bot/handlers/dispatch.py`. Handler modules share one namespace (see `bot/handlers/__init__.py`), so they can call each other without imports. New code should still prefer explicit imports.
 
