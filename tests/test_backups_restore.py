@@ -302,7 +302,7 @@ def test_backup_named_like_a_prefix_restores_itself(user):
     Database.mark_post_as_posted(b)
 
     query = _restore(user, "missing_x", "add")
-    assert "missing\\_x" in query.last_text()
+    assert "missing_x" in query.last_text()
     assert [r[5] for r in _pending_rows(user.id)] == ["from missing_x"]
 
 
@@ -369,8 +369,8 @@ def test_backup_created_message_counts_the_backed_up_posts(user):
     Database.add_post(user.id, _file(user.id, "c2.jpg"), mode=1, channel_id=CH)  # queued, also backed up
     Database.update_user_session(user.id, "waiting_backup_name")
     msg = run(send_text(user, "two_posts", FakeContext()))
-    assert "*Posts Backed Up:* 2" in msg.texts()[-1]
-    assert "two\\_posts" in msg.texts()[-1]
+    assert "<b>Posts Backed Up:</b> 2" in msg.texts()[-1]
+    assert "two_posts" in msg.texts()[-1]
 
 
 # --- missing files and old backups ------------------------------------------------------------

@@ -51,13 +51,13 @@ async def handle_recover_captions_command(update: Update, context: ContextTypes.
         return
 
     await update.message.reply_text(
-        "ℹ️ *Automatic caption recovery is disabled.*\n\n"
+        "ℹ️ <b>Automatic caption recovery is disabled.</b>\n\n"
         "Telegram bots cannot read chat history, so captions cannot be "
         "recovered automatically - the old implementation guessed and could "
         "attach captions to the wrong posts.\n\n"
-        "Use /recover\\_interactive to list posts without captions, and "
-        "/edit\\_captions to add captions to them.",
-        parse_mode='Markdown'
+        "Use /recover_interactive to list posts without captions, and "
+        "/edit_captions to add captions to them.",
+        parse_mode='HTML'
     )
 
 

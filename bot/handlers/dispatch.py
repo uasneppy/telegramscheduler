@@ -95,7 +95,7 @@ async def _dispatch_callback(query, user, data, context):
     elif data == "upload_done":
         # "Schedule now" button on the upload status message
         message, reply_markup = build_schedule_options(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     elif data == "queue_shuffle":
         # Randomize which queued post lands in which time slot
         count = Database.shuffle_queued_posts(user.id)
@@ -108,13 +108,13 @@ async def _dispatch_callback(query, user, data, context):
     elif data == "upload_discard":
         # Confirm before discarding the queued uploads
         await query.edit_message_text(
-            "🗑 *Discard all queued (unscheduled) posts?*\n\n"
+            "🗑 <b>Discard all queued (unscheduled) posts?</b>\n\n"
             "Scheduled posts are not affected.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Yes, discard", callback_data="clearqueue_confirm"),
                  InlineKeyboardButton("❌ Keep them", callback_data="clearqueue_cancel")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     elif data == "cancel":
         # Generic cancel button used by several menus

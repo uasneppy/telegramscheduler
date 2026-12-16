@@ -23,20 +23,29 @@ NOTIFY_MODE_LABELS = {
 CAPTION_MAX_LENGTH = 1024
 
 
+def _caption_length_message(text, bold_open, bold_close):
+    if text and len(text) > CAPTION_MAX_LENGTH:
+        return (
+            f"❌ {bold_open}Caption too long!{bold_close}\n\n"
+            f"Telegram captions can be at most {CAPTION_MAX_LENGTH} characters.\n"
+            f"Yours is {len(text)} characters ({len(text) - CAPTION_MAX_LENGTH} too many).\n\n"
+            "Please send a shorter caption."
+        )
+    return None
+
+
 def caption_length_error(text):
     """None if text fits in a Telegram caption, else a Markdown reply saying how long it is.
 
     Telegram rejects captions over 1024 characters only when the post is
     published, so every caption the user types is checked when it is entered.
     """
-    if text and len(text) > CAPTION_MAX_LENGTH:
-        return (
-            "❌ *Caption too long!*\n\n"
-            f"Telegram captions can be at most {CAPTION_MAX_LENGTH} characters.\n"
-            f"Yours is {len(text)} characters ({len(text) - CAPTION_MAX_LENGTH} too many).\n\n"
-            "Please send a shorter caption."
-        )
-    return None
+    return _caption_length_message(text, "*", "*")
+
+
+def caption_length_error_html(text):
+    """caption_length_error for a message sent with parse_mode='HTML'."""
+    return _caption_length_message(text, "<b>", "</b>")
 
 
 def entities_to_json(entities):

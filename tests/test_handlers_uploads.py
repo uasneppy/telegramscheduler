@@ -5,6 +5,7 @@ Each test reproduces a review finding end to end through the real handlers
 """
 
 import asyncio
+import html
 import json
 import os
 import shutil
@@ -496,14 +497,14 @@ def test_mode_prompt_with_markdown_channel_name(mode):
     _channel(user, name=MD_NAME)
     query = run(press(user, f"mode{mode}_channel_{CHANNEL}", FakeContext()))
     assert "Error" not in query.last_text()
-    assert "my\\_chan" in query.last_text()
+    assert html.escape(MD_NAME) in query.last_text()
 
 
 def test_channel_list_with_markdown_channel_name():
     user = FakeUser()
     _channel(user, name=MD_NAME)
     query = run(press(user, "channels_list", FakeContext()))
-    assert "my\\_chan" in query.last_text()
+    assert html.escape(MD_NAME) in query.last_text()
 
 
 def test_backup_names_are_escaped():
@@ -517,7 +518,7 @@ def test_backup_names_are_escaped():
     # Buttons carry the backup's id, not its name (names could be mis-parsed and overflow 64 bytes)
     backup_id = Database.get_user_backups(user.id)[0]['id']
     query = run(press(user, f"backup_open_{backup_id}", FakeContext()))
-    assert "my\\_backup" in query.last_text()
+    assert "my_backup" in query.last_text()
 
 
 # --- 7. caption length is checked when typed ----------------------------------------------
@@ -730,7 +731,7 @@ def test_retry_menu_uses_legacy_bold():
     Database.mark_post_as_failed(post_id, "boom")
     msg = run(run_command(retry_handler, user, FakeContext()))
     assert "**" not in msg.texts()[-1]
-    assert "*Failed Posts Recovery*" in msg.texts()[-1]
+    assert "<b>Failed Posts Recovery</b>" in msg.texts()[-1]
 
 
 def test_invalid_time_example_is_formatted():
@@ -740,4 +741,4 @@ def test_invalid_time_example_is_formatted():
     Database.update_user_session(user.id, BotStates.WAITING_DATE_INPUT, {'editing_post_id': post_id})
     msg = run(send_text(user, "tomorrow", FakeContext()))
     kind, text, kwargs = msg.sent[-1]
-    assert "`YYYY-MM-DD HH:MM`" in text and kwargs.get('parse_mode') == 'Markdown'
+    assert "<code>YYYY-MM-DD HH:MM</code>" in text and kwargs.get('parse_mode') == 'HTML'

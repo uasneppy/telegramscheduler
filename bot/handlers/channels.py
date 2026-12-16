@@ -1,12 +1,13 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import html
 from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..database import Database
-from ..utils import escape_markdown, get_media_icon
+from ..utils import get_media_icon
 from ..states import BotStates
 from .common import discard_session_uploads, logger
 
@@ -40,18 +41,18 @@ async def show_preview_channel_selection(query, user, channels):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = """
-👁️ *Preview Posts*
+👁️ <b>Preview Posts</b>
 
 Select which channel's posts you want to preview:
 
-*Options:*
-• *All Channels* - See posts from all your channels
-• *Specific Channel* - See posts from one channel only
+<b>Options:</b>
+• <b>All Channels</b> - See posts from all your channels
+• <b>Specific Channel</b> - See posts from one channel only
 
 Choose a channel below:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_preview_channel_selection(query, user, channel_selection):
     """Handle channel selection for preview posts"""
@@ -70,14 +71,14 @@ async def handle_preview_channel_selection(query, user, channel_selection):
     
     if not pending_posts:
         await query.edit_message_text(
-            f"📭 *No posts found for* {escape_markdown(channel_name)}.\n\n"
+            f"📭 <b>No posts found for</b> {html.escape(channel_name)}.\n\n"
             "Upload some media for this channel first using bulk upload (/mode1) or upload with captions (/mode2).\n\n"
             "Click the button below to go back to channel selection.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Choose Another Channel", callback_data="main_preview")],
                 [InlineKeyboardButton("🏠 Back to Menu", callback_data="back_to_main")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -98,7 +99,7 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
     
     # Format post details
     media_icon = get_media_icon(post['media_type'])
-    description_text = f'"{escape_markdown(post["description"])}"' if post.get('description') else "_No caption_"
+    description_text = f'"{html.escape(post["description"])}"' if post.get('description') else "<i>No caption</i>"
     
     # Format scheduled time
     if post.get('scheduled_time'):
@@ -107,14 +108,14 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
         scheduled_text = "⏰ Not scheduled yet"
     
     preview_text = f"""
-👁️ *Post Preview* ({post_index + 1}/{len(posts_list)})
-🔍 *Viewing:* {escape_markdown(channel_name)}
+👁️ <b>Post Preview</b> ({post_index + 1}/{len(posts_list)})
+🔍 <b>Viewing:</b> {html.escape(channel_name)}
 
-{media_icon} *Media:* {post['media_type'].title()}
-📝 *Caption:* {description_text}
+{media_icon} <b>Media:</b> {post['media_type'].title()}
+📝 <b>Caption:</b> {description_text}
 {scheduled_text}
 
-*Post ID:* #{post['id']}
+<b>Post ID:</b> #{post['id']}
 """
     
     # Create navigation and editing keyboard
@@ -141,7 +142,7 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(preview_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(preview_text, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_preview_navigation_for_channel(query, user, channel_selection, post_index):
     """Handle navigation for channel-specific preview posts"""
@@ -160,13 +161,13 @@ async def handle_preview_navigation_for_channel(query, user, channel_selection, 
     
     if not pending_posts:
         await query.edit_message_text(
-            f"📭 *No posts found for* {escape_markdown(channel_name)}.\n\n"
+            f"📭 <b>No posts found for</b> {html.escape(channel_name)}.\n\n"
             "Upload some media for this channel first using bulk upload (/mode1) or upload with captions (/mode2).",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Choose Another Channel", callback_data="main_preview")],
                 [InlineKeyboardButton("🏠 Back to Menu", callback_data="back_to_main")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -196,14 +197,14 @@ async def channels_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if channels:
         message = f"""
-📺 *Channel Management*
+📺 <b>Channel Management</b>
 
 You have {len(channels)} channel(s) configured.
 
-*Channels:*
+<b>Channels:</b>
 """
         for i, channel in enumerate(channels[:5], 1):  # Show max 5 channels
-            message += f"{i}. 📺 {escape_markdown(channel['channel_name'])} ({escape_markdown(channel['channel_id'])})\n"
+            message += f"{i}. 📺 {html.escape(channel['channel_name'])} ({html.escape(channel['channel_id'])})\n"
         
         if len(channels) > 5:
             message += f"... and {len(channels) - 5} more\n"
@@ -211,7 +212,7 @@ You have {len(channels)} channel(s) configured.
         message += "\nChoose an action:"
     else:
         message = """
-📺 *Channel Management*
+📺 <b>Channel Management</b>
 
 You haven't added any channels yet. Add your first channel to start posting!
 
@@ -222,7 +223,7 @@ A channel ID can be:
 You need to be an admin of the channel and add your bot as an admin too.
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_channel_input(update: Update, user, text: str, session_data: dict):
     """Handle channel ID or name input"""
@@ -292,9 +293,9 @@ async def handle_channel_signature_input(update: Update, user, text: str, sessio
     ])
     if signature:
         await update.message.reply_text(
-            f"✅ *Signature saved!*\n\nEvery post to this channel will now end with:\n\n"
-            f"{escape_markdown(signature)}",
-            reply_markup=nav, parse_mode='Markdown'
+            f"✅ <b>Signature saved!</b>\n\nEvery post to this channel will now end with:\n\n"
+            f"{html.escape(signature)}",
+            reply_markup=nav, parse_mode='HTML'
         )
     else:
         await update.message.reply_text("✅ Signature removed.", reply_markup=nav)
@@ -326,22 +327,22 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
                 f"where their status is '{member.status}'"
             )
             await update.message.reply_text(
-                "❌ You must be an *administrator* of that channel to register it.\n\n"
+                "❌ You must be an <b>administrator</b> of that channel to register it.\n\n"
                 "Ask a channel admin to promote you, then try again.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             Database.update_user_session(user.id, BotStates.IDLE)
             return
     except Exception as e:
         logger.warning(f"Channel verification failed for user {user.id}, channel {channel_id}: {e}")
         await update.message.reply_text(
-            "❌ *Could not verify the channel.*\n\n"
+            "❌ <b>Could not verify the channel.</b>\n\n"
             "Make sure:\n"
             "1. The channel ID is correct\n"
-            "2. This bot is added to the channel as an *admin*\n"
-            "3. You are an *admin* of the channel\n\n"
+            "2. This bot is added to the channel as an <b>admin</b>\n"
+            "3. You are an <b>admin</b> of the channel\n\n"
             "Then try again with /channels.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         Database.update_user_session(user.id, BotStates.IDLE)
         return
@@ -371,23 +372,23 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
 
     if success and posting_ok:
         await update.message.reply_text(
-            f"✅ *Channel Added Successfully!*\n\n"
-            f"*Name:* {escape_markdown(channel_name)}\n"
-            f"*ID:* `{channel_id}`\n\n"
+            f"✅ <b>Channel Added Successfully!</b>\n\n"
+            f"<b>Name:</b> {html.escape(channel_name)}\n"
+            f"<b>ID:</b> <code>{channel_id}</code>\n\n"
             f"Test post confirmed - I can publish to this channel. 🎉",
             reply_markup=nav,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     elif success:
         await update.message.reply_text(
-            f"⚠️ *Channel added, but the test post failed.*\n\n"
-            f"*Name:* {escape_markdown(channel_name)}\n"
-            f"*ID:* `{channel_id}`\n\n"
+            f"⚠️ <b>Channel added, but the test post failed.</b>\n\n"
+            f"<b>Name:</b> {html.escape(channel_name)}\n"
+            f"<b>ID:</b> <code>{channel_id}</code>\n\n"
             f"I verified you're an admin, but I couldn't post to the channel myself. "
-            f"Give me the *Post messages* permission in the channel's admin settings, "
+            f"Give me the <b>Post messages</b> permission in the channel's admin settings, "
             f"otherwise scheduled posts will fail.",
             reply_markup=nav,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     else:
         await update.message.reply_text(
@@ -401,18 +402,18 @@ async def handle_channel_callback(query, user, data):
     if action == "add":
         Database.update_user_session(user.id, BotStates.WAITING_CHANNEL_ID)
         await query.edit_message_text(
-            "📺 *Add New Channel*\n\n"
-            "*Easiest way:* forward me any post from your channel - "
+            "📺 <b>Add New Channel</b>\n\n"
+            "<b>Easiest way:</b> forward me any post from your channel - "
             "I'll detect it automatically. 📩\n\n"
             "Or send the channel ID:\n"
-            "• `@channelname` (public channels)\n"
-            "• `-1001234567890` (private channels)\n\n"
-            "*Before that, make sure:*\n"
+            "• <code>@channelname</code> (public channels)\n"
+            "• <code>-1001234567890</code> (private channels)\n\n"
+            "<b>Before that, make sure:</b>\n"
             "1. You are an admin of the channel\n"
             "2. This bot is added as an admin with posting permission\n\n"
             "I'll verify both and send a self-deleting test post.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel")]]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         
     elif action == "signatures":
@@ -427,12 +428,12 @@ async def handle_channel_callback(query, user, data):
             )])
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="main_channels")])
         await query.edit_message_text(
-            "✍️ *Caption Signatures*\n\n"
+            "✍️ <b>Caption Signatures</b>\n\n"
             "A signature is appended to every post published to the channel - "
             "a channel link, hashtags, a call to subscribe.\n\n"
             "Channels marked ✍️ already have one. Pick a channel:",
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
     elif action.startswith("sig_"):
@@ -443,14 +444,14 @@ async def handle_channel_callback(query, user, data):
             return
         current = Database.get_channel_signature(user.id, channel_id)
         Database.update_user_session(user.id, BotStates.WAITING_CHANNEL_SIGNATURE, {'signature_channel_id': channel_id})
-        current_text = f"*Current signature:*\n{escape_markdown(current)}\n\n" if current else "No signature set yet.\n\n"
+        current_text = f"<b>Current signature:</b>\n{html.escape(current)}\n\n" if current else "No signature set yet.\n\n"
         await query.edit_message_text(
-            f"✍️ *Signature for this channel*\n\n"
+            f"✍️ <b>Signature for this channel</b>\n\n"
             f"{current_text}"
             f"Send the new signature text (it will be appended to every "
-            f"caption after a blank line), or send `-` to remove it.",
+            f"caption after a blank line), or send <code>-</code> to remove it.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("❌ Cancel", callback_data="cancel")]]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
     elif action == "list":
@@ -459,13 +460,13 @@ async def handle_channel_callback(query, user, data):
             await query.edit_message_text("❌ No channels configured.")
             return
             
-        message = "📺 *Your Channels:*\n\n"
+        message = "📺 <b>Your Channels:</b>\n\n"
         for i, channel in enumerate(channels, 1):
             message += f"{i}. 📺 Active\n"
-            message += f"   *Name:* {escape_markdown(channel['channel_name'])}\n"
-            message += f"   *ID:* {escape_markdown(channel['channel_id'])}\n\n"
+            message += f"   <b>Name:</b> {html.escape(channel['channel_name'])}\n"
+            message += f"   <b>ID:</b> {html.escape(channel['channel_id'])}\n\n"
             
-        await query.edit_message_text(message, parse_mode='Markdown')
+        await query.edit_message_text(message, parse_mode='HTML')
         
     elif action == "remove":
         channels = Database.get_user_channels(user.id)
@@ -483,9 +484,9 @@ async def handle_channel_callback(query, user, data):
         
         reply_markup = InlineKeyboardMarkup(keyboard)
         await query.edit_message_text(
-            "🗑️ *Remove Channel*\n\nSelect a channel to remove:",
+            "🗑️ <b>Remove Channel</b>\n\nSelect a channel to remove:",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         
 
@@ -518,30 +519,30 @@ async def handle_channel_selection(query, user, data, context=None):
         if not Database.user_has_channel(user.id, channel_id):
             logger.error(f"Security violation: User {user.id} attempted to remove channel {channel_id} they don't own")
             await query.edit_message_text(
-                "❌ *Security Error*\n\nYou don't have permission to remove this channel.",
-                parse_mode='Markdown'
+                "❌ <b>Security Error</b>\n\nYou don't have permission to remove this channel.",
+                parse_mode='HTML'
             )
             return
         
         channel = next((ch for ch in Database.get_user_channels(user.id) if ch['channel_id'] == channel_id), None)
-        label = escape_markdown(channel['channel_name'] if channel else channel_id)
+        label = html.escape(channel['channel_name'] if channel else channel_id)
         
         if not confirmed:
             counts = Database.count_channel_pending_posts(user.id, channel_id)
             if counts['scheduled'] or counts['queued']:
                 recurring = f" ({counts['recurring']} of them recurring)" if counts['recurring'] else ""
-                posts_text = (f"This channel has *{counts['scheduled']} scheduled* and *{counts['queued']} queued* "
+                posts_text = (f"This channel has <b>{counts['scheduled']} scheduled</b> and <b>{counts['queued']} queued</b> "
                               f"post{'s' if counts['scheduled'] + counts['queued'] != 1 else ''}{recurring}. "
                               "They will be deleted and never published.")
             else:
                 posts_text = "This channel has no scheduled or queued posts."
             await query.edit_message_text(
-                f"🗑️ *Remove this channel?*\n{label}\n\n{posts_text}",
+                f"🗑️ <b>Remove this channel?</b>\n{label}\n\n{posts_text}",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("✅ Yes, remove", callback_data=f"remove_channel_confirm_{channel_id}"),
                      InlineKeyboardButton("❌ Keep it", callback_data="channels_cancel")]
                 ]),
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -558,9 +559,9 @@ async def handle_channel_selection(query, user, data, context=None):
         if success:
             deleted_text = (f"\n{len(deleted_ids)} scheduled/queued post{'s' if len(deleted_ids) != 1 else ''} "
                             f"for it {'were' if len(deleted_ids) != 1 else 'was'} deleted.") if deleted_ids else ""
-            await query.edit_message_text(f"✅ Channel {label} removed.{deleted_text}", parse_mode='Markdown')
+            await query.edit_message_text(f"✅ Channel {label} removed.{deleted_text}", parse_mode='HTML')
         else:
-            await query.edit_message_text(f"❌ Failed to remove channel {label}.", parse_mode='Markdown')
+            await query.edit_message_text(f"❌ Failed to remove channel {label}.", parse_mode='HTML')
 
 
 async def channels_handler_inline(query, user):
@@ -581,24 +582,24 @@ async def channels_handler_inline(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     if channels:
-        message = f"📺 *Channel Management*\n\n" \
-                 f"*Channels configured:* {len(channels)}\n\n" \
-                 f"*Your Channels:*\n"
+        message = f"📺 <b>Channel Management</b>\n\n" \
+                 f"<b>Channels configured:</b> {len(channels)}\n\n" \
+                 f"<b>Your Channels:</b>\n"
         
         for i, channel in enumerate(channels[:5], 1):
-            message += f"{i}. 📺 {escape_markdown(channel['channel_name'])} ({escape_markdown(channel['channel_id'])})\n"
+            message += f"{i}. 📺 {html.escape(channel['channel_name'])} ({html.escape(channel['channel_id'])})\n"
         
         if len(channels) > 5:
             message += f"... and {len(channels) - 5} more\n"
     else:
-        message = "📺 *Channel Management*\n\n" \
+        message = "📺 <b>Channel Management</b>\n\n" \
                  "No channels configured yet.\n\n" \
-                 "*Channel ID formats:*\n" \
+                 "<b>Channel ID formats:</b>\n" \
                  "• @channelname (public)\n" \
                  "• -1001234567890 (private)\n\n" \
                  "You must be admin and add the bot as admin too."
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def stats_channels_handler(query, user):
     """Show channel selection for detailed stats"""
@@ -606,9 +607,9 @@ async def stats_channels_handler(query, user):
     
     if not channels:
         await query.edit_message_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -623,10 +624,10 @@ async def stats_channels_handler(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        "*📺 Channel Details*\n\n"
+        "<b>📺 Channel Details</b>\n\n"
         "Select a channel to view all posts and their schedules:",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def stats_channel_details_handler(query, user, channel_id):
@@ -635,8 +636,8 @@ async def stats_channel_details_handler(query, user, channel_id):
     if not Database.user_has_channel(user.id, channel_id):
         logger.error(f"Security violation: User {user.id} attempted to view stats for channel {channel_id} they don't own")
         await query.edit_message_text(
-            "❌ *Security Error*\n\nYou don't have access to this channel.",
-            parse_mode='Markdown'
+            "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+            parse_mode='HTML'
         )
         return
     
@@ -656,10 +657,10 @@ async def stats_channel_details_handler(query, user, channel_id):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            f"📺 {escape_markdown(channel['channel_name'])}\n\n"
+            f"📺 {html.escape(channel['channel_name'])}\n\n"
             "No posts found for this channel.",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -670,8 +671,8 @@ async def stats_channel_details_handler(query, user, channel_id):
     failed_posts = [p for p in posts if p['status'] == 'failed']
     
     # Build message
-    message = f"📺 {escape_markdown(channel['channel_name'])}\n\n"
-    message += "*📊 Summary:*\n"
+    message = f"📺 {html.escape(channel['channel_name'])}\n\n"
+    message += "<b>📊 Summary:</b>\n"
     message += f"• Queued: {len(queued_posts)}\n"
     message += f"• Scheduled: {len(scheduled_posts)}\n" 
     message += f"• Posted: {len(posted_posts)}\n"
@@ -680,7 +681,7 @@ async def stats_channel_details_handler(query, user, channel_id):
     # Show upcoming scheduled posts (first 10 - unbounded output exceeds
     # Telegram's 4096-char message limit and the send fails)
     if scheduled_posts:
-        message += "*⏰ Upcoming Posts:*\n"
+        message += "<b>⏰ Upcoming Posts:</b>\n"
         for i, post in enumerate(scheduled_posts[:10]):
             try:
                 from datetime import datetime
@@ -688,13 +689,13 @@ async def stats_channel_details_handler(query, user, channel_id):
                 time_str = scheduled_dt.strftime("%m/%d %H:%M")
                 media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(post['media_type'], '📁')
 
-                desc = escape_markdown((post['description'] or "No description")[:60])
+                desc = html.escape((post['description'] or "No description")[:60])
 
                 message += f"{i+1}. {time_str} {media_icon} - {desc}\n"
             except (ValueError, TypeError, AttributeError):
                 message += f"{i+1}. {post['scheduled_time']} - {post['media_type']}\n"
         if len(scheduled_posts) > 10:
-            message += f"_... and {len(scheduled_posts) - 10} more_\n"
+            message += f"<i>... and {len(scheduled_posts) - 10} more</i>\n"
     
     # Create keyboard with navigation options
     keyboard = []
@@ -711,7 +712,7 @@ async def stats_channel_details_handler(query, user, channel_id):
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def help_channel_posts_handler(query, user, channel_id):
     """Display scheduled posts for a specific channel"""
@@ -736,19 +737,19 @@ async def help_channel_posts_handler(query, user, channel_id):
     
     if not scheduled_posts:
         message = f"""
-📅 *Scheduled Posts for* {escape_markdown(channel['channel_name'])}
+📅 <b>Scheduled Posts for</b> {html.escape(channel['channel_name'])}
 
 ❌ No scheduled posts for this channel.
 
 Use /mode1 or /mode2 to upload and schedule content.
 """
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         return
     
     message = f"""
-📅 *Scheduled Posts for* {escape_markdown(channel['channel_name'])}
+📅 <b>Scheduled Posts for</b> {html.escape(channel['channel_name'])}
 
-*Total scheduled:* {len(scheduled_posts)} posts
+<b>Total scheduled:</b> {len(scheduled_posts)} posts
 
 """
     
@@ -775,21 +776,21 @@ Use /mode1 or /mode2 to upload and schedule content.
         media_icon = media_icons.get(post['media_type'], '📁')
 
         # Truncate long descriptions so the message stays under the size limit
-        description = escape_markdown((post['description'] or 'No description')[:80])
+        description = html.escape((post['description'] or 'No description')[:80])
 
         # Add recurring indicator
         recurring_indicator = " 🔄" if post['is_recurring'] else ""
 
-        message += f"{i}. {media_icon} *{date_str} {time_str}*{recurring_indicator}\n"
+        message += f"{i}. {media_icon} <b>{date_str} {time_str}</b>{recurring_indicator}\n"
         message += f"   ID: #{post['id']}\n"
         message += f"   {description}\n\n"
 
     if len(scheduled_posts) > max_shown:
-        message += f"_... and {len(scheduled_posts) - max_shown} more posts_\n\n"
+        message += f"<i>... and {len(scheduled_posts) - max_shown} more posts</i>\n\n"
 
-    message += "*💡 Tip:* Use /stats for detailed analytics"
+    message += "<b>💡 Tip:</b> Use /stats for detailed analytics"
 
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def start_caption_editing_for_channel(query, user, channel_id):
     """Start caption editing for a specific channel"""
@@ -797,8 +798,8 @@ async def start_caption_editing_for_channel(query, user, channel_id):
     if not Database.user_has_channel(user.id, channel_id):
         logger.error(f"Security violation: User {user.id} attempted to edit captions for channel {channel_id} they don't own")
         await query.edit_message_text(
-            "❌ *Security Error*\n\nYou don't have access to this channel.",
-            parse_mode='Markdown'
+            "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+            parse_mode='HTML'
         )
         return
     
@@ -807,10 +808,10 @@ async def start_caption_editing_for_channel(query, user, channel_id):
     
     if not scheduled_posts:
         await query.edit_message_text(
-            "📭 *No Scheduled Posts*\n\n"
+            "📭 <b>No Scheduled Posts</b>\n\n"
             "No scheduled posts found for this channel.\n\n"
             "Use /schedule to schedule some posts first.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -831,11 +832,11 @@ async def prompt_channel_selection_for_mode(update, user_id: int, channels: list
     
     mode_names = {1: "Bulk Upload", 2: "Individual Upload", 3: "Guided Captioning"}
     mode_name = mode_names.get(mode, "Upload")
-    message = f"📺 *Select Channel for Mode {mode} ({mode_name}):*\n\n"
+    message = f"📺 <b>Select Channel for Mode {mode} ({mode_name}):</b>\n\n"
     for i, channel in enumerate(channels, 1):
-        message += f"{i}. {escape_markdown(channel['channel_name'])}\n   ID: `{channel['channel_id']}`\n\n"
+        message += f"{i}. {html.escape(channel['channel_name'])}\n   ID: <code>{channel['channel_id']}</code>\n\n"
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def prompt_channel_selection_for_mode_inline(query, user_id: int, channels: list, mode: int):
     """Show channel selection for mode setup (inline version)"""
@@ -851,11 +852,11 @@ async def prompt_channel_selection_for_mode_inline(query, user_id: int, channels
     
     mode_names = {1: "Bulk Upload", 2: "Individual Upload", 3: "Guided Captioning"}
     mode_name = mode_names.get(mode, "Upload")
-    message = f"📺 *Select Channel for Mode {mode} ({mode_name}):*\n\n"
+    message = f"📺 <b>Select Channel for Mode {mode} ({mode_name}):</b>\n\n"
     for i, channel in enumerate(channels, 1):
-        message += f"{i}. {escape_markdown(channel['channel_name'])}\n   ID: `{channel['channel_id']}`\n\n"
+        message += f"{i}. {html.escape(channel['channel_name'])}\n   ID: <code>{channel['channel_id']}</code>\n\n"
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_mode_channel_selection(query, user, mode, channel_id):
     """Handle channel selection for mode setup"""
@@ -866,8 +867,8 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
         if not Database.user_has_channel(user.id, channel_id):
             logger.error(f"Security violation: User {user.id} attempted to access channel {channel_id} for mode {mode}")
             await query.edit_message_text(
-                "❌ *Security Error*\n\nYou don't have access to this channel.",
-                parse_mode='Markdown'
+                "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+                parse_mode='HTML'
             )
             return
         
@@ -890,7 +891,7 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
         if queued_count:
             queued_note = (f"\n📦 This channel already has {queued_count} queued post{'s' if queued_count != 1 else ''} - "
                            f"new uploads are added to them and scheduled together.\n")
-        channel_label = f"{escape_markdown(selected_channel['channel_name'])} ({escape_markdown(selected_channel['channel_id'])})"
+        channel_label = f"{html.escape(selected_channel['channel_name'])} ({html.escape(selected_channel['channel_id'])})"
         
         # Set up the mode with the selected channel
         if mode == 1:
@@ -900,9 +901,9 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
                 'selected_channel_id': selected_channel['channel_id']
             })
             
-            message = f"""📸 *Bulk Upload*
+            message = f"""📸 <b>Bulk Upload</b>
 
-*Target Channel:* {channel_label}
+<b>Target Channel:</b> {channel_label}
 {queued_note}
 Please send me all the photos you want to schedule. You can:
 • Send photos one by one
@@ -922,9 +923,9 @@ Use /cancel to abort this mode.
                 'selected_channel_id': selected_channel['channel_id']
             })
             
-            message = f"""📝 *Upload with Captions*
+            message = f"""📝 <b>Upload with Captions</b>
 
-*Target Channel:* {channel_label}
+<b>Target Channel:</b> {channel_label}
 {queued_note}
 Upload photos one by one with custom descriptions:
 
@@ -948,11 +949,11 @@ Use /cancel to abort this mode.
             keyboard = [[InlineKeyboardButton("✅ Done Uploading", callback_data="mode3_done_uploading")]]
             reply_markup = InlineKeyboardMarkup(keyboard)
             
-            message = f"""🎯 *Mode 3: Guided Captioning*
+            message = f"""🎯 <b>Mode 3: Guided Captioning</b>
 
-*Target Channel:* {channel_label}
+<b>Target Channel:</b> {channel_label}
 {queued_note}
-*Step 1: Upload all your media*
+<b>Step 1: Upload all your media</b>
 
 Send me all the photos/videos you want to schedule. When you're done, tap "Done Uploading" and I'll guide you through adding captions one by one with previews.
 
@@ -961,7 +962,7 @@ Use /cancel to abort this mode.
 📸 Start uploading your media..."""
             
             await query.answer()
-            await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+            await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
             return
         
         logger.info(f"About to edit message for user {user.id}, mode {mode}, channel {channel_id}")
@@ -973,7 +974,7 @@ Use /cancel to abort this mode.
             logger.warning(f"Could not answer callback query: {answer_error}")
         
         # Then edit the message
-        await query.edit_message_text(message, parse_mode='Markdown')
+        await query.edit_message_text(message, parse_mode='HTML')
         logger.info(f"Successfully edited message and set up mode {mode} for user {user.id} on channel {channel_id}")
         
     except Exception as e:
@@ -1023,12 +1024,12 @@ async def show_channel_selection_menu(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = """
-🔄 *Select Posts by Channel*
+🔄 <b>Select Posts by Channel</b>
 
 Choose which channel's posts you want to redistribute:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_bulk_edit_mode_channel_selection(query, user, mode, channel_id):
     """Handle selection of posts from specific mode and channel for bulk editing"""
@@ -1041,7 +1042,7 @@ async def handle_bulk_edit_mode_channel_selection(query, user, mode, channel_id)
     
     # Get channel name
     channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-    # Not escaped: prompt_bulk_edit_settings shows it inside a bold heading, where escapes are not allowed
+    # Raw text: prompt_bulk_edit_settings escapes it for its HTML heading
     channel_name = channel['channel_name'] if channel else f"Channel {channel_id}"
     
     if mode == "mode1":
@@ -1090,10 +1091,10 @@ async def show_channel_overdue_posts(query, user, channel_id: str):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "✅ *No Overdue Posts*\n\n"
+            "✅ <b>No Overdue Posts</b>\n\n"
             "This channel has no overdue posts.",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1129,20 +1130,20 @@ async def show_channel_overdue_posts(query, user, channel_id: str):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-📺 {escape_markdown(channel_name)} - *Overdue Posts*
+📺 {html.escape(channel_name)} - <b>Overdue Posts</b>
 
-*Total overdue:* {len(overdue_posts)}
+<b>Total overdue:</b> {len(overdue_posts)}
 
 For each post, you can:
-• *Post* - Publish immediately
-• *Reschedule* - Move to next available slot
+• <b>Post</b> - Publish immediately
+• <b>Reschedule</b> - Move to next available slot
 
 Or use bulk actions for all posts in this channel.
 
-*Individual Posts:*
+<b>Individual Posts:</b>
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
 async def handle_editposts_channel_selection(query, user, channel_id):
@@ -1168,10 +1169,10 @@ async def handle_editposts_channel_selection(query, user, channel_id):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"✏️ *Edit Posts* - {escape_markdown(channel_name)}\n\n"
+                f"✏️ <b>Edit Posts</b> - {html.escape(channel_name)}\n\n"
                 "No scheduled Mode 2 posts found for editing.",
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
