@@ -83,6 +83,7 @@ async function start() {
     postNow: document.getElementById('post-now'),
     retry: document.getElementById('retry'),
     deleteButton: document.getElementById('delete'),
+    updatePublished: document.getElementById('update-published'),
     bulkBar: document.getElementById('bulk-bar'),
     bulkCount: document.getElementById('bulk-count'),
     bulkClear: document.getElementById('bulk-clear'),

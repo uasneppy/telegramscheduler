@@ -36,6 +36,10 @@ const READ_ONLY_NOTES = {
   sending: 'This post is being sent right now, so it cannot be changed.',
 };
 const UNKNOWN_NOTE = 'This post has an unknown status, so the board cannot change it.';
+// A published post whose caption can still be changed in the channel (GET /api/posts/{id}/published).
+const POSTED_EDITABLE_NOTE = 'Already posted. You can still change its caption: "Update in channel" edits '
+  + 'the post in the channel. Deleting it removes this record only; the message stays in the channel.';
+const TELEGRAM_LINK = /^https:\/\/t\.me\//;
 
 function newPanel(id, opener, openerKind) {
   return {
@@ -54,6 +58,7 @@ function newPanel(id, opener, openerKind) {
     busy: '',            // the action in flight: 'load', 'save', 'post-now', 'retry' or 'delete'
     error: '',           // the message of the last failed action
     linkRange: null,     // the caption selection a link is being added to
+    published: null,     // for a posted post: {editable, reason, link, caption_limit}, once loaded
   };
 }
 
@@ -159,7 +164,9 @@ function applyDetail(panel, detail, edits = null) {
     }
   }
   renderPanelHeader(detail);
+  panel.published = null;
   renderNotices(detail);
+  if (detail.status === 'posted') loadPublished(panel);
   renderMedia(panel);
   setPreviewHtml(detail.caption_html || '');
   el.preview.classList.remove('is-stale');
@@ -213,6 +220,34 @@ function notice(kind, iconName, text) {
   return box;
 }
 
+// Whether the published post's caption can be changed in the channel from the panel.
+function canEditPublished(panel) {
+  return Boolean(panel && panel.detail && panel.detail.status === 'posted' && panel.published
+    && panel.published.editable);
+}
+
+// Ask whether a posted post can still be edited in its channel; the caption opens up when it can.
+async function loadPublished(panel) {
+  let info = null;
+  try {
+    info = await getJson(`/api/posts/${panel.id}/published`);
+  } catch (error) {
+    if (!(error instanceof ApiError)) console.error(error);
+  }
+  if (state.panel !== panel || !panel.detail || panel.detail.status !== 'posted') return;
+  panel.published = info;
+  renderNotices(panel.detail);
+  renderControls();
+}
+
+function openInTelegram(link) {
+  const anchor = make('a', 'notice-link', 'Open in Telegram');
+  anchor.href = link;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  return anchor;
+}
+
 function renderNotices(detail) {
   const notices = [];
   if (detail.status === 'failed') {
@@ -220,7 +255,15 @@ function renderNotices(detail) {
     if (detail.retry_count > 0) text += ` (${detail.retry_count} ${detail.retry_count === 1 ? 'retry' : 'retries'})`;
     notices.push(notice('danger', 'alert', text));
   }
-  if (!(detail.can && detail.can.edit)) notices.push(notice('info', 'info', READ_ONLY_NOTES[detail.status] || UNKNOWN_NOTE));
+  const panel = state.panel;
+  if (detail.status === 'posted' && canEditPublished(panel)) {
+    const box = notice('info', 'info', POSTED_EDITABLE_NOTE);
+    const { link } = panel.published;
+    if (typeof link === 'string' && TELEGRAM_LINK.test(link)) box.append(' ', openInTelegram(link));
+    notices.push(box);
+  } else if (!(detail.can && detail.can.edit)) {
+    notices.push(notice('info', 'info', READ_ONLY_NOTES[detail.status] || UNKNOWN_NOTE));
+  }
   if (detail.is_recurring) {
     const every = detail.recurring_interval_hours ? ` every ${detail.recurring_interval_hours} h` : '';
     notices.push(notice('info', 'refresh', `Repeats${every}. Changes apply to the whole series; deleting it ends the series.`));
@@ -693,10 +736,15 @@ function renderControls() {
   el.deleteButton.disabled = busy;
   setText(el.deleteButton, panel.busy === 'delete' ? 'Deleting…' : 'Delete');
 
-  el.captionInput.readOnly = !can.edit || writing;
-  el.toolbar.hidden = !can.edit;
+  const channelEdit = canEditPublished(panel);
+  const captionEditable = Boolean(can.edit) || channelEdit;
+  el.captionInput.readOnly = !captionEditable || writing;
+  el.toolbar.hidden = !captionEditable;
   for (const tool of el.tools) tool.disabled = writing;
-  if (!can.edit || writing) closeLinkRow();
+  if (!captionEditable || writing) closeLinkRow();
+  el.updatePublished.hidden = !channelEdit;
+  el.updatePublished.disabled = busy || !('caption' in changes) || Boolean(problem);
+  setText(el.updatePublished, panel.busy === 'update-published' ? 'Updating…' : 'Update in channel');
   el.channelSelect.disabled = !can.edit || writing;
   el.timeInput.disabled = !can.edit || writing;
   el.unschedule.hidden = !can.edit;
@@ -854,6 +902,20 @@ function retryFromPanel() {
   });
 }
 
+// Change the published post's caption in the channel (PATCH /api/posts/{id}/published).
+function updatePublishedFromPanel() {
+  const panel = state.panel;
+  if (!panel || el.updatePublished.disabled || !canEditPublished(panel)) return;
+  runPanelAction(panel, 'update-published', async (before) => {
+    const caption = el.captionInput.value;
+    const answer = await sendJson(`/api/posts/${panel.id}/published`, 'PATCH', { caption });
+    panel.detail = answer.detail;
+    panel.baseline.caption = caption;
+    const message = answer.changed ? 'Caption updated in the channel.' : 'The channel already shows this caption.';
+    actionDone(panel, before, answer.detail, message);
+  });
+}
+
 function deleteFromPanel() {
   const panel = state.panel;
   if (!panel || !panel.detail || el.deleteButton.disabled) return;
@@ -972,4 +1034,5 @@ export function bindPanel() {
   el.postNow.addEventListener('click', postNowFromPanel);
   el.retry.addEventListener('click', retryFromPanel);
   el.deleteButton.addEventListener('click', deleteFromPanel);
+  el.updatePublished.addEventListener('click', updatePublishedFromPanel);
 }

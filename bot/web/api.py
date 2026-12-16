@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator
 from aiohttp import BodyPartReader, web
 
 from bot.database import Database
-from bot.web import captions, media, queries, service
+from bot.web import captions, media, published, queries, service
 from bot.web.errors import invalid_request, not_found
 
 logger = logging.getLogger(__name__)
@@ -333,3 +333,5 @@ def register_routes(app: web.Application) -> None:
     router.add_post(_POST + "/retry", _retry_post)
     router.add_post(_POST + "/restore", _restore_post)
     router.add_post("/api/caption/preview", _caption_preview)
+    # A published post's caption, changed in the channel (bot/web/published.py)
+    published.register_routes(app)
