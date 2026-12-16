@@ -218,21 +218,40 @@ def test_post_login_malformed_body_is_a_failed_attempt():
 
 
 def test_login_rate_limit():
+    """Past the limit a bad token gets 429, but a valid token still signs in."""
     async def scenario():
         async with app_client(_app()) as client:
             for _ in range(FAIL_LIMIT):
                 response = await client.post("/login", data={"t": secrets.token_urlsafe(32)}, headers=ORIGIN)
                 assert response.status == 401
-            token = auth.create_login_token(1)
-            blocked = await client.post("/login", data={"t": token}, headers=ORIGIN, allow_redirects=False)
+            blocked = await client.post("/login", data={"t": secrets.token_urlsafe(32)}, headers=ORIGIN)
             assert blocked.status == 429
             assert SESSION_COOKIE not in blocked.cookies
-            return token
+            response = await sign_in(client, 1, BASE)
+            assert response.status == 303
+            assert response.cookies[SESSION_COOKIE].value
 
-    token = asyncio.run(scenario())
-    # The limiter is checked before the token is read, so the valid token is still unused.
-    assert auth.consume_login_token(token) == 1
-    assert _session_rows() == []
+    asyncio.run(scenario())
+    assert _session_rows() == [(1,)]
+
+
+def test_failed_logins_cannot_lock_out_a_valid_token():
+    """A flood of bad attempts (a script can send any Origin) never blocks a real sign-in link."""
+    async def scenario():
+        async with app_client(_app()) as client:
+            for _ in range(FAIL_LIMIT * 2):
+                response = await client.post("/login", data={"t": secrets.token_urlsafe(32)}, headers=ORIGIN)
+                assert response.status in (401, 429)
+            assert response.status == 429
+            for _ in range(2):  # each fresh link works, however long the flood goes on
+                response = await sign_in(client, 1, BASE)
+                assert response.status == 303
+                assert response.cookies[SESSION_COOKIE].value
+                response = await client.post("/login", data={"t": "bogus"}, headers=ORIGIN)
+                assert response.status == 429
+
+    asyncio.run(scenario())
+    assert _session_rows() == [(1,), (1,)]
 
 
 def test_login_requires_matching_origin():
@@ -337,15 +356,48 @@ def test_allowlist_rechecked_each_request():
             # Kept by reference, so a change to the caller's set takes effect at once.
             assert client.app["allowed"] is allowed
             assert (await client.get("/api/me")).status == 200
-            client.app["allowed"].discard(1)
             for path in ("/api/me", "/", "/login?t=abc"):
+                allowed.add(1)
+                assert (await sign_in(client, 1, BASE)).status == 303
+                allowed.discard(1)
                 response = await client.get(path)
                 assert response.status == 403, path
                 assert (await response.json())["error"] == "forbidden"
-            client.app["allowed"].add(1)
-            assert (await client.get("/api/me")).status == 200
 
     asyncio.run(scenario())
+
+
+def test_removed_user_session_is_ended_not_revived():
+    """The 403 for a removed account deletes its session, so re-adding it later does not revive it."""
+    allowed = {1}
+
+    async def scenario():
+        async with board_client(allowed=allowed) as client:
+            session_id = client.session.cookie_jar.filter_cookies(client.make_url("/"))[SESSION_COOKIE].value
+            allowed.discard(1)
+            response = await client.get("/api/me")
+            assert response.status == 403
+            assert response.cookies[SESSION_COOKIE].value == ""
+            assert _session_rows() == []
+            allowed.add(1)
+            replay = await client.get("/api/me", headers={"Cookie": f"{SESSION_COOKIE}={session_id}"})
+            assert replay.status == 401
+
+    asyncio.run(scenario())
+
+
+def test_removed_user_can_sign_out():
+    allowed = {1}
+
+    async def scenario():
+        async with board_client(allowed=allowed) as client:
+            allowed.discard(1)
+            response = await client.post("/logout", headers=ORIGIN, allow_redirects=False)
+            assert response.status == 303
+            assert response.cookies[SESSION_COOKIE].value == ""
+
+    asyncio.run(scenario())
+    assert _session_rows() == []
 
 
 def test_csrf_on_api_posts():
