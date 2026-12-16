@@ -17,6 +17,8 @@ from html.parser import HTMLParser
 from bot.web.errors import WebError
 
 CAPTION_LIMIT = 1024
+# A text-only post (media_type "text") is sent with sendMessage, whose limit is 4096
+TEXT_LIMIT = 4096
 # Raw tagged text above this is refused before parsing, which bounds the work
 # a single request can cost (the board shares the scheduler's event loop).
 _MARKUP_LIMIT = 16 * CAPTION_LIMIT
@@ -342,12 +344,18 @@ class _TaggedParser(HTMLParser):
     handle_comment = handle_decl = handle_pi = unknown_decl = _reject_markup
 
 
-def _parse_tagged(tagged: str) -> tuple[str | None, list[dict]]:
+def limit_for(media_type: str | None) -> int:
+    """The length limit of a post's text: 4096 for a text post, 1024 for a caption."""
+    return TEXT_LIMIT if media_type == "text" else CAPTION_LIMIT
+
+
+def _parse_tagged(tagged: str, limit: int = CAPTION_LIMIT) -> tuple[str | None, list[dict]]:
     """Plain text (None when blank) and tag entities of tagged text."""
     if not isinstance(tagged, str):
         raise CaptionError("The caption must be a string.")
-    if len(tagged) > _MARKUP_LIMIT:
-        raise CaptionError(f"The caption markup is {len(tagged)} characters long; the limit is {_MARKUP_LIMIT}.")
+    markup_limit = _MARKUP_LIMIT * limit // CAPTION_LIMIT
+    if len(tagged) > markup_limit:
+        raise CaptionError(f"The caption markup is {len(tagged)} characters long; the limit is {markup_limit}.")
     parser = _TaggedParser()
     try:
         parser.feed(_BARE_LT.sub("&lt;", _BARE_AMP.sub("&amp;", tagged)))
@@ -371,10 +379,11 @@ def _parse_tagged(tagged: str) -> tuple[str | None, list[dict]]:
     return text, entities
 
 
-def _too_long(length: int) -> str | None:
-    if length <= CAPTION_LIMIT:
+def _too_long(length: int, limit: int = CAPTION_LIMIT) -> str | None:
+    if length <= limit:
         return None
-    return f"The caption is {length} characters long; the limit is {CAPTION_LIMIT}."
+    what = "text" if limit == TEXT_LIMIT else "caption"
+    return f"The {what} is {length} characters long; the limit is {limit}."
 
 
 def _carried_entities(old_text: str | None, old_entities: list[dict] | None, text: str) -> list[dict]:
@@ -398,17 +407,19 @@ def _carried_entities(old_text: str | None, old_entities: list[dict] | None, tex
 
 
 def tagged_to_caption(
-    tagged: str, old_text: str | None = None, old_entities: list[dict] | None = None
+    tagged: str, old_text: str | None = None, old_entities: list[dict] | None = None,
+    limit: int = CAPTION_LIMIT,
 ) -> tuple[str | None, list[dict] | None]:
     """Tagged text as (plain text, entities) for storage; (None, None) when blank.
 
     Raises CaptionError for unknown tags, bad nesting, unclosed tags, a
-    caption over CAPTION_LIMIT characters or markup over 16 times that.
+    caption over `limit` characters (CAPTION_LIMIT, or TEXT_LIMIT for a text
+    post) or markup over 16 times that.
     """
-    text, entities = _parse_tagged(tagged)
+    text, entities = _parse_tagged(tagged, limit)
     if text is None:
         return None, None
-    error = _too_long(len(text))
+    error = _too_long(len(text), limit)
     if error:
         raise CaptionError(error)
     entities += _carried_entities(old_text, old_entities, text)
@@ -416,34 +427,34 @@ def tagged_to_caption(
     return text, entities or None
 
 
-def signature_fits(text: str | None, signature: str | None) -> bool | None:
+def signature_fits(text: str | None, signature: str | None, limit: int = CAPTION_LIMIT) -> bool | None:
     """Whether the publisher will append the signature (same rule as _post_to_channel)."""
     if not signature:
         return None
     combined = f"{text}\n\n{signature}" if text else signature
-    return len(combined) <= CAPTION_LIMIT
+    return len(combined) <= limit
 
 
-def preview(tagged: str, signature: str | None = None) -> dict:
+def preview(tagged: str, signature: str | None = None, limit: int = CAPTION_LIMIT) -> dict:
     """Live preview for the editor; reports invalid input in "error" and never raises."""
     try:
-        text, entities = _parse_tagged(tagged)
+        text, entities = _parse_tagged(tagged, limit)
     except CaptionError as error:
         return {
             "ok": False,
             "html": None,
             "length": None,
-            "limit": CAPTION_LIMIT,
+            "limit": limit,
             "signature_fits": None,
             "error": error.message,
         }
     length = len(text) if text else 0
-    error = _too_long(length)
+    error = _too_long(length, limit)
     return {
         "ok": error is None,
         "html": None if error else render_html(text, entities),
         "length": length,
-        "limit": CAPTION_LIMIT,
-        "signature_fits": signature_fits(text, signature),
+        "limit": limit,
+        "signature_fits": signature_fits(text, signature, limit),
         "error": error,
     }

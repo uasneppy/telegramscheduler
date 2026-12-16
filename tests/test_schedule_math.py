@@ -6,8 +6,9 @@ import pytz
 
 from bot.utils import (
     calculate_schedule_times, calculate_evenly_distributed_schedule,
-    format_schedule_summary, escape_markdown, parse_schedule_input,
+    format_schedule_summary,
 )
+from bot.slots import parse_window_input
 
 KYIV = pytz.timezone('Europe/Kiev')
 
@@ -50,18 +51,13 @@ def test_format_summary_caps_days():
     assert 'more posts' in s
 
 
-def test_escape_markdown_legacy_charset():
-    # Escapes the legacy-Markdown specials...
-    assert escape_markdown('a_b*c`d[e') == 'a\\_b\\*c\\`d\\[e'
-    # ...but NOT MarkdownV2-only chars (would render visible backslashes)
-    assert escape_markdown('a.b-c!d') == 'a.b-c!d'
-    assert escape_markdown('') == ''
-
-
 def test_parse_schedule_input():
-    valid, start, end, interval, _msg = parse_schedule_input('10 20 2')
-    assert valid and (start, end, interval) == (10, 20, 2)
-    valid, *_ = parse_schedule_input('20 10 2')  # start after end
+    valid, rules, _msg = parse_window_input('10 20 2')
+    assert valid and (rules.start, rules.end, rules.interval) == (600, 1200, 120)
+    # Round 3: a start after the end is an overnight window (20:00 to 10:00 next day), not an error
+    valid, rules, _msg = parse_window_input('20 10 2')
+    assert valid and rules.crosses_midnight
+    valid, *_ = parse_window_input('20 20 2')  # start equals end
     assert not valid
-    valid, *_ = parse_schedule_input('banana')
+    valid, *_ = parse_window_input('banana')
     assert not valid

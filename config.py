@@ -20,6 +20,12 @@ def _parse_allowed_user_ids(raw):
                 ids.add(int(part))
             except ValueError:
                 raise ValueError(f"ALLOWED_USER_IDS contains a non-numeric entry: {part!r}")
+    if raw and not ids:
+        # Set, but to nothing usable (" , ", "   "): a typo must not open the bot to everyone
+        raise ValueError(
+            f"ALLOWED_USER_IDS is set to {raw!r} but lists no user ID. "
+            "Fix it, or remove the variable to run the bot open to everyone."
+        )
     return ids
 
 ALLOWED_USER_IDS = _parse_allowed_user_ids(os.getenv("ALLOWED_USER_IDS"))
@@ -27,6 +33,32 @@ ALLOWED_USER_IDS = _parse_allowed_user_ids(os.getenv("ALLOWED_USER_IDS"))
 # Optional: chat ID that receives unexpected-error reports (e.g. your own
 # Telegram user ID). Unset = errors only go to the log.
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID") or None
+
+
+def _parse_bool(raw, default):
+    """An on/off env switch: false/0/no/off is off, true/1/yes/on is on, unset or empty is the default."""
+    value = (raw or "").strip().lower()
+    if value in ("false", "0", "no", "off"):
+        return False
+    if value in ("true", "1", "yes", "on"):
+        return True
+    return default
+
+
+def _parse_hour(raw, default):
+    """An hour of the day (0-23); anything else is the default."""
+    try:
+        hour = int((raw or "").strip())
+    except ValueError:
+        return default
+    return hour if 0 <= hour <= 23 else default
+
+
+# Nightly off-site backup: once a night a compressed copy of the database is sent to
+# ADMIN_CHAT_ID as a document (only when ADMIN_CHAT_ID is set). NIGHTLY_DB_BACKUP=false
+# turns it off; NIGHTLY_DB_BACKUP_HOUR is the hour it runs, Kyiv time (default 4).
+NIGHTLY_DB_BACKUP = _parse_bool(os.getenv("NIGHTLY_DB_BACKUP"), default=True)
+NIGHTLY_DB_BACKUP_HOUR = _parse_hour(os.getenv("NIGHTLY_DB_BACKUP_HOUR"), default=4)
 
 # Channel configuration (optional - bot supports multi-channel)
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", None)
@@ -46,8 +78,11 @@ try:
 except ValueError:
     WEB_PORT = 8080
 
-# Timezone settings
-TIMEZONE = "Europe/Kiev"  # Kyiv timezone
+# Timezone settings. "Europe/Kyiv" is the current IANA name; "Europe/Kiev" is the
+# deprecated alias of the same zone (bot/utils.py falls back to it on a pytz too old
+# to know the new name).
+TIMEZONE = "Europe/Kyiv"
+LEGACY_TIMEZONE = "Europe/Kiev"
 
 # Default scheduling settings
 DEFAULT_START_HOUR = 10  # 10 AM
@@ -65,31 +100,5 @@ try:
 except ValueError:
     MAX_USER_STORAGE_MB = 2048
 
-# Bot states
-class BotStates:
-    IDLE = "idle"
-    MODE1_PHOTOS = "mode1_photos"
-    MODE2_PHOTOS = "mode2_photos"
-    MODE2_DESCRIPTION = "mode2_description"
-    WAITING_SCHEDULE_INPUT = "waiting_schedule_input"
-    WAITING_DATE_INPUT = "waiting_date_input"
-    WAITING_DESCRIPTION_INPUT = "waiting_description_input"
-    WAITING_CHANNEL_ID = "waiting_channel_id"
-    WAITING_CHANNEL_NAME = "waiting_channel_name"
-    RECURRING_MODE = "recurring_mode"
-    RECURRING_DESCRIPTION = "recurring_description"
-    RECURRING_SCHEDULE = "recurring_schedule"
-    BATCH_MODE1_PHOTOS = "batch_mode1_photos"
-    BATCH_MODE2_PHOTOS = "batch_mode2_photos"
-    BATCH_MODE2_DESCRIPTION = "batch_mode2_description"
-    WAITING_BATCH_NAME = "waiting_batch_name"
-    MULTI_BATCH_MENU = "multi_batch_menu"
-    WAITING_BULK_EDIT_INPUT = "waiting_bulk_edit_input"
-    PREVIEW_MODE = "preview_mode"
-    MODE3_UPLOADING = "mode3_uploading"
-    MODE3_CAPTIONING = "mode3_captioning"
-    EDIT_POSTS_MENU = "edit_posts_menu"
-    EDIT_POST_CAPTION = "edit_post_caption"
-    EDIT_POST_MEDIA = "edit_post_media"
-    EDIT_POST_SCHEDULE = "edit_post_schedule"
-    WAITING_CAPTION_EDIT = "waiting_caption_edit"
+# Conversation states live in bot/states.py; the name stays importable from here.
+from bot.states import BotStates  # noqa: E402,F401

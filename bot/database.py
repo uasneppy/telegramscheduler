@@ -6,10 +6,12 @@ import sqlite3
 import json
 import logging
 import os
-from datetime import datetime, timedelta
+import re
+from datetime import date, datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
 from config import DATABASE_PATH, UPLOADS_DIR
+from .states import BotStates
 from .utils import get_kyiv_timezone
 
 logger = logging.getLogger(__name__)
@@ -84,7 +86,7 @@ def init_database():
         CREATE TABLE IF NOT EXISTS posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id INTEGER NOT NULL,
-            file_path TEXT NOT NULL,
+            file_path TEXT,
             description TEXT,
             scheduled_time TIMESTAMP,
             status TEXT DEFAULT 'pending',
@@ -269,6 +271,24 @@ def init_database():
     except sqlite3.OperationalError:
         pass
 
+    # --- Publisher (round 2) migrations -------------------------------------------------
+    # posted_*: where a published post landed (the latest run of a recurring post);
+    # albums list every message id. recurring_slot_time: the grid slot the next run of
+    # a recurring post belongs to (see _migrate_publisher_round2).
+    publisher_columns = [
+        ('posted_chat_id', 'INTEGER'),
+        ('posted_message_id', 'INTEGER'),
+        ('posted_message_ids_json', 'TEXT'),
+        ('recurring_slot_time', 'TIMESTAMP'),
+    ]
+    for column_name, column_def in publisher_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    _migrate_publisher_round2(cursor)
+
     # Web board sign-in: single-use login tokens and browser sessions (hashes only)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS web_login_tokens (
@@ -299,6 +319,33 @@ def init_database():
         )
     ''')
 
+    # --- Backups migration: a stable key per post, so restoring the same backup
+    # twice with "Add" finds the posts it already restored (NULL = "post-<id>").
+    try:
+        cursor.execute('ALTER TABLE posts ADD COLUMN backup_key TEXT')
+        logger.info("Added backup_key column to posts table")
+    except sqlite3.OperationalError:
+        pass
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_backup_key ON posts(user_id, backup_key)')
+
+    _migrate_channel_options(cursor)
+    # --- Board round 3: evergreen (reuse old posts when a channel's queue runs low) -------
+    # posts.evergreen: the owner marked the post for reuse (its files are kept after
+    # publishing). user_channels.evergreen_*: the channel's opt-in, the queue size that
+    # triggers a refill, and the fewest days between two publications of one post.
+    evergreen_columns = [
+        ('posts', 'evergreen', 'INTEGER DEFAULT 0'),
+        ('user_channels', 'evergreen_enabled', 'INTEGER DEFAULT 0'),
+        ('user_channels', 'evergreen_threshold', 'INTEGER DEFAULT 3'),
+        ('user_channels', 'evergreen_min_days', 'INTEGER DEFAULT 30'),
+    ]
+    for table, column_name, column_def in evergreen_columns:
+        try:
+            cursor.execute(f'ALTER TABLE {table} ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to {table} table")
+        except sqlite3.OperationalError:
+            pass
+
     # Indexes for the hot query patterns (scheduler polling, per-user views)
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_time)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_status ON posts(user_id, status)')
@@ -313,11 +360,241 @@ def init_database():
         )
     ''')
 
+    # --- Content (round 3) migrations ---------------------------------------------------
+    # file_id/file_unique_id: the Telegram file a single post's media came from, so it is
+    # sent by id (a file over 20 MB is never downloaded, so it has no local copy; album
+    # items keep theirs in media_bundle_json). buttons_json: link buttons under the post,
+    # [[{"text": ..., "url": ...}, ...], ...]. Text posts have no file at all, so
+    # posts.file_path may be NULL (_migrate_content_nullable_file_path).
+    content_columns = [
+        ('file_id', 'TEXT'),
+        ('file_unique_id', 'TEXT'),
+        ('buttons_json', 'TEXT'),
+    ]
+    for column_name, column_def in content_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    # A post whose file is replaced (bot edit, web board, ...) no longer has that file's id;
+    # a statement that sets a new file_id along with the file keeps it.
+    cursor.execute('''
+        CREATE TRIGGER IF NOT EXISTS posts_forget_replaced_file_id
+        AFTER UPDATE OF file_path ON posts
+        WHEN NEW.file_path IS NOT OLD.file_path
+             AND NEW.file_id IS OLD.file_id
+             AND OLD.file_id IS NOT NULL
+        BEGIN
+            UPDATE posts SET file_id = NULL, file_unique_id = NULL WHERE id = NEW.id;
+        END
+    ''')
+
     _migrate_datetime_formats(cursor)
 
+    _migrate_posting_slots(cursor)
+
     conn.commit()
+    # Last, so the rebuilt table keeps every column, index and trigger made above
+    _migrate_content_nullable_file_path(conn)
     conn.close()
     logger.info("Database initialized successfully")
+
+
+def _posts_file_path_not_null(conn) -> bool:
+    for column in conn.execute("PRAGMA table_info(posts)").fetchall():
+        if column[1] == 'file_path':
+            return bool(column[3])
+    return False
+
+
+def _migrate_content_nullable_file_path(conn):
+    """Drop NOT NULL from posts.file_path (text posts have no file).
+
+    SQLite can't alter a column's constraint, so the table is rebuilt the way the
+    SQLite docs describe ("Making Other Kinds Of Table Schema Changes"): its own
+    CREATE statement minus the NOT NULL makes a new table with every column in the
+    same order, the rows are copied with their ids, the old table is dropped and the
+    new one renamed, and the indexes, triggers and views that belong to it are made
+    again from their stored SQL. The AUTOINCREMENT counter is kept, so an id is never
+    reused (backups key restored posts by id). One transaction: an error leaves the
+    old table as it was. Runs once: a nullable file_path is left alone.
+    """
+    if not _posts_file_path_not_null(conn):
+        return
+    old_isolation = conn.isolation_level
+    conn.isolation_level = None  # explicit BEGIN/COMMIT below
+    foreign_keys = conn.execute('PRAGMA foreign_keys').fetchone()[0]
+    conn.execute('PRAGMA foreign_keys=OFF')  # can't change inside a transaction
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        try:
+            if not _posts_file_path_not_null(conn):  # another process did it meanwhile
+                conn.execute('ROLLBACK')
+                return
+            table_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'posts'").fetchone()[0]
+            new_sql, changed = re.subn(r'(\bfile_path\s+TEXT)\s+NOT\s+NULL', r'\1', table_sql,
+                                       count=1, flags=re.IGNORECASE)
+            new_sql, named = re.subn(r'^\s*CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?posts["`\]]?',
+                                     'CREATE TABLE posts_content_rebuild', new_sql, count=1,
+                                     flags=re.IGNORECASE)
+            if not (changed and named):
+                raise RuntimeError(f"unexpected posts table definition: {table_sql!r}")
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()]
+            # Everything stored SQL that goes with the table: its indexes and triggers
+            # (dropped with it) and any view or other table's trigger that names it
+            # (dropped here, so the rename doesn't trip over a reference to a missing table)
+            dependents = [
+                (kind, name, sql, table)
+                for kind, name, table, sql in conn.execute(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_master "
+                    "WHERE type IN ('index', 'trigger', 'view') AND sql IS NOT NULL").fetchall()
+                if table == 'posts' or (kind != 'index' and re.search(r'\bposts\b', sql, re.IGNORECASE))
+            ]
+            sequence = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'posts'").fetchone()
+
+            for kind, name, _sql, table in dependents:
+                if table != 'posts':
+                    conn.execute(f'DROP {kind.upper()} "{name}"')
+            conn.execute(new_sql)
+            column_list = ', '.join(f'"{name}"' for name in columns)
+            conn.execute(f'INSERT INTO posts_content_rebuild ({column_list}) SELECT {column_list} FROM posts')
+            conn.execute('DROP TABLE posts')
+            conn.execute('ALTER TABLE posts_content_rebuild RENAME TO posts')
+            for _kind, _name, sql, _table in dependents:
+                conn.execute(sql)
+            if sequence is not None:
+                updated = conn.execute("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'posts'",
+                                       (sequence[0],)).rowcount
+                if not updated:
+                    conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('posts', ?)", (sequence[0],))
+            if _posts_file_path_not_null(conn):
+                raise RuntimeError("file_path is still NOT NULL after the rebuild")
+            conn.execute('COMMIT')
+        except BaseException:
+            conn.execute('ROLLBACK')
+            raise
+        # Rows were copied as they were, so this only reports what was already there
+        violations = conn.execute('PRAGMA foreign_key_check(posts)').fetchall()
+        if violations:
+            logger.warning(f"posts has {len(violations)} row(s) pointing at a missing batch (kept as they were)")
+        logger.info("Rebuilt the posts table: file_path may now be empty (text posts)")
+    finally:
+        conn.execute(f'PRAGMA foreign_keys={"ON" if foreign_keys else "OFF"}')
+        conn.isolation_level = old_isolation
+
+
+def _migrate_publisher_round2(cursor):
+    """Keep a recurring series on its grid when one run is moved.
+
+    Retry, Post now, an edit of one run and the startup/monitor rescue all move a
+    recurring post's scheduled_time. The first such move records the time it
+    replaced in recurring_slot_time, so the next run is computed from the series'
+    own slot, not from when this run happened to go out. The publisher sets the
+    slot itself whenever it arms the next run, so a statement that sets the slot
+    is left alone.
+    """
+    cursor.execute('''
+        CREATE TRIGGER IF NOT EXISTS posts_keep_recurring_slot
+        AFTER UPDATE OF scheduled_time ON posts
+        WHEN NEW.is_recurring
+             AND OLD.scheduled_time IS NOT NULL
+             AND NEW.scheduled_time IS NOT OLD.scheduled_time
+             AND OLD.recurring_slot_time IS NULL
+             AND NEW.recurring_slot_time IS NULL
+        BEGIN
+            UPDATE posts SET recurring_slot_time = OLD.scheduled_time WHERE id = NEW.id;
+        END
+    ''')
+
+
+def _migrate_channel_options(cursor):
+    """Channel options (round 3): publishing options per channel, overrides per post, auto-delete.
+
+    user_channels.opt_*: the channel's defaults (silent, protected content, spoiler
+    blur, caption above media, pin mode, auto-delete delay in minutes).
+    posts.opt_*: per-post overrides, NULL = the channel's default.
+    scheduled_deletions: published messages waiting to be deleted (one row per
+    publish, so every run of a recurring post gets its own); re-armed at startup.
+    See bot/channel_options.py.
+    """
+    channel_columns = [
+        ('opt_silent', 'INTEGER DEFAULT 0'),
+        ('opt_protect', 'INTEGER DEFAULT 0'),
+        ('opt_spoiler', 'INTEGER DEFAULT 0'),
+        ('opt_caption_above', 'INTEGER DEFAULT 0'),
+        ('opt_pin', 'TEXT'),
+        ('opt_delete_after_minutes', 'INTEGER'),
+    ]
+    for column_name, column_def in channel_columns:
+        try:
+            cursor.execute(f'ALTER TABLE user_channels ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to user_channels table")
+        except sqlite3.OperationalError:
+            pass
+    post_columns = [
+        ('opt_spoiler', 'INTEGER'),
+        ('opt_pin', 'TEXT'),
+        ('opt_delete_after_minutes', 'INTEGER'),
+    ]
+    for column_name, column_def in post_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS scheduled_deletions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            message_ids_json TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            created_at TEXT
+        )
+    ''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_scheduled_deletions_status ON scheduled_deletions(status, due_at)')
+
+
+def _migrate_posting_slots(cursor):
+    """Posting slots (round 3): minute windows, random spread, per-channel schedules.
+
+    scheduling_config keeps its hour columns; the *_min columns, when set, hold
+    the user's window and interval in minutes (NULL: use the hour columns, as
+    every existing row does). channel_schedules holds a channel's own rules;
+    a NULL column means "use the user's default".
+    """
+    slot_columns = [
+        ('window_start_min', 'INTEGER'),
+        ('window_end_min', 'INTEGER'),
+        ('interval_min', 'INTEGER'),
+        ('jitter_min', 'INTEGER DEFAULT 0'),
+    ]
+    for column_name, column_def in slot_columns:
+        try:
+            cursor.execute(f'ALTER TABLE scheduling_config ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to scheduling_config table")
+        except sqlite3.OperationalError:
+            pass
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS channel_schedules (
+            user_id INTEGER NOT NULL,
+            channel_id TEXT NOT NULL,
+            window_start_min INTEGER,
+            window_end_min INTEGER,
+            interval_min INTEGER,
+            jitter_min INTEGER,
+            weekdays TEXT,
+            blackouts_json TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (user_id, channel_id)
+        )
+    ''')
 
 
 def _migrate_datetime_formats(cursor):
@@ -374,12 +651,18 @@ class Database:
         return conn
     
     @staticmethod
-    def add_post(user_id: int, file_path: str, media_type: str = 'photo', description: Optional[str] = None, 
+    def add_post(user_id: int, file_path: Optional[str], media_type: str = 'photo', description: Optional[str] = None,
                  scheduled_time: Optional[datetime] = None, mode: int = 1, channel_id: Optional[str] = None,
                  is_recurring: bool = False, recurring_interval_hours: Optional[int] = None,
                  recurring_end_date: Optional[datetime] = None, recurring_count: Optional[int] = None,
-                 media_bundle_json: Optional[str] = None, caption_entities: Optional[str] = None) -> int:
-        """Add a new post to the database"""
+                 media_bundle_json: Optional[str] = None, caption_entities: Optional[str] = None,
+                 file_id: Optional[str] = None, file_unique_id: Optional[str] = None,
+                 buttons_json: Optional[str] = None) -> int:
+        """Add a new post to the database.
+
+        file_path is None for a text post (media_type 'text', the text in description)
+        and for a file kept only as a Telegram file_id (too big for the bot to download).
+        """
         
         # SECURITY CHECK: Verify user owns the channel before creating the post
         if channel_id and not Database.user_has_channel(user_id, channel_id):
@@ -393,11 +676,11 @@ class Database:
         cursor.execute('''
             INSERT INTO posts (user_id, file_path, media_type, description, scheduled_time, mode, channel_id,
                              is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, 
-                             media_bundle_json, caption_entities)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             media_bundle_json, caption_entities, file_id, file_unique_id, buttons_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (user_id, file_path, media_type, description, serialize_dt(scheduled_time), mode, channel_id,
               is_recurring, recurring_interval_hours, serialize_dt(recurring_end_date), recurring_count,
-              media_bundle_json, caption_entities))
+              media_bundle_json, caption_entities, file_id, file_unique_id, buttons_json))
         
         post_id = cursor.lastrowid
         conn.commit()
@@ -437,7 +720,8 @@ class Database:
             SELECT id, user_id, file_path, media_type, description, scheduled_time, mode,
                    channel_id, is_recurring, recurring_interval_hours, recurring_end_date,
                    recurring_count, media_bundle_json, status, created_at, posted_at,
-                   batch_id, retry_count, last_retry_at, failure_reason, cleanup_date, caption_entities
+                   batch_id, retry_count, last_retry_at, failure_reason, cleanup_date, caption_entities,
+                   file_id, file_unique_id, buttons_json
             FROM posts
             WHERE id = ?
         ''', (post_id,))
@@ -470,7 +754,10 @@ class Database:
             'last_retry_at': Database._parse_datetime(row[18]),
             'failure_reason': row[19],
             'cleanup_date': Database._parse_datetime(row[20]),
-            'caption_entities': row[21]
+            'caption_entities': row[21],
+            'file_id': row[22],
+            'file_unique_id': row[23],
+            'buttons_json': row[24],
         }
 
     @staticmethod
@@ -498,7 +785,8 @@ class Database:
         
         cursor.execute(f'''
             SELECT id, user_id, file_path, media_type, description, scheduled_time, mode, channel_id,
-                   is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, recurring_posted_count, media_bundle_json
+                   is_recurring, recurring_interval_hours, recurring_end_date, recurring_count, recurring_posted_count, media_bundle_json,
+                   file_id, buttons_json
             FROM posts
             WHERE {where_clause}
             ORDER BY scheduled_time ASC, COALESCE(sort_key, id) ASC
@@ -520,7 +808,9 @@ class Database:
                 'recurring_end_date': datetime.fromisoformat(row[10]) if row[10] else None,
                 'recurring_count': row[11],
                 'recurring_posted_count': row[12] or 0,
-                'media_bundle_json': row[13]
+                'media_bundle_json': row[13],
+                'file_id': row[14],
+                'buttons_json': row[15],
             })
         
         conn.close()
@@ -571,6 +861,132 @@ class Database:
         conn.close()
         return claimed
 
+    # --- Publisher (round 2): writes on a post claimed for sending ------------------------
+    # Every outcome write below applies only while the post is still 'sending', so a post
+    # the user deleted (or the bot removed) during its send keeps what the user did.
+
+    @staticmethod
+    def _update_if_sending(post_id: int, assignments: str, params: tuple) -> bool:
+        conn = Database.get_connection()
+        try:
+            cursor = conn.execute(
+                f"UPDATE posts SET {assignments} WHERE id = ? AND status = 'sending'",
+                (*params, post_id)
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_sending_post_posted(post_id: int) -> bool:
+        """'sending' -> 'posted'. False if the post was deleted or changed during the send."""
+        return Database._update_if_sending(post_id, "status = 'posted', posted_at = ?", (kyiv_now_iso(),))
+
+    @staticmethod
+    def fail_sending_post(post_id: int, failure_reason: str) -> bool:
+        """'sending' -> 'failed' with a reason. False if the post is no longer being sent."""
+        changed = Database._update_if_sending(post_id, "status = 'failed', failure_reason = ?", (failure_reason,))
+        if changed:
+            logger.warning(f"Marked post {post_id} as failed: {failure_reason}")
+        return changed
+
+    @staticmethod
+    def release_sending_post(post_id: int) -> bool:
+        """'sending' -> 'pending' for a send that certainly never reached Telegram."""
+        return Database._update_if_sending(post_id, "status = 'pending'", ())
+
+    @staticmethod
+    def touch_sending_post(post_id: int) -> bool:
+        """Mark the moment a send attempt starts (a long pacing wait is not a stuck send)."""
+        return Database._update_if_sending(post_id, "last_retry_at = ?", (kyiv_now_iso(),))
+
+    @staticmethod
+    def schedule_next_recurring_run(post_id: int, next_time: datetime) -> bool:
+        """Set a recurring post's next run after a successful send and return it to 'pending'.
+
+        The next run is also its grid slot, and the monitor's rescue counter starts
+        again. False (nothing changed) if the post was deleted during the send.
+        """
+        when = serialize_dt(next_time)
+        return Database._update_if_sending(
+            post_id,
+            "scheduled_time = ?, recurring_slot_time = ?, status = 'pending', retry_count = 0",
+            (when, when)
+        )
+
+    @staticmethod
+    def save_published_message(post_id: int, chat_id, message_ids: List[int]):
+        """Record where a send landed: the chat id and the message id(s) (albums: all of them).
+
+        Written whatever the post's status, so a post deleted while it was being sent
+        still says which message is in the channel.
+        """
+        if chat_id is None or not message_ids:
+            return
+        conn = Database.get_connection()
+        try:
+            conn.execute(
+                "UPDATE posts SET posted_chat_id = ?, posted_message_id = ?, posted_message_ids_json = ? WHERE id = ?",
+                (int(chat_id), int(message_ids[0]), json.dumps([int(m) for m in message_ids]), post_id)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_published_message(post_id: int) -> Optional[Dict]:
+        """Where a published post is: {'chat_id', 'message_id', 'message_ids'}, or None.
+
+        message_id is the first (for an album) message; message_ids lists all of them.
+        For a recurring post it is the latest run.
+        """
+        conn = Database.get_connection()
+        try:
+            found = conn.execute(
+                "SELECT posted_chat_id, posted_message_id, posted_message_ids_json FROM posts WHERE id = ?",
+                (post_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if not found or found[0] is None or found[1] is None:
+            return None
+        chat_id, message_id, ids_json = found
+        try:
+            message_ids = [int(m) for m in json.loads(ids_json)] if ids_json else [message_id]
+        except (ValueError, TypeError):
+            message_ids = [message_id]
+        return {'chat_id': chat_id, 'message_id': message_id, 'message_ids': message_ids}
+
+    @staticmethod
+    def get_channels_with_pending_posts() -> List[Dict]:
+        """Every (owner, channel) that has pending posts, scheduled or queued.
+
+        Returns dicts with user_id, channel_id, channel_name (the owner's name for the
+        channel, or the id when none is stored), post_count and next_time (the earliest
+        scheduled time, None when all are queued).
+        """
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT p.user_id, p.channel_id, MAX(uc.channel_name), COUNT(*), MIN(p.scheduled_time)
+                FROM posts p
+                LEFT JOIN user_channels uc
+                       ON uc.user_id = p.user_id AND uc.channel_id = p.channel_id
+                WHERE p.status = 'pending' AND p.channel_id IS NOT NULL AND p.channel_id != ''
+                GROUP BY p.user_id, p.channel_id
+                ORDER BY p.user_id, p.channel_id
+            ''').fetchall()
+        finally:
+            conn.close()
+        return [{
+            'user_id': user_id,
+            'channel_id': channel_id,
+            'channel_name': name or str(channel_id),
+            'post_count': count,
+            'next_time': Database._parse_datetime(next_time),
+        } for user_id, channel_id, name, count, next_time in rows]
+
     @staticmethod
     def fail_stale_sending_posts(reason: str, max_age_minutes: int = 30) -> List[Tuple[int, int]]:
         """Mark posts stuck in 'sending' as failed; returns their (post_id, user_id).
@@ -602,6 +1018,32 @@ class Database:
         if stuck:
             logger.warning(f"Marked {len(stuck)} posts stuck in 'sending' as failed: {[p for p, _ in stuck]}")
         return stuck
+
+    @staticmethod
+    def set_scheduled_times(post_times: List[Tuple[int, datetime]]) -> List[int]:
+        """Give each listed post its time while it is still pending; returns the ids changed.
+
+        One short write transaction for the whole list (the scheduler awaits
+        nothing inside it), so other writers wait milliseconds, not seconds.
+        """
+        if not post_times:
+            return []
+        conn = Database.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('BEGIN IMMEDIATE')
+            changed = []
+            for post_id, scheduled_time in post_times:
+                cursor.execute(
+                    "UPDATE posts SET scheduled_time = ? WHERE id = ? AND status = 'pending'",
+                    (serialize_dt(scheduled_time), post_id)
+                )
+                if cursor.rowcount > 0:
+                    changed.append(post_id)
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
 
     @staticmethod
     def reschedule_recurring_post(post_id: int, next_time: datetime):
@@ -923,151 +1365,6 @@ class Database:
         return changed
 
     @staticmethod
-    def reschedule_all_posts_from_today(user_id: int, start_hour: int, end_hour: int, interval_hours: int, channel_id: Optional[str] = None) -> int:
-        """Reschedule all pending posts starting from today with custom hours, interleaving channels"""
-        from .utils import get_kyiv_timezone, calculate_schedule_times
-        from collections import defaultdict
-        
-        # Validate input parameters
-        if not isinstance(start_hour, int) or not (0 <= start_hour <= 23):
-            logger.error(f"Invalid start_hour: {start_hour}. Must be 0-23.")
-            return 0
-        
-        if not isinstance(end_hour, int) or not (0 <= end_hour <= 23):
-            logger.error(f"Invalid end_hour: {end_hour}. Must be 0-23.")
-            return 0
-        
-        if start_hour >= end_hour:
-            logger.error(f"Invalid schedule: start_hour ({start_hour}) must be less than end_hour ({end_hour})")
-            return 0
-        
-        if not isinstance(interval_hours, int) or interval_hours < 1:
-            logger.error(f"Invalid interval_hours: {interval_hours}. Must be >= 1.")
-            return 0
-        
-        time_window = end_hour - start_hour
-        if interval_hours > time_window:
-            logger.error(f"Invalid interval_hours: {interval_hours}. Cannot exceed time window ({time_window} hours)")
-            return 0
-        
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        try:
-            # Get all pending posts for the user with their channel info
-            conditions = ["user_id = ?", "status = 'pending'"]
-            params = [user_id]
-            
-            if channel_id:
-                conditions.append("channel_id = ?")
-                params.append(channel_id)
-            
-            where_clause = " AND ".join(conditions)
-            
-            cursor.execute(f'''
-                SELECT id, channel_id FROM posts 
-                WHERE {where_clause}
-                ORDER BY created_at ASC
-            ''', params)
-            
-            posts_data = cursor.fetchall()
-            
-            if not posts_data:
-                conn.close()
-                return 0
-            
-            # Group posts by channel for simultaneous scheduling
-            posts_by_channel = defaultdict(list)
-            for post_id, channel_id_val in posts_data:
-                posts_by_channel[channel_id_val].append(post_id)
-            
-            # Calculate how many time slots we need (based on max posts per channel)
-            max_posts_per_channel = max(len(posts) for posts in posts_by_channel.values())
-            
-            # Calculate schedule times for the number of time slots we need.
-            # Work in naive Kyiv wall-clock time (timedelta on pytz-aware
-            # datetimes keeps a stale offset across DST transitions); localize
-            # at write time below.
-            kyiv_tz = get_kyiv_timezone()
-            current_time = datetime.now(kyiv_tz).replace(tzinfo=None)
-
-            # First, try to use remaining slots today
-            next_slot = current_time.replace(minute=0, second=0, microsecond=0)
-            
-            # Find next available slot (round up to next interval)
-            max_iterations = 48  # Prevent infinite loop
-            iterations = 0
-            while iterations < max_iterations:
-                iterations += 1
-                
-                # Check if current slot is valid
-                if (next_slot > current_time and 
-                    start_hour <= next_slot.hour < end_hour and
-                    (next_slot.hour - start_hour) % interval_hours == 0):
-                    break
-                    
-                next_slot += timedelta(hours=1)
-                
-                # If we've gone past end_hour, move to tomorrow's start_hour
-                if next_slot.hour >= end_hour:
-                    next_slot = (next_slot + timedelta(days=1)).replace(hour=start_hour, minute=0, second=0, microsecond=0)
-                    break
-            
-            # Start scheduling from the next available slot (today if possible, tomorrow if not)
-            today = next_slot
-            
-            # Use a custom schedule generation that respects our starting point
-            time_slot_times = []
-            current_slot = today
-            
-            for i in range(max_posts_per_channel):
-                time_slot_times.append(current_slot)
-                
-                # Calculate next slot
-                current_slot += timedelta(hours=interval_hours)
-                
-                # If we go past or reach end_hour, move to next day's start_hour
-                if current_slot.hour >= end_hour or current_slot.hour < start_hour:
-                    # Move to the next day at start_hour
-                    current_slot = current_slot.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-                    # If we haven't actually moved forward a day yet, add a day
-                    if current_slot <= time_slot_times[-1]:
-                        current_slot += timedelta(days=1)
-            
-            # Localize each wall-clock slot with its correct DST offset
-            time_slot_times = [kyiv_tz.localize(t) for t in time_slot_times]
-
-            # Schedule all channels simultaneously at each time slot
-            total_posts_scheduled = 0
-            for time_slot_index in range(max_posts_per_channel):
-                scheduled_time = time_slot_times[time_slot_index]
-                
-                # At each time slot, schedule one post from each channel (if available)
-                for channel, posts in posts_by_channel.items():
-                    if time_slot_index < len(posts):
-                        post_id = posts[time_slot_index]
-                        cursor.execute('''
-                            UPDATE posts
-                            SET scheduled_time = ?, retry_count = 0, failure_reason = NULL
-                            WHERE id = ? AND user_id = ?
-                        ''', (serialize_dt(scheduled_time), post_id, user_id))
-                        total_posts_scheduled += 1
-            
-            logger.info(f"Scheduled {total_posts_scheduled} posts across {len(posts_by_channel)} channels for simultaneous posting - all channels post at same time slots")
-            
-            conn.commit()
-            conn.close()
-            
-            logger.info(f"Rescheduled {total_posts_scheduled} posts for user {user_id} starting from {today} with simultaneous channel scheduling")
-            return total_posts_scheduled
-            
-        except Exception as e:
-            logger.error(f"Error rescheduling posts: {e}")
-            conn.rollback()
-            conn.close()
-            return 0
-    
-    @staticmethod
     def get_overdue_posts(user_id: int, channel_id: Optional[str] = None) -> List[Dict]:
         """Get all overdue posts for a user (scheduled time is in the past but status is still pending)"""
         from .utils import get_kyiv_timezone
@@ -1120,150 +1417,6 @@ class Database:
         return posts
     
     @staticmethod
-    def reschedule_overdue_posts_to_next_slots(user_id: int, overdue_post_ids: List[int], channel_id: Optional[str] = None) -> int:
-        """Reschedule overdue posts to the next available time slots, moving the queue forward"""
-        from .utils import get_kyiv_timezone
-        
-        # Validate input
-        if not overdue_post_ids:
-            logger.info("No overdue posts to reschedule")
-            return 0
-        
-        if not isinstance(overdue_post_ids, list):
-            logger.error(f"Invalid overdue_post_ids type: {type(overdue_post_ids)}. Must be a list.")
-            return 0
-            
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        try:
-            # Get user's scheduling configuration
-            start_hour, end_hour, interval_hours = Database.get_scheduling_config(user_id)
-            schedule_config = {
-                'start_hour': start_hour,
-                'end_hour': end_hour,
-                'interval_hours': interval_hours
-            }
-            
-            # Get all future scheduled posts for the user (and channel if specified)
-            conditions = ["user_id = ?", "status = 'pending'", "scheduled_time IS NOT NULL"]
-            params = [user_id]
-            
-            kyiv_tz = get_kyiv_timezone()
-            current_time = datetime.now(kyiv_tz)
-            conditions.append("scheduled_time >= ?")
-            params.append(current_time.isoformat())
-            
-            if channel_id:
-                conditions.append("channel_id = ?")
-                params.append(channel_id)
-            
-            where_clause = " AND ".join(conditions)
-            
-            cursor.execute(f'''
-                SELECT id, scheduled_time FROM posts 
-                WHERE {where_clause}
-                ORDER BY scheduled_time ASC
-            ''', params)
-            
-            future_posts = cursor.fetchall()
-            
-            # Calculate new schedule times starting from the next available slot
-            kyiv_tz = get_kyiv_timezone()
-            now = datetime.now(kyiv_tz)
-            
-            # Find next valid scheduling time
-            next_time = now.replace(minute=0, second=0, microsecond=0)
-            
-            # Ensure we're within the daily schedule
-            if next_time.hour < schedule_config['start_hour']:
-                next_time = next_time.replace(hour=schedule_config['start_hour'])
-            elif next_time.hour >= schedule_config['end_hour']:
-                next_time = next_time.replace(hour=schedule_config['start_hour']) + timedelta(days=1)
-            else:
-                # Round up to the next interval
-                hours_since_start = next_time.hour - schedule_config['start_hour']
-                intervals_passed = hours_since_start // schedule_config['interval_hours']
-                next_hour = schedule_config['start_hour'] + (intervals_passed + 1) * schedule_config['interval_hours']
-                
-                # If next_hour exceeds end_hour, move to next day
-                if next_hour >= schedule_config['end_hour']:
-                    next_time = next_time.replace(hour=schedule_config['start_hour']) + timedelta(days=1)
-                else:
-                    next_time = next_time.replace(hour=next_hour)
-            
-            # If there are existing scheduled posts, start after the last one
-            if future_posts:
-                last_scheduled = datetime.fromisoformat(future_posts[-1][1])
-                # Add the interval to get the next slot after existing posts
-                next_time = last_scheduled + timedelta(hours=schedule_config['interval_hours'])
-                
-                # Ensure it's within daily schedule bounds
-                while next_time.hour < schedule_config['start_hour'] or next_time.hour >= schedule_config['end_hour']:
-                    next_time = next_time.replace(hour=schedule_config['start_hour'])
-                    if next_time <= last_scheduled:
-                        next_time += timedelta(days=1)
-            
-            # Reschedule overdue posts to new time slots
-            updated_count = 0
-            new_schedules = []
-            
-            for post_id in overdue_post_ids:
-                # Update the post's scheduled time
-                cursor.execute('''
-                    UPDATE posts SET scheduled_time = ? 
-                    WHERE id = ? AND user_id = ? AND status = 'pending'
-                ''', (next_time.isoformat(), post_id, user_id))
-                
-                if cursor.rowcount > 0:
-                    new_schedules.append((post_id, next_time))
-                    updated_count += 1
-                    
-                    # Calculate next time slot
-                    next_time += timedelta(hours=schedule_config['interval_hours'])
-                    
-                    # Handle day boundaries
-                    while next_time.hour < schedule_config['start_hour'] or next_time.hour >= schedule_config['end_hour']:
-                        next_time = next_time.replace(hour=schedule_config['start_hour'])
-                        if next_time.date() == (next_time - timedelta(hours=schedule_config['interval_hours'])).date():
-                            next_time += timedelta(days=1)
-            
-            # Now shift all existing future posts forward by calculating proper next slots
-            for post_id, old_time_str in future_posts:
-                old_time = datetime.fromisoformat(old_time_str)
-                
-                # Calculate how many interval slots to shift
-                new_time = old_time
-                for _ in range(len(overdue_post_ids)):
-                    new_time += timedelta(hours=schedule_config['interval_hours'])
-                    
-                    # Handle day boundaries properly
-                    if new_time.hour >= schedule_config['end_hour'] or new_time.hour < schedule_config['start_hour']:
-                        # Move to next valid day at start_hour
-                        days_forward = 1
-                        new_time = new_time.replace(hour=schedule_config['start_hour'], minute=0, second=0, microsecond=0)
-                        if new_time.date() == old_time.date():
-                            new_time += timedelta(days=days_forward)
-                
-                cursor.execute('''
-                    UPDATE posts SET scheduled_time = ? 
-                    WHERE id = ? AND user_id = ?
-                ''', (new_time.isoformat(), post_id, user_id))
-            
-            conn.commit()
-            logger.info(f"Rescheduled {updated_count} overdue posts and shifted {len(future_posts)} future posts for user {user_id}")
-            
-            return updated_count
-            
-        except Exception as e:
-            logger.error(f"Error rescheduling overdue posts: {e}")
-            conn.rollback()
-            return 0
-        finally:
-            conn.close()
-    
-    
-    @staticmethod
     def retry_failed_post(post_id: int, user_id: int) -> bool:
         """Reset a failed post back to pending status for retry.
 
@@ -1275,7 +1428,7 @@ class Database:
 
         cursor.execute('''
             UPDATE posts
-            SET status = 'pending', posted_at = NULL
+            SET status = 'pending', posted_at = NULL, retry_count = 0
             WHERE id = ? AND user_id = ? AND status = 'failed'
         ''', (post_id, user_id))
 
@@ -1323,7 +1476,7 @@ class Database:
             session_data = json.loads(row[1]) if row[1] else {}
             return mode, session_data
         
-        return 'idle', {}
+        return BotStates.IDLE, {}
     
     @staticmethod
     def _clear_pending_posts(user_id: int, scheduled: bool, mode: Optional[int] = None,
@@ -1426,22 +1579,32 @@ class Database:
 
     @staticmethod
     def update_scheduling_config(user_id: int, start_hour: int, end_hour: int, interval_hours: int):
-        """Update scheduling configuration for a user"""
+        """Set the user's default window and interval in whole hours.
+
+        An upsert: the user's reminder and notification settings and random
+        spread are kept. Any minute-based window is replaced.
+        """
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            INSERT OR REPLACE INTO scheduling_config 
-            (user_id, start_hour, end_hour, interval_hours, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ''', (user_id, start_hour, end_hour, interval_hours))
-        
-        conn.commit()
-        conn.close()
-    
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    start_hour = excluded.start_hour, end_hour = excluded.end_hour,
+                    interval_hours = excluded.interval_hours, updated_at = excluded.updated_at,
+                    window_start_min = NULL, window_end_min = NULL, interval_min = NULL
+            ''', (user_id, start_hour, end_hour, interval_hours))
+            conn.commit()
+        finally:
+            conn.close()
+
     @staticmethod
     def get_scheduling_config(user_id: int) -> Tuple[int, int, int]:
-        """Get scheduling configuration for a user"""
+        """The user's default (start_hour, end_hour, interval_hours).
+
+        Whole hours only - get_slot_rules gives the full rules (minutes, spread,
+        a channel's own schedule).
+        """
         conn = Database.get_connection()
         cursor = conn.cursor()
         
@@ -1460,6 +1623,228 @@ class Database:
         # Return defaults
         from config import DEFAULT_START_HOUR, DEFAULT_END_HOUR, DEFAULT_INTERVAL_HOURS
         return DEFAULT_START_HOUR, DEFAULT_END_HOUR, DEFAULT_INTERVAL_HOURS
+
+    # --- Posting slots: the user's default rules and each channel's own ------------------
+
+    @staticmethod
+    def set_default_slot_rules(user_id: int, start: int, end: int, interval: int,
+                               jitter: Optional[int] = None):
+        """Set the user's default window and interval in minutes (and the random
+        spread, when given). The hour columns get the nearest whole hours, for
+        code that still reads get_scheduling_config."""
+        start_hour, end_hour = start // 60, min(24, -(-end // 60))
+        interval_hours = max(1, interval // 60)
+        conn = Database.get_connection()
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours,
+                                               window_start_min, window_end_min, interval_min, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    start_hour = excluded.start_hour, end_hour = excluded.end_hour,
+                    interval_hours = excluded.interval_hours, window_start_min = excluded.window_start_min,
+                    window_end_min = excluded.window_end_min, interval_min = excluded.interval_min,
+                    updated_at = excluded.updated_at
+            ''', (user_id, start_hour, end_hour, interval_hours, start, end, interval))
+            if jitter is not None:
+                conn.execute('UPDATE scheduling_config SET jitter_min = ? WHERE user_id = ?', (jitter, user_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_default_jitter(user_id: int, jitter: int):
+        """Set the random spread (minutes) of the user's default schedule."""
+        start_hour, end_hour, interval_hours = Database.get_scheduling_config(user_id)
+        conn = Database.get_connection()
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours, jitter_min)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET jitter_min = excluded.jitter_min
+            ''', (user_id, start_hour, end_hour, interval_hours, jitter))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _default_slot_rules(conn, user_id: int, hours: Tuple[int, int, int]):
+        from .slots import SlotRules
+        start_hour, end_hour, interval_hours = hours
+        row = conn.execute('''
+            SELECT window_start_min, window_end_min, interval_min, jitter_min
+            FROM scheduling_config WHERE user_id = ?
+        ''', (user_id,)).fetchone()
+        start, end, interval, jitter = row if row else (None, None, None, 0)
+        if start is None or end is None or interval is None:
+            start, end, interval = start_hour * 60, end_hour * 60, interval_hours * 60
+        return SlotRules(start=start, end=end, interval=interval, jitter=jitter or 0)
+
+    @staticmethod
+    def _apply_channel_schedule(default, row):
+        """default rules with a channel_schedules row's overrides applied: (rules, has_own)."""
+        if row is None:
+            return default, False
+        start, end, interval, jitter, weekdays, blackouts_json = row
+        rules, own = default, False
+        if start is not None and end is not None and interval is not None:
+            rules, own = rules.with_window(start, end, interval), True
+        if jitter is not None:
+            rules, own = rules.with_(jitter=jitter), True
+        if rules.jitter >= rules.interval:
+            rules = rules.with_(jitter=0)
+        if weekdays is not None:
+            days = frozenset(int(d) for d in weekdays.split(',') if d.strip().isdigit() and 0 <= int(d) <= 6)
+            if days:
+                rules, own = rules.with_(weekdays=days), True
+        ranges = Database._parse_blackouts_json(blackouts_json)
+        if ranges:
+            rules, own = rules.with_(blackouts=tuple(ranges)), True
+        return rules, own
+
+    @staticmethod
+    def _parse_blackouts_json(raw) -> list:
+        if not raw:
+            return []
+        try:
+            ranges = []
+            for first, last in json.loads(raw):
+                ranges.append((date.fromisoformat(first), date.fromisoformat(last)))
+            return ranges
+        except (ValueError, TypeError):
+            logger.warning(f"Ignoring unreadable blackout dates {raw!r}")
+            return []
+
+    @staticmethod
+    def get_channel_slot_rules(user_id: int, channel_ids) -> Dict:
+        """{channel_id: (rules, has_own)} for the given channels: each channel's
+        effective rules (its own schedule over the user's default) and whether it
+        has any rule of its own. A channel with none follows the default."""
+        hours = Database.get_scheduling_config(user_id)
+        conn = Database.get_connection()
+        try:
+            default = Database._default_slot_rules(conn, user_id, hours)
+            result = {}
+            for channel_id in set(channel_ids):
+                row = conn.execute('''
+                    SELECT window_start_min, window_end_min, interval_min, jitter_min, weekdays, blackouts_json
+                    FROM channel_schedules WHERE user_id = ? AND channel_id = ?
+                ''', (user_id, channel_id)).fetchone()
+                result[channel_id] = Database._apply_channel_schedule(default, row)
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_slot_rules(user_id: int, channel_id: Optional[str] = None):
+        """The rules posts follow: the user's default, or the channel's when channel_id is given."""
+        if channel_id is None:
+            hours = Database.get_scheduling_config(user_id)
+            conn = Database.get_connection()
+            try:
+                return Database._default_slot_rules(conn, user_id, hours)
+            finally:
+                conn.close()
+        return Database.get_channel_slot_rules(user_id, [channel_id])[channel_id][0]
+
+    @staticmethod
+    def get_channel_schedule(user_id: int, channel_id: str) -> Dict:
+        """A channel's own settings, None where it follows the default:
+        {start, end, interval, jitter, weekdays (set or None), blackouts (list)}."""
+        conn = Database.get_connection()
+        try:
+            row = conn.execute('''
+                SELECT window_start_min, window_end_min, interval_min, jitter_min, weekdays, blackouts_json
+                FROM channel_schedules WHERE user_id = ? AND channel_id = ?
+            ''', (user_id, channel_id)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return {'start': None, 'end': None, 'interval': None, 'jitter': None,
+                    'weekdays': None, 'blackouts': []}
+        start, end, interval, jitter, weekdays, blackouts_json = row
+        days = None
+        if weekdays is not None:
+            days = {int(d) for d in weekdays.split(',') if d.strip().isdigit()} or None
+        return {'start': start, 'end': end, 'interval': interval, 'jitter': jitter,
+                'weekdays': days, 'blackouts': Database._parse_blackouts_json(blackouts_json)}
+
+    _KEEP = object()
+
+    @staticmethod
+    def set_channel_schedule(user_id: int, channel_id: str, window=_KEEP, jitter=_KEEP,
+                             weekdays=_KEEP, blackouts=_KEEP):
+        """Change parts of a channel's own schedule; parts not passed stay as they are.
+
+        window: (start, end, interval) in minutes, or None for the default;
+        jitter: minutes or None; weekdays: iterable of 0-6 (Mon-Sun) or None for
+        every day; blackouts: [(first_date, last_date), ...] (empty for none).
+        """
+        keep = Database._KEEP
+        changes = {}
+        if window is not keep:
+            start, end, interval = window if window is not None else (None, None, None)
+            changes.update(window_start_min=start, window_end_min=end, interval_min=interval)
+        if jitter is not keep:
+            changes['jitter_min'] = jitter
+        if weekdays is not keep:
+            days = sorted(set(weekdays)) if weekdays is not None else None
+            changes['weekdays'] = None if days is None or len(days) == 7 else ','.join(map(str, days))
+        if blackouts is not keep:
+            changes['blackouts_json'] = json.dumps(
+                [[first.isoformat(), last.isoformat()] for first, last in blackouts]) if blackouts else None
+        conn = Database.get_connection()
+        try:
+            conn.execute('INSERT OR IGNORE INTO channel_schedules (user_id, channel_id) VALUES (?, ?)',
+                         (user_id, channel_id))
+            if changes:
+                assignments = ', '.join(f'{name} = ?' for name in changes)
+                conn.execute(f'UPDATE channel_schedules SET {assignments}, updated_at = ? '
+                             f'WHERE user_id = ? AND channel_id = ?',
+                             (*changes.values(), kyiv_now_iso(), user_id, channel_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def clear_channel_schedule(user_id: int, channel_id: str):
+        """The channel follows the user's default schedule again."""
+        conn = Database.get_connection()
+        try:
+            conn.execute('DELETE FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (user_id, channel_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def move_channel_schedule(conn, user_id: int, old_id: str, new_id: str):
+        """Inside the caller's transaction: the schedule of channel old_id now belongs to new_id
+        (a schedule new_id already has wins)."""
+        conn.execute('INSERT OR IGNORE INTO channel_schedules '
+                     '(user_id, channel_id, window_start_min, window_end_min, interval_min, jitter_min, '
+                     ' weekdays, blackouts_json, updated_at) '
+                     'SELECT user_id, ?, window_start_min, window_end_min, interval_min, jitter_min, '
+                     '       weekdays, blackouts_json, updated_at '
+                     'FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (new_id, user_id, old_id))
+        conn.execute('DELETE FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (user_id, old_id))
+
+    @staticmethod
+    def get_latest_scheduled_times(user_id: int) -> Dict:
+        """{channel_id: latest scheduled time} over the user's pending posts (instants compared in Python)."""
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT channel_id, scheduled_time FROM posts
+                WHERE user_id = ? AND status = 'pending' AND scheduled_time IS NOT NULL
+            ''', (user_id,)).fetchall()
+        finally:
+            conn.close()
+        latest = {}
+        for channel_id, raw in rows:
+            when = parse_dt(raw)
+            if when is not None and (channel_id not in latest or when > latest[channel_id]):
+                latest[channel_id] = when
+        return latest
     
     @staticmethod
     def get_reminder_settings(user_id: int) -> Tuple[bool, int, Optional[datetime]]:
@@ -1808,51 +2193,6 @@ class Database:
         return len(ids)
 
     @staticmethod
-    def shuffle_scheduled_posts(user_id: int) -> List[Tuple[int, datetime]]:
-        """Randomly swap scheduled times among already-scheduled future posts.
-
-        Posts keep their channel (times are permuted within each channel so
-        every channel's slot pattern is preserved) and overdue/past posts are
-        left alone. Returns the (post_id, new_time) pairs so the caller can
-        reschedule the corresponding scheduler jobs.
-        """
-        import random
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-
-        cursor.execute('''
-            SELECT id, channel_id, scheduled_time FROM posts
-            WHERE user_id = ? AND status = 'pending'
-              AND scheduled_time IS NOT NULL AND scheduled_time > ?
-        ''', (user_id, kyiv_now_iso()))
-
-        by_channel: Dict[Optional[str], list] = {}
-        for post_id, channel_id, scheduled_time in cursor.fetchall():
-            dt = parse_dt(scheduled_time)
-            if dt is not None:
-                by_channel.setdefault(channel_id, []).append((post_id, dt))
-
-        reassigned: List[Tuple[int, datetime]] = []
-        for posts in by_channel.values():
-            if len(posts) < 2:
-                continue
-            times = [dt for _, dt in posts]
-            random.shuffle(times)
-            for (post_id, _), new_time in zip(posts, times):
-                cursor.execute('UPDATE posts SET scheduled_time = ? WHERE id = ?',
-                               (serialize_dt(new_time), post_id))
-                reassigned.append((post_id, new_time))
-
-        conn.commit()
-        conn.close()
-        logger.info(f"Shuffled {len(reassigned)} scheduled posts for user {user_id}")
-        return reassigned
-    
-
-    
-
-    
-    @staticmethod
     def user_has_channel(user_id: int, channel_id: str) -> bool:
         """Verify that a user owns/has access to a specific channel"""
         if not channel_id:  # None or empty string
@@ -1970,6 +2310,7 @@ class Database:
         
         # Clear user scheduling config
         cursor.execute('DELETE FROM scheduling_config WHERE user_id = ?', (user_id,))
+        cursor.execute('DELETE FROM channel_schedules WHERE user_id = ?', (user_id,))
         
         # Clear user channels
         cursor.execute('DELETE FROM user_channels WHERE user_id = ?', (user_id,))
@@ -2047,7 +2388,7 @@ class Database:
         # Get session info
         cursor.execute('SELECT current_mode, session_data FROM user_sessions WHERE user_id = ?', (user_id,))
         session_row = cursor.fetchone()
-        current_mode = session_row[0] if session_row else 'idle'
+        current_mode = session_row[0] if session_row else BotStates.IDLE
         session_data = session_row[1] if session_row else '{}'
         
         # Get recurring posts count
@@ -2670,6 +3011,7 @@ class Database:
             cursor.execute('''
                 SELECT COUNT(*) FROM posts 
                 WHERE user_id = ? AND description IS NOT NULL AND description != ''
+                  AND COALESCE(media_type, '') != 'text'  -- a text post's text is its content
             ''', (user_id,))
             
             posts_with_captions = cursor.fetchone()[0]
@@ -2683,6 +3025,7 @@ class Database:
                 UPDATE posts 
                 SET description = NULL
                 WHERE user_id = ? AND description IS NOT NULL AND description != ''
+                  AND COALESCE(media_type, '') != 'text'  -- a text post's text is its content
             ''', (user_id,))
             
             conn.commit()
@@ -2972,259 +3315,411 @@ class Database:
         
         return updated_count
 
+    # --- Backups of scheduled posts (/backup, /restore) -------------------------------
+    # A backup is a JSON list with one entry per pending post. Since format 2 an entry
+    # holds every column in BACKUP_POST_FIELDS (albums' media bundle, caption entities,
+    # queue order, ...), the post's id and its stable key. Entries written before that
+    # carry only some of the fields and no key; they still restore, keyed by their id.
+    # Backups reference media files, they do not copy them.
+
+    BACKUP_FORMAT = 2
+
+    # Columns that make up a post's content and schedule. A column added for a new
+    # per-post option belongs here too, so backups keep it.
+    BACKUP_POST_FIELDS = (
+        'file_path', 'media_type', 'description', 'caption_entities', 'media_bundle_json',
+        'scheduled_time', 'mode', 'channel_id', 'is_recurring', 'recurring_interval_hours',
+        'recurring_end_date', 'recurring_count', 'recurring_posted_count', 'batch_id', 'sort_key',
+        # content (round 3)
+        'file_id', 'file_unique_id', 'buttons_json',
+        # Channel options (round 3): per-post overrides
+        'opt_spoiler', 'opt_pin', 'opt_delete_after_minutes',
+        'evergreen',
+    )
+
+    # A post in one of these states is "in the schedule": restoring it again would duplicate it
+    BACKUP_PRESENT_STATUSES = ('pending', 'sending', 'failed')
+
+    MISSING_FILE_ON_RESTORE = "Media file missing when the backup was restored"
+
     @staticmethod
-    def create_backup(user_id: int, backup_name: str) -> bool:
-        """Create a backup of all scheduled posts for a user
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name for the backup
-            
-        Returns:
-            True if successful, False otherwise
+    def _posts_columns(conn) -> set:
+        return {row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()}
+
+    @staticmethod
+    def _backup_key(post_id, backup_key) -> Optional[str]:
+        """A post's stable key: the key it was restored with, else one made from its id."""
+        if backup_key:
+            return backup_key
+        return f"post-{post_id}" if post_id is not None else None
+
+    @staticmethod
+    def save_backup(user_id: int, backup_name: str) -> Optional[Dict]:
+        """Back up all pending posts of a user under `backup_name` (replacing a backup of that name).
+
+        Returns {'id', 'name', 'post_count'}, or None on error. Opens its own
+        connection, so it can run in a worker thread.
         """
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
         try:
-            # Get all scheduled posts for the user
-            cursor.execute('''
-                SELECT id, file_path, media_type, description, scheduled_time, mode, channel_id,
-                       is_recurring, recurring_interval_hours, recurring_end_date, 
-                       recurring_count, recurring_posted_count, batch_id
-                FROM posts 
+            fields = [f for f in Database.BACKUP_POST_FIELDS if f in Database._posts_columns(conn)]
+            rows = conn.execute(f'''
+                SELECT id, backup_key, {', '.join(fields)}
+                FROM posts
                 WHERE user_id = ? AND status = 'pending'
-                ORDER BY scheduled_time ASC
-            ''', (user_id,))
-            
+                ORDER BY scheduled_time ASC, COALESCE(sort_key, id) ASC
+            ''', (user_id,)).fetchall()
+
             posts = []
-            for row in cursor.fetchall():
-                posts.append({
-                    'id': row[0],
-                    'file_path': row[1],
-                    'media_type': row[2],
-                    'description': row[3],
-                    'scheduled_time': row[4],
-                    'mode': row[5],
-                    'channel_id': row[6],
-                    'is_recurring': bool(row[7]) if row[7] is not None else False,
-                    'recurring_interval_hours': row[8],
-                    'recurring_end_date': row[9],
-                    'recurring_count': row[10],
-                    'recurring_posted_count': row[11],
-                    'batch_id': row[12]
-                })
-            
-            # Store backup data as JSON
-            backup_data = json.dumps(posts, default=str)
-            
-            # Insert or replace backup
-            cursor.execute('''
+            for post_id, backup_key, *values in rows:
+                entry = dict(zip(fields, values))
+                entry['is_recurring'] = bool(entry.get('is_recurring'))
+                entry['id'] = post_id
+                entry['key'] = Database._backup_key(post_id, backup_key)
+                entry['format'] = Database.BACKUP_FORMAT
+                posts.append(entry)
+
+            cursor = conn.execute('''
                 INSERT OR REPLACE INTO post_backups (user_id, backup_name, backup_data)
                 VALUES (?, ?, ?)
-            ''', (user_id, backup_name, backup_data))
-            
+            ''', (user_id, backup_name, json.dumps(posts, ensure_ascii=False, default=str)))
+            backup_id = cursor.lastrowid
             conn.commit()
-            logger.info(f"Created backup '{backup_name}' for user {user_id} with {len(posts)} posts")
-            return True
-            
+            logger.info(f"Created backup {backup_id} for user {user_id} with {len(posts)} posts")
+            return {'id': backup_id, 'name': backup_name, 'post_count': len(posts)}
         except Exception as e:
             logger.error(f"Error creating backup: {e}")
             conn.rollback()
-            return False
+            return None
         finally:
             conn.close()
 
     @staticmethod
-    def restore_backup(user_id: int, backup_name: str, replace_existing: bool = False, restore_missing_files: bool = False) -> tuple:
-        """Restore posts from a backup
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name of the backup to restore
-            replace_existing: Whether to clear existing scheduled posts first
-            restore_missing_files: Whether to restore posts even if files are missing
-            
-        Returns:
-            Tuple of (success: bool, restored_count: int, message: str)
+    def create_backup(user_id: int, backup_name: str) -> bool:
+        """Create a backup of all pending posts for a user; True if it was saved."""
+        return Database.save_backup(user_id, backup_name) is not None
+
+    @staticmethod
+    def _locate_backup_file(file_path) -> Tuple[Optional[str], bool]:
+        """(path to store, exists) for a media path from a backup.
+
+        A legacy relative path is checked under DATA_DIR, as the publisher reads it;
+        a file moved into the uploads folder is found there by name.
         """
+        if not isinstance(file_path, str) or not file_path:
+            return file_path, False
+        on_disk = Database._media_path_on_disk(file_path)
+        if on_disk and os.path.exists(on_disk):
+            return file_path, True
+        moved = os.path.join(UPLOADS_DIR, os.path.basename(file_path))
+        if os.path.exists(moved):
+            logger.info(f"Backup media found at new path: {moved}")
+            return moved, True
+        return file_path, False
+
+    @staticmethod
+    def restore_backup_detailed(user_id: int, backup_id: Optional[int] = None, backup_name: Optional[str] = None,
+                                replace_existing: bool = False, restore_missing_files: bool = False) -> Dict:
+        """Restore a backup (by id, or by name); returns what happened.
+
+        - Posts already in the schedule (same key, pending/sending/failed) are skipped.
+        - replace_existing deletes the user's pending posts first, then their media
+          files that no post uses afterwards (the restored posts included).
+        - A post whose file (or any album file) is missing is skipped, or restored
+          as failed with restore_missing_files.
+        - A post for a channel the user no longer has is skipped.
+        All rows change in one transaction; files are deleted after it commits.
+        Opens its own connection, so it can run in a worker thread.
+
+        Keys: ok, message, backup_id, backup_name, restored_ids, removed_ids, restored,
+        already_present, missing_skipped, missing_failed, channel_skipped,
+        error_skipped, albums_first_file_only, files_deleted.
+        """
+        result = {
+            'ok': False, 'message': '', 'backup_id': backup_id, 'backup_name': backup_name,
+            'restored_ids': [], 'removed_ids': [], 'restored': 0, 'already_present': 0,
+            'missing_skipped': 0, 'missing_failed': 0, 'channel_skipped': 0, 'error_skipped': 0,
+            'albums_first_file_only': 0, 'files_deleted': 0,
+        }
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
+        removed_rows = []
         try:
-            # Get backup data
-            cursor.execute('''
-                SELECT backup_data FROM post_backups 
-                WHERE user_id = ? AND backup_name = ?
-            ''', (user_id, backup_name))
-            
-            result = cursor.fetchone()
-            if not result:
-                return False, 0, f"Backup '{backup_name}' not found"
-            
-            backup_data = json.loads(result[0])
-            
+            if backup_id is not None:
+                row = conn.execute(
+                    'SELECT id, backup_name, backup_data FROM post_backups WHERE user_id = ? AND id = ?',
+                    (user_id, backup_id)).fetchone()
+            else:
+                row = conn.execute(
+                    'SELECT id, backup_name, backup_data FROM post_backups WHERE user_id = ? AND backup_name = ?',
+                    (user_id, backup_name)).fetchone()
+            if not row:
+                result['message'] = "Backup not found"
+                return result
+            result['backup_id'], result['backup_name'] = row[0], row[1]
+            try:
+                entries = json.loads(row[2])
+            except (ValueError, TypeError):
+                entries = None
+            if not isinstance(entries, list):
+                result['message'] = "This backup can't be read"
+                return result
+
+            columns = Database._posts_columns(conn)
+            channels = {r[0] for r in conn.execute(
+                'SELECT channel_id FROM user_channels WHERE user_id = ? AND is_active = TRUE', (user_id,))}
+            batches = {r[0] for r in conn.execute('SELECT id FROM post_batches WHERE user_id = ?', (user_id,))}
+
+            conn.execute('BEGIN IMMEDIATE')
             if replace_existing:
-                # Clear existing scheduled posts
-                cursor.execute('''
-                    DELETE FROM posts 
-                    WHERE user_id = ? AND status = 'pending'
-                ''', (user_id,))
-                logger.info(f"Cleared existing scheduled posts for user {user_id}")
-            
-            # Restore posts from backup
-            restored_count = 0
-            skipped_count = 0
-            missing_files_count = 0
-            
-            for post_data in backup_data:
+                removed_rows = conn.execute(
+                    "SELECT id, file_path, media_bundle_json FROM posts WHERE user_id = ? AND status = 'pending'",
+                    (user_id,)).fetchall()
+                conn.execute("DELETE FROM posts WHERE user_id = ? AND status = 'pending'", (user_id,))
+                result['removed_ids'] = [r[0] for r in removed_rows]
+
+            placeholders = ','.join('?' * len(Database.BACKUP_PRESENT_STATUSES))
+            present = {
+                Database._backup_key(r[0], r[1]) for r in conn.execute(
+                    f'SELECT id, backup_key FROM posts WHERE user_id = ? AND status IN ({placeholders})',
+                    (user_id, *Database.BACKUP_PRESENT_STATUSES))
+            }
+
+            for entry in entries:
                 try:
-                    # SECURITY: re-verify channel ownership at restore time -
-                    # the user may have lost the channel since the backup was made
-                    backup_channel = post_data.get('channel_id')
-                    if backup_channel and not Database.user_has_channel(user_id, backup_channel):
-                        skipped_count += 1
-                        logger.warning(
-                            f"Skipping restored post for user {user_id}: no longer owns channel {backup_channel}"
-                        )
+                    if not isinstance(entry, dict):
+                        raise ValueError(f"not a post: {entry!r}")
+                    key = entry.get('key') or Database._backup_key(entry.get('id'), None)
+                    if key in present:
+                        result['already_present'] += 1
                         continue
 
-                    # Check if file still exists
-                    file_path = post_data['file_path']
-                    file_exists = os.path.exists(file_path)
-                    
-                    # Try to find file with just filename if full path doesn't exist
-                    if not file_exists and '/' in file_path:
-                        filename = os.path.basename(file_path)
-                        new_path = os.path.join(UPLOADS_DIR, filename)
-                        if os.path.exists(new_path):
-                            file_path = new_path
-                            file_exists = True
-                            logger.info(f"Found file at new path: {new_path}")
-                    
-                    if not file_exists and not restore_missing_files:
-                        skipped_count += 1
-                        logger.warning(f"Skipping post - file not found: {post_data['file_path']}")
+                    # SECURITY: re-verify channel ownership at restore time -
+                    # the user may have lost the channel since the backup was made
+                    channel_id = entry.get('channel_id')
+                    if channel_id and channel_id not in channels:
+                        result['channel_skipped'] += 1
+                        logger.warning(f"Skipping restored post for user {user_id}: no longer owns channel {channel_id}")
                         continue
-                    
-                    # Determine status based on file existence
-                    status = 'pending' if file_exists else 'failed'
-                    if not file_exists:
-                        missing_files_count += 1
-                        logger.warning(f"Restoring post with missing file as failed: {post_data['file_path']}")
-                    
-                    cursor.execute('''
-                        INSERT INTO posts (
-                            user_id, file_path, media_type, description, scheduled_time, 
-                            mode, channel_id, is_recurring, recurring_interval_hours, 
-                            recurring_end_date, recurring_count, recurring_posted_count, 
-                            batch_id, status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        user_id,
-                        file_path,  # Use the potentially corrected path
-                        post_data.get('media_type', 'photo'),
-                        post_data['description'],
-                        serialize_dt(post_data['scheduled_time']),
-                        post_data['mode'],
-                        post_data['channel_id'],
-                        post_data['is_recurring'],
-                        post_data.get('recurring_interval_hours'),
-                        post_data.get('recurring_end_date'),
-                        post_data.get('recurring_count'),
-                        post_data.get('recurring_posted_count', 0),
-                        post_data.get('batch_id'),
-                        status
-                    ))
-                    restored_count += 1
-                    
+
+                    values = Database._restored_post_values(conn, user_id, entry, batches, result,
+                                                           restore_missing_files)
+                    if values is None:  # a file is missing and missing files are not restored
+                        result['missing_skipped'] += 1
+                        continue
+                    values['backup_key'] = key
+                    names = [name for name in values if name in columns]
+                    cursor = conn.execute(
+                        f"INSERT INTO posts ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+                        [values[name] for name in names])
+                    result['restored_ids'].append(cursor.lastrowid)
+                    if key:
+                        present.add(key)
                 except Exception as post_error:
-                    logger.error(f"Error restoring individual post: {post_error}")
-                    skipped_count += 1
-            
+                    logger.error(f"Error restoring a post of backup {result['backup_id']}: {post_error}")
+                    result['error_skipped'] += 1
+
+            # Read inside the transaction: every row left is one that still needs its files
+            in_use = Database.media_paths_in_use(conn) if removed_rows else set()
             conn.commit()
-            
-            message = f"Restored {restored_count} posts"
-            if missing_files_count > 0:
-                message += f" ({missing_files_count} with missing files marked as failed)"
-            if skipped_count > 0:
-                message += f" ({skipped_count} skipped - files missing)"
-            
-            logger.info(f"Restored backup '{backup_name}' for user {user_id}: {message}")
-            return True, restored_count, message
-            
         except Exception as e:
             logger.error(f"Error restoring backup: {e}")
             conn.rollback()
-            return False, 0, f"Error restoring backup: {str(e)}"
+            result['restored_ids'], result['removed_ids'] = [], []
+            result['message'] = f"Error restoring backup: {e}"
+            return result
         finally:
             conn.close()
 
-    @staticmethod
-    def get_user_backups(user_id: int) -> List[Dict]:
-        """Get list of backups for a user
-        
-        Args:
-            user_id: The user ID
-            
-        Returns:
-            List of backup info dictionaries
-        """
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT backup_name, created_at, backup_data
-            FROM post_backups 
-            WHERE user_id = ?
-            ORDER BY created_at DESC
-        ''', (user_id,))
-        
-        backups = []
-        for row in cursor.fetchall():
-            backup_data = json.loads(row[2])
-            backups.append({
-                'name': row[0],
-                'created_at': row[1],
-                'post_count': len(backup_data)
-            })
-        
-        conn.close()
-        return backups
+        if removed_rows:
+            result['files_deleted'] = Database._delete_unused_media(
+                [(file_path, bundle) for _id, file_path, bundle in removed_rows], in_use)
+        result['restored'] = len(result['restored_ids'])
+        result['ok'] = True
+        result['message'] = Database._restore_summary(result)
+        logger.info(f"Restored backup {result['backup_id']} for user {user_id}: {result['message']}")
+        return result
 
     @staticmethod
-    def delete_backup(user_id: int, backup_name: str) -> bool:
-        """Delete a backup
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name of the backup to delete
-            
-        Returns:
-            True if successful, False otherwise
+    def _restored_post_values(conn, user_id: int, entry: Dict, batches: set, result: Dict,
+                              restore_missing_files: bool) -> Optional[Dict]:
+        """The posts row for one backup entry, or None to skip it (a file is missing)."""
+        media_type = entry.get('media_type') or 'photo'
+        bundle_json = entry.get('media_bundle_json')
+        caption_entities = entry.get('caption_entities')
+        file_path = entry.get('file_path')
+
+        if media_type == 'album' and not bundle_json:
+            # Written before backups kept albums: the original post, if it is still in the
+            # database, has the album's files; otherwise only the first file is known
+            original = None
+            if entry.get('id') is not None:
+                original = conn.execute(
+                    'SELECT media_bundle_json, caption_entities FROM posts WHERE id = ? AND user_id = ? AND file_path = ?',
+                    (entry['id'], user_id, file_path)).fetchone()
+            if original and original[0]:
+                bundle_json = original[0]
+                caption_entities = caption_entities or original[1]
+            else:
+                from .utils import get_media_type_from_extension
+                media_type = get_media_type_from_extension(file_path or '')
+                result['albums_first_file_only'] += 1
+
+        file_path, all_found = Database._locate_backup_file(file_path)
+        if media_type == 'text' or entry.get('file_id'):
+            all_found = True  # a text post has no file; a file id is sent without one
+        if bundle_json:
+            items = json.loads(bundle_json) if isinstance(bundle_json, str) else bundle_json
+            if not isinstance(items, list) or not items:
+                raise ValueError("unreadable album")
+            # An album is sent from its items, so they alone decide whether it can go out;
+            # the post's own file_path may be empty when every item has a file id
+            all_found = True
+            for item in items:
+                item['file_path'], found = Database._locate_backup_file(item.get('file_path'))
+                all_found = all_found and (found or bool(item.get('file_id')))
+            bundle_json = json.dumps(items)
+        if isinstance(caption_entities, (list, dict)):
+            caption_entities = json.dumps(caption_entities)
+
+        if not all_found and not restore_missing_files:
+            return None
+
+        batch_id = entry.get('batch_id')
+        values = {
+            'user_id': user_id,
+            'file_path': file_path,
+            'media_type': media_type,
+            'description': entry.get('description'),
+            'caption_entities': caption_entities,
+            'media_bundle_json': bundle_json,
+            'scheduled_time': serialize_dt(entry.get('scheduled_time')),
+            'mode': entry.get('mode') or 1,
+            'channel_id': entry.get('channel_id'),
+            'is_recurring': bool(entry.get('is_recurring')),
+            'recurring_interval_hours': entry.get('recurring_interval_hours'),
+            'recurring_end_date': serialize_dt(entry.get('recurring_end_date')),
+            'recurring_count': entry.get('recurring_count'),
+            'recurring_posted_count': entry.get('recurring_posted_count') or 0,
+            # A batch deleted since the backup is dropped, not left dangling
+            'batch_id': batch_id if batch_id in batches else None,
+            'sort_key': entry.get('sort_key'),
+            'status': 'pending',
+        }
+        # Fields a newer version added to BACKUP_POST_FIELDS come back as they were
+        for name in Database.BACKUP_POST_FIELDS:
+            if name not in values and name in entry:
+                values[name] = entry[name]
+        if not all_found:
+            values['status'] = 'failed'
+            values['failure_reason'] = Database.MISSING_FILE_ON_RESTORE
+            result['missing_failed'] += 1
+        return values
+
+    @staticmethod
+    def _restore_summary(result: Dict) -> str:
+        """One line on what a restore did, for the user."""
+        def posts(n):
+            return f"{n} post{'' if n == 1 else 's'}"
+
+        parts = [f"Restored {posts(result['restored'])}."]
+        if result['already_present']:
+            parts.append(f"{result['already_present']} already in your schedule (skipped).")
+        if result['missing_failed']:
+            parts.append(f"{posts(result['missing_failed'])} with missing files marked as failed.")
+        if result['missing_skipped']:
+            parts.append(f"{posts(result['missing_skipped'])} skipped: media files missing.")
+        if result['channel_skipped']:
+            parts.append(f"{posts(result['channel_skipped'])} skipped: channel no longer yours.")
+        if result['error_skipped']:
+            parts.append(f"{posts(result['error_skipped'])} skipped: unreadable.")
+        if result['albums_first_file_only']:
+            parts.append(f"{result['albums_first_file_only']} album(s) from an older backup restored "
+                         f"with their first file only.")
+        if result['removed_ids']:
+            removed = f"Removed {posts(len(result['removed_ids']))} that were in your schedule"
+            if result['files_deleted']:
+                removed += f" and deleted {result['files_deleted']} unused file{'' if result['files_deleted'] == 1 else 's'}"
+            parts.append(removed + ".")
+        return " ".join(parts)
+
+    @staticmethod
+    def restore_backup(user_id: int, backup_name: Optional[str] = None, replace_existing: bool = False,
+                       restore_missing_files: bool = False, backup_id: Optional[int] = None) -> tuple:
+        """Restore posts from a backup (by name, or by backup_id).
+
+        Returns (success, restored_count, message); restore_backup_detailed has the details.
         """
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
+        result = Database.restore_backup_detailed(
+            user_id, backup_id=backup_id, backup_name=backup_name,
+            replace_existing=replace_existing, restore_missing_files=restore_missing_files)
+        return result['ok'], result['restored'], result['message']
+
+    @staticmethod
+    def _backup_info(row) -> Dict:
+        backup_id, name, created_at, post_count = row
+        created = parse_dt(created_at, naive_tz='utc')  # CURRENT_TIMESTAMP is UTC
+        return {
+            'id': backup_id,
+            'name': name,
+            'created_at': created.strftime('%Y-%m-%d %H:%M') if created else str(created_at or ''),
+            'post_count': post_count,
+        }
+
+    @staticmethod
+    def _backup_post_count(backup_data) -> int:
         try:
-            cursor.execute('''
-                DELETE FROM post_backups 
-                WHERE user_id = ? AND backup_name = ?
-            ''', (user_id, backup_name))
-            
+            entries = json.loads(backup_data)
+        except (ValueError, TypeError):
+            return 0
+        return len(entries) if isinstance(entries, list) else 0
+
+    @staticmethod
+    def get_user_backups(user_id: int) -> List[Dict]:
+        """A user's backups, newest first: {'id', 'name', 'created_at' (Kyiv, 'YYYY-MM-DD HH:MM'), 'post_count'}."""
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT id, backup_name, created_at, backup_data
+                FROM post_backups
+                WHERE user_id = ?
+                ORDER BY created_at DESC, id DESC
+            ''', (user_id,)).fetchall()
+        finally:
+            conn.close()
+        return [Database._backup_info((r[0], r[1], r[2], Database._backup_post_count(r[3]))) for r in rows]
+
+    @staticmethod
+    def get_backup(user_id: int, backup_id: int) -> Optional[Dict]:
+        """One of the user's backups by id (as in get_user_backups), or None."""
+        conn = Database.get_connection()
+        try:
+            row = conn.execute(
+                'SELECT id, backup_name, created_at, backup_data FROM post_backups WHERE user_id = ? AND id = ?',
+                (user_id, backup_id)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        return Database._backup_info((row[0], row[1], row[2], Database._backup_post_count(row[3])))
+
+    @staticmethod
+    def delete_backup(user_id: int, backup_name: Optional[str] = None, backup_id: Optional[int] = None) -> bool:
+        """Delete one of the user's backups, by name or by backup_id; True if one was deleted."""
+        conn = Database.get_connection()
+        try:
+            if backup_id is not None:
+                cursor = conn.execute('DELETE FROM post_backups WHERE user_id = ? AND id = ?', (user_id, backup_id))
+            else:
+                cursor = conn.execute('DELETE FROM post_backups WHERE user_id = ? AND backup_name = ?',
+                                      (user_id, backup_name))
             success = cursor.rowcount > 0
             conn.commit()
-            
             if success:
-                logger.info(f"Deleted backup '{backup_name}' for user {user_id}")
-            
+                logger.info(f"Deleted backup {backup_id if backup_id is not None else backup_name!r} for user {user_id}")
             return success
-            
         except Exception as e:
             logger.error(f"Error deleting backup: {e}")
             conn.rollback()
             return False
         finally:
             conn.close()
-
-

@@ -1,7 +1,14 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+
+import asyncio
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from ..database import Database
+from ..states import BotStates
+from .common import discard_session_uploads, logger
 
 
 class _AnswerOnce:
@@ -67,7 +74,10 @@ def _leave_current_step(user):
 
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
-    if data in ("schedule_current", "schedule_select_channel"):
+    if data.startswith(CONTENT_CALLBACK_PREFIXES):
+        # Text posts, link buttons, several channels (handlers/content.py)
+        await handle_content_callback(query, user, data, context)
+    elif data in ("schedule_current", "schedule_select_channel"):
         # schedule_select_channel: button on older "Schedule Updated" messages.
         # Posts already carry their channel, so it confirms like schedule_current.
         await execute_scheduling(query, user, context)
@@ -84,16 +94,17 @@ async def _dispatch_callback(query, user, data, context):
             "❌ Scheduling cancelled.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]])
         )
-    elif data.startswith("cfg_s_") or data.startswith("cfg_e_") or data.startswith("cfg_i_"):
-        # Tap-based schedule configuration picker
+    elif data.startswith("cfg_"):
+        # Tap-based schedule configuration picker and random spread
         await handle_schedule_config_callback(query, user, data)
-    elif data == "upload_done":
-        # "Schedule now" button on the upload status message
+    elif data in ("upload_done", "mode3_schedule"):
+        # "Schedule now" on the upload status message, and "Schedule Posts" at the end of
+        # guided captioning: the same screen, whose count is what "Schedule All" schedules
         message, reply_markup = build_schedule_options(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     elif data == "queue_shuffle":
         # Randomize which queued post lands in which time slot
-        count = Database.shuffle_queued_posts(user.id)
+        count = await asyncio.to_thread(Database.shuffle_queued_posts, user.id)
         if count == 0:
             await query.answer("Nothing to shuffle - the queue is empty", show_alert=True)
         else:
@@ -103,13 +114,13 @@ async def _dispatch_callback(query, user, data, context):
     elif data == "upload_discard":
         # Confirm before discarding the queued uploads
         await query.edit_message_text(
-            "🗑 *Discard all queued (unscheduled) posts?*\n\n"
+            "🗑 <b>Discard all queued (unscheduled) posts?</b>\n\n"
             "Scheduled posts are not affected.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Yes, discard", callback_data="clearqueue_confirm"),
                  InlineKeyboardButton("❌ Keep them", callback_data="clearqueue_cancel")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     elif data == "cancel":
         # Generic cancel button used by several menus
@@ -117,7 +128,13 @@ async def _dispatch_callback(query, user, data, context):
         await show_main_menu(query, user)
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
-        await handle_channel_callback(query, user, data)
+        await handle_channel_callback(query, user, data, context)
+    elif data.startswith("chs_"):
+        # Per-channel posting schedule
+        await handle_channel_schedule_callback(query, user, data, context)
+    elif data.startswith("evg_"):
+        # Reuse old posts when a channel's queue runs low
+        await handle_evergreen_callback(query, user, data)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -167,10 +184,8 @@ async def _dispatch_callback(query, user, data, context):
             await query.edit_message_text("❌ Invalid selection.")
     elif data == "mode3_done_uploading":
         await handle_mode3_done_uploading(query, user)
-    elif data == "mode3_skip_caption":
-        await handle_mode3_skip_caption(query, user)
-    elif data == "mode3_schedule":
-        await handle_mode3_schedule(query, user)
+    elif data == "mode3_skip_caption" or data.startswith("mode3_skip_caption_"):
+        await handle_mode3_skip_caption(query, user, data)
     elif data == "mode3_cancel":
         await handle_mode3_cancel(query, user)
     elif data == "stats_channels":
@@ -202,7 +217,7 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("backup_") or data == "backup_menu":
         await handle_backup_callback(query, user, data)
     elif data.startswith("restore_"):
-        await handle_restore_callback(query, user, data)
+        await handle_restore_callback(query, user, data, context)
     elif data.startswith("overdue_"):
         await handle_overdue_callback(query, user, data, context)
     elif data.startswith("preview_nav_channel_"):
@@ -324,5 +339,56 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("recur_back_"):
         post_id = int(data.replace("recur_back_", ""))
         await handle_recurring_back_to_post(query, user, post_id)
+    elif data.startswith("chopt_"):
+        await handle_chopt_callback(query, user, data)
+    elif data.startswith("postopt_"):
+        await handle_postopt_callback(query, user, data)
+    elif data.startswith(("publist_", "pubview_", "pubedit_")):
+        await handle_published_callback(query, user, data)
     else:
         logger.warning(f"Unhandled callback data: {data} from user {user.id}")
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .content import CALLBACK_PREFIXES as CONTENT_CALLBACK_PREFIXES, handle_content_callback
+from .batches import handle_batch_callback, handle_batch_mode_callback
+from .chanopts import handle_chopt_callback, handle_postopt_callback, handle_published_callback
+from .channel_schedule import handle_channel_schedule_callback
+from .channels import (
+    handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,
+    handle_mode_channel_selection, handle_preview_channel_selection,
+    handle_preview_navigation_for_channel, stats_channel_details_handler, stats_channels_handler,
+)
+from .evergreen import handle_evergreen_callback
+from .editing import (
+    edit_mode2_posts_handler, edit_post_description_handler, edit_post_handler,
+    edit_post_schedule_handler, handle_delete_captions_callback, handle_edit_caption_callback,
+    handle_edit_captions_callback, handle_editposts_cancel, handle_editposts_caption,
+    handle_editposts_confirm_delete, handle_editposts_delete, handle_editposts_media,
+    handle_editposts_navigation, handle_editposts_post_next, handle_editposts_preview,
+    handle_editposts_schedule, handle_editposts_schedule_custom, handle_editposts_schedule_quick,
+    handle_mode3_skip_caption, handle_preview_navigation, send_post_preview_to_user,
+    show_editposts_menu,
+)
+from .menu import handle_help_callback, handle_main_menu_callback, show_main_menu
+from .misc import (
+    handle_backup_callback, handle_clearqueue_callback, handle_delete_post_callback,
+    handle_reset_callback, handle_restore_callback, handle_retry_callback, handle_settings_callback,
+)
+from .recurring import (
+    BULK_RECURRING_CHANNEL_RE, handle_recurring_back_to_post, handle_recurring_callback,
+    handle_recurring_channel_posts, handle_recurring_channel_selection,
+    handle_recurring_confirm_delete, handle_recurring_delete, handle_recurring_edit_caption,
+    handle_recurring_edit_end, handle_recurring_edit_interval, handle_recurring_navigation,
+    handle_recurring_preview, handle_recurring_set_end, handle_recurring_set_interval,
+    prompt_recurring_schedule, show_recurring_posts_menu,
+)
+from .scheduling import (
+    build_schedule_options, execute_next_slot_scheduling, execute_scheduled_shuffle,
+    execute_scheduling, handle_bulk_edit_callback, handle_calendar_callback,
+    handle_clearscheduled_callback, handle_overdue_callback,
+    handle_reschedule_action_callback, handle_schedule_config_callback, prompt_custom_date_schedule,
+    prompt_custom_schedule,
+)
+from .uploads import handle_mode3_cancel, handle_mode3_done_uploading

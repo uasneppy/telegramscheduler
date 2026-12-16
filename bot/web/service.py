@@ -25,9 +25,10 @@ import os
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from bot import evergreen
 from bot.database import Database, serialize_dt
 from bot.utils import delete_media_file, get_current_kyiv_time
-from bot.web.captions import entities_to_json, parse_entities_json, tagged_to_caption
+from bot.web.captions import entities_to_json, limit_for, parse_entities_json, tagged_to_caption
 from bot.web.errors import WebError, conflict, invalid_request
 from bot.web.media import StoredUpload, is_album, resolve_media_path
 from bot.web.queries import get_owned_post, get_post_detail
@@ -241,8 +242,11 @@ async def update_post(
     if "caption" in changes:
         old_entities = parse_entities_json(row["caption_entities"])
         text, entities = await asyncio.to_thread(
-            tagged_to_caption, changes["caption"], row["description"], old_entities
+            tagged_to_caption, changes["caption"], row["description"], old_entities,
+            limit_for(row["media_type"]),
         )
+        if text is None and row["media_type"] == "text":
+            raise invalid_request("A text post needs its text.")
         fields["description"] = text
         fields["caption_entities"] = entities_to_json(entities)
 
@@ -312,6 +316,19 @@ async def post_now(user_id: int, post_id: int, scheduler: SchedulerLike, now: da
     return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
 
 
+async def set_reuse(user_id: int, post_id: int, on, now: datetime | None = None) -> dict:
+    """Mark or unmark a post for reuse when its channel's queue runs low; returns the detail."""
+    if not isinstance(on, bool):
+        raise invalid_request("on must be true or false.")
+    row = await asyncio.to_thread(get_owned_post, user_id, post_id)
+    if row["is_recurring"]:
+        raise conflict("A recurring post repeats on its own, so it can't be marked for reuse.")
+    if await asyncio.to_thread(evergreen.set_post_reuse, user_id, post_id, on) is None:
+        raise await asyncio.to_thread(_changed, user_id, post_id, "reuse")
+    _log(user_id, "reuse on" if on else "reuse off", post_id)
+    return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
+
+
 async def retry_post(user_id: int, post_id: int, scheduler: SchedulerLike, now: datetime | None = None) -> dict:
     """Return a failed post to pending with a fresh retry count and schedule it.
 
@@ -344,6 +361,8 @@ def check_media_replaceable(user_id: int, post_id: int) -> dict:
     row = get_owned_post(user_id, post_id)
     if is_album(row):
         raise conflict("Cannot replace the media of an album post.", status=board_status(row))
+    if row["media_type"] == "text":
+        raise conflict("A text post has no media to replace.", status=board_status(row))
     _require("replace the media of", "media", row)
     return row
 

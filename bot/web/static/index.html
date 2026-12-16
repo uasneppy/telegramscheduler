@@ -65,11 +65,19 @@
   </header>
 
   <nav class="tabs" aria-label="Post lists">
-    <div class="tabs-inner" role="tablist">
-      <button id="tab-scheduled" class="tab" type="button" role="tab" data-tab="scheduled" aria-controls="post-list" aria-selected="true"><span class="tab-label">Scheduled</span> <span class="count">–</span></button>
-      <button id="tab-queued" class="tab" type="button" role="tab" data-tab="queued" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Queued</span> <span class="count">–</span></button>
-      <button id="tab-failed" class="tab" type="button" role="tab" data-tab="failed" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Failed</span> <span class="count">–</span></button>
-      <button id="tab-posted" class="tab" type="button" role="tab" data-tab="posted" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Posted</span> <span class="count">–</span></button>
+    <div class="tabs-inner">
+      <div id="tab-list" class="tab-list" role="tablist">
+        <button id="tab-scheduled" class="tab" type="button" role="tab" data-tab="scheduled" aria-controls="post-list" aria-selected="true"><span class="tab-label">Scheduled</span> <span class="count">–</span></button>
+        <button id="tab-queued" class="tab" type="button" role="tab" data-tab="queued" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Queued</span> <span class="count">–</span></button>
+        <button id="tab-failed" class="tab" type="button" role="tab" data-tab="failed" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Failed</span> <span class="count">–</span></button>
+        <button id="tab-posted" class="tab" type="button" role="tab" data-tab="posted" aria-controls="post-list" aria-selected="false" tabindex="-1"><span class="tab-label">Posted</span> <span class="count">–</span></button>
+      </div>
+      <!-- The list, or the Scheduled tab's posts on a week or month calendar. -->
+      <div class="view-switch" role="group" aria-label="View">
+        <button class="view-button" type="button" data-view="list" aria-pressed="true">List</button>
+        <button class="view-button" type="button" data-view="week" aria-pressed="false">Week</button>
+        <button class="view-button" type="button" data-view="month" aria-pressed="false">Month</button>
+      </div>
     </div>
   </nav>
 
@@ -112,6 +120,25 @@
     </div>
 
     <div id="post-list" role="tabpanel" aria-labelledby="tab-scheduled" aria-busy="true"></div>
+    <!-- Week and month views of the scheduled posts. Drag a post to another day or hour
+         to move it; every post is also a button that opens the edit panel and its time field. -->
+    <section id="calendar" class="calendar" aria-labelledby="calendar-title" aria-busy="false" hidden>
+      <div class="calendar-head">
+        <div class="calendar-nav">
+          <button id="calendar-prev" class="icon-button" type="button" aria-label="Previous" title="Previous">
+            <span aria-hidden="true">‹</span>
+          </button>
+          <button id="calendar-today" class="button button-quiet button-small" type="button">Today</button>
+          <button id="calendar-next" class="icon-button" type="button" aria-label="Next" title="Next">
+            <span aria-hidden="true">›</span>
+          </button>
+        </div>
+        <h2 id="calendar-title" class="calendar-title"></h2>
+        <p class="calendar-hint">Drag a post to move it. Kyiv time.</p>
+      </div>
+      <p id="calendar-status" class="calendar-status" aria-live="polite"></p>
+      <div id="calendar-grid" class="calendar-grid"></div>
+    </section>
     <p id="empty-state" hidden>Nothing here yet.</p>
     <p id="list-status" aria-live="polite"></p>
     <div id="list-sentinel" aria-hidden="true"></div>
@@ -205,6 +232,15 @@
             <p id="time-hint" class="field-hint"></p>
           </div>
         </section>
+
+        <section id="reuse-section" class="panel-section panel-reuse" aria-labelledby="reuse-heading" hidden>
+          <h3 id="reuse-heading" class="section-label">Reuse</h3>
+          <label class="check">
+            <input id="reuse-input" type="checkbox" aria-describedby="reuse-note">
+            <span>Reuse when the channel's queue runs low</span>
+          </label>
+          <p id="reuse-note" class="field-hint"></p>
+        </section>
       </div>
     </div>
 
@@ -215,6 +251,7 @@
         <button id="post-now" class="button" type="button">Post now</button>
         <button id="retry" class="button" type="button">Retry</button>
         <button id="save" class="button button-primary" type="button">Save</button>
+        <button id="update-published" class="button button-primary" type="button" hidden>Update in channel</button>
       </div>
     </footer>
   </section>

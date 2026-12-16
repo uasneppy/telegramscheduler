@@ -18,6 +18,7 @@ import { dayKey, dayLabel, hasIsoDate, hhmm, localTimeValue, relativeDay, whenTe
 
 const PREVIEW_DELAY_MS = 250;
 const CAPTION_LIMIT = 1024;
+const TEXT_LIMIT = 4096;
 const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const PANEL_THUMB_W = 512;
 const STRIP_THUMB_W = 240;
@@ -36,12 +37,16 @@ const READ_ONLY_NOTES = {
   sending: 'This post is being sent right now, so it cannot be changed.',
 };
 const UNKNOWN_NOTE = 'This post has an unknown status, so the board cannot change it.';
+// A published post whose caption can still be changed in the channel (GET /api/posts/{id}/published).
+const POSTED_EDITABLE_NOTE = 'Already posted. You can still change its caption: "Update in channel" edits '
+  + 'the post in the channel. Deleting it removes this record only; the message stays in the channel.';
+const TELEGRAM_LINK = /^https:\/\/t\.me\//;
 
 function newPanel(id, opener, openerKind) {
   return {
     id,
     opener,              // the element that opened the panel; focus goes back to it
-    openerKind,          // 'edit' (the row's open button) or 'row' (Enter on the row)
+    openerKind,          // 'edit' (the row's open button), 'row' (Enter on the row) or 'calendar' (a calendar post)
     detail: null,        // the post as the server last returned it
     baseline: null,      // {caption, channel, time}: the field values of the stored post
     loadSeq: 0,          // the newest detail load; older answers are dropped
@@ -54,10 +59,11 @@ function newPanel(id, opener, openerKind) {
     busy: '',            // the action in flight: 'load', 'save', 'post-now', 'retry' or 'delete'
     error: '',           // the message of the last failed action
     linkRange: null,     // the caption selection a link is being added to
+    published: null,     // for a posted post: {editable, reason, link, caption_limit}, once loaded
   };
 }
 
-function openPanel(postId, opener, openerKind) {
+export function openPanel(postId, opener, openerKind) {
   if (state.panel || state.signedOut) return;
   const panel = newPanel(postId, opener, openerKind);
   state.panel = panel;
@@ -159,8 +165,11 @@ function applyDetail(panel, detail, edits = null) {
     }
   }
   renderPanelHeader(detail);
+  panel.published = null;
   renderNotices(detail);
+  if (detail.status === 'posted') loadPublished(panel);
   renderMedia(panel);
+  renderReuse(detail);
   setPreviewHtml(detail.caption_html || '');
   el.preview.classList.remove('is-stale');
   el.panelLoading.hidden = true;
@@ -213,6 +222,34 @@ function notice(kind, iconName, text) {
   return box;
 }
 
+// Whether the published post's caption can be changed in the channel from the panel.
+function canEditPublished(panel) {
+  return Boolean(panel && panel.detail && panel.detail.status === 'posted' && panel.published
+    && panel.published.editable);
+}
+
+// Ask whether a posted post can still be edited in its channel; the caption opens up when it can.
+async function loadPublished(panel) {
+  let info = null;
+  try {
+    info = await getJson(`/api/posts/${panel.id}/published`);
+  } catch (error) {
+    if (!(error instanceof ApiError)) console.error(error);
+  }
+  if (state.panel !== panel || !panel.detail || panel.detail.status !== 'posted') return;
+  panel.published = info;
+  renderNotices(panel.detail);
+  renderControls();
+}
+
+function openInTelegram(link) {
+  const anchor = make('a', 'notice-link', 'Open in Telegram');
+  anchor.href = link;
+  anchor.target = '_blank';
+  anchor.rel = 'noopener noreferrer';
+  return anchor;
+}
+
 function renderNotices(detail) {
   const notices = [];
   if (detail.status === 'failed') {
@@ -220,12 +257,59 @@ function renderNotices(detail) {
     if (detail.retry_count > 0) text += ` (${detail.retry_count} ${detail.retry_count === 1 ? 'retry' : 'retries'})`;
     notices.push(notice('danger', 'alert', text));
   }
-  if (!(detail.can && detail.can.edit)) notices.push(notice('info', 'info', READ_ONLY_NOTES[detail.status] || UNKNOWN_NOTE));
+  const panel = state.panel;
+  if (detail.status === 'posted' && canEditPublished(panel)) {
+    const box = notice('info', 'info', POSTED_EDITABLE_NOTE);
+    const { link } = panel.published;
+    if (typeof link === 'string' && TELEGRAM_LINK.test(link)) box.append(' ', openInTelegram(link));
+    notices.push(box);
+  } else if (!(detail.can && detail.can.edit)) {
+    notices.push(notice('info', 'info', READ_ONLY_NOTES[detail.status] || UNKNOWN_NOTE));
+  }
   if (detail.is_recurring) {
     const every = detail.recurring_interval_hours ? ` every ${detail.recurring_interval_hours} h` : '';
     notices.push(notice('info', 'refresh', `Repeats${every}. Changes apply to the whole series; deleting it ends the series.`));
   }
   el.panelNotices.replaceChildren(...notices);
+}
+
+// --- panel: reuse when the channel's queue runs low (evergreen)
+
+// The line under the Reuse checkbox: what marking does, or why a marked post won't go back.
+export function reuseNote(reuse, status) {
+  if (!reuse || !reuse.on) return 'A marked post keeps its files after it is published.';
+  if (!reuse.channel_on) return 'Reuse is off for this channel. Turn it on in the bot: /channels, then Reuse old posts.';
+  if (!reuse.media_ok) return "This post's media files are gone, so it can't be reused.";
+  if (status === 'posted') return 'It goes back in the queue when the channel runs low.';
+  return 'Once published, it keeps its files and can go back in the queue later.';
+}
+
+function renderReuse(detail) {
+  const reuse = detail.reuse;
+  el.reuseSection.hidden = !(reuse && reuse.allowed);
+  if (el.reuseSection.hidden) return;
+  el.reuseInput.checked = reuse.on;
+  el.reuseInput.disabled = false;
+  el.reuseNote.textContent = reuseNote(reuse, detail.status);
+}
+
+async function onReuseChange() {
+  const panel = state.panel;
+  if (!panel || !panel.detail) return;
+  const on = el.reuseInput.checked;
+  el.reuseInput.disabled = true;
+  try {
+    const detail = await sendJson(`/api/posts/${panel.id}/reuse`, 'POST', { on });
+    if (state.panel !== panel) return;
+    // Only the reuse state is taken over, so unsaved edits in the panel stay as they are.
+    panel.detail.reuse = detail.reuse;
+    renderReuse(panel.detail);
+    showToast(detail.reuse.on ? 'Marked for reuse.' : 'No longer marked for reuse.');
+  } catch (error) {
+    if (state.panel !== panel) return;
+    renderReuse(panel.detail); // back to the stored state
+    if (error.status !== 401) showToast(error instanceof ApiError ? error.message : 'Could not change reuse. Try again.');
+  }
 }
 
 // --- panel: media
@@ -240,8 +324,15 @@ function mediaPlaceholder(iconName, text) {
   return box;
 }
 
+// The length limit of the post's text: a text post is sent as a message (4096), else a caption (1024).
+function captionLimit(panel) {
+  return panel && panel.detail && panel.detail.media_type === 'text' ? TEXT_LIMIT : CAPTION_LIMIT;
+}
+
 // One media item as the panel shows it: a picture, a player, or its type's icon.
 function mediaElement(postId, item, width, label) {
+  // Over 20 MB: the bot cannot download it, so only Telegram has the file (sent by its id)
+  if (item.telegram_only) return mediaPlaceholder(mediaKind(item.media_type)[0], 'Kept on Telegram (over 20 MB)');
   if (!item.exists) return mediaPlaceholder('alert', 'File no longer available');
   const type = item.media_type;
   const [iconName, typeLabel] = mediaKind(type);
@@ -290,9 +381,12 @@ function renderMedia(panel) {
     const item = items[0];
     const label = mediaKind(item.media_type)[1];
     el.mediaView.replaceChildren(mediaElement(detail.id, item, PANEL_THUMB_W, label));
-    if (item.exists) el.mediaCaption.textContent = label;
+    if (item.exists || item.telegram_only) el.mediaCaption.textContent = label;
     else if (replaceable) el.mediaCaption.textContent = 'The file is gone from the server. Choose new media to replace it.';
     else el.mediaCaption.textContent = 'The file is gone from the server (published media is removed after 7 days).';
+  } else if (detail.media_type === 'text') {
+    el.mediaView.replaceChildren(mediaPlaceholder('file', 'Text post'));
+    el.mediaCaption.textContent = `A text-only post: its text (up to ${captionLimit(panel)} characters) is the message.`;
   } else {
     el.mediaView.replaceChildren(mediaPlaceholder('file', 'No media'));
     el.mediaCaption.textContent = '';
@@ -384,6 +478,7 @@ async function runPreview(panel) {
     answer = await sendJson('/api/caption/preview', 'POST', {
       caption: el.captionInput.value,
       channel_id: el.channelSelect.value || null,
+      media_type: panel.detail ? panel.detail.media_type : null,
     });
   } catch (error) {
     if (!(error instanceof ApiError)) console.error(error);
@@ -600,8 +695,9 @@ function setText(node, text) {
 
 function renderCounter(panel) {
   const length = panel.check && typeof panel.check.length === 'number' ? panel.check.length : null;
-  setText(el.counter, `${length === null ? '–' : length} / ${CAPTION_LIMIT}`);
-  el.counter.classList.toggle('is-over', length !== null && length > CAPTION_LIMIT);
+  const limit = captionLimit(panel);
+  setText(el.counter, `${length === null ? '–' : length} / ${limit}`);
+  el.counter.classList.toggle('is-over', length !== null && length > limit);
 }
 
 function renderSignature(panel) {
@@ -611,7 +707,7 @@ function renderSignature(panel) {
   el.signatureNote.classList.toggle('is-warning', leftOut);
   let note = '';
   if (leftOut) {
-    note = `The channel signature will be left out: caption and signature together are over ${CAPTION_LIMIT} characters.`;
+    note = `The channel signature will be left out: caption and signature together are over ${captionLimit(panel)} characters.`;
   } else if (signature) {
     note = 'The channel signature is added below the caption when it is posted.';
   }
@@ -693,10 +789,15 @@ function renderControls() {
   el.deleteButton.disabled = busy;
   setText(el.deleteButton, panel.busy === 'delete' ? 'Deleting…' : 'Delete');
 
-  el.captionInput.readOnly = !can.edit || writing;
-  el.toolbar.hidden = !can.edit;
+  const channelEdit = canEditPublished(panel);
+  const captionEditable = Boolean(can.edit) || channelEdit;
+  el.captionInput.readOnly = !captionEditable || writing;
+  el.toolbar.hidden = !captionEditable;
   for (const tool of el.tools) tool.disabled = writing;
-  if (!can.edit || writing) closeLinkRow();
+  if (!captionEditable || writing) closeLinkRow();
+  el.updatePublished.hidden = !channelEdit;
+  el.updatePublished.disabled = busy || !('caption' in changes) || Boolean(problem);
+  setText(el.updatePublished, panel.busy === 'update-published' ? 'Updating…' : 'Update in channel');
   el.channelSelect.disabled = !can.edit || writing;
   el.timeInput.disabled = !can.edit || writing;
   el.unschedule.hidden = !can.edit;
@@ -854,6 +955,20 @@ function retryFromPanel() {
   });
 }
 
+// Change the published post's caption in the channel (PATCH /api/posts/{id}/published).
+function updatePublishedFromPanel() {
+  const panel = state.panel;
+  if (!panel || el.updatePublished.disabled || !canEditPublished(panel)) return;
+  runPanelAction(panel, 'update-published', async (before) => {
+    const caption = el.captionInput.value;
+    const answer = await sendJson(`/api/posts/${panel.id}/published`, 'PATCH', { caption });
+    panel.detail = answer.detail;
+    panel.baseline.caption = caption;
+    const message = answer.changed ? 'Caption updated in the channel.' : 'The channel already shows this caption.';
+    actionDone(panel, before, answer.detail, message);
+  });
+}
+
 function deleteFromPanel() {
   const panel = state.panel;
   if (!panel || !panel.detail || el.deleteButton.disabled) return;
@@ -909,6 +1024,7 @@ function returnFocus(panel) {
   if (!target) {
     const rowNode = findRow(panel.id); // the row was drawn again meanwhile
     if (rowNode) target = panel.openerKind === 'row' ? rowNode : rowNode.querySelector('.row-edit');
+    else target = document.querySelector(`.cal-post[data-id="${Number(panel.id)}"]`);
   }
   (target || selectedTab()).focus();
 }
@@ -965,6 +1081,7 @@ export function bindPanel() {
   el.channelSelect.addEventListener('change', onChannelChange);
   el.timeInput.addEventListener('input', onTimeInput);
   el.timeInput.addEventListener('change', onTimeInput);
+  el.reuseInput.addEventListener('change', onReuseChange);
   el.unschedule.addEventListener('click', unschedule);
   el.mediaInput.addEventListener('change', onFileChosen);
   el.mediaUnstage.addEventListener('click', unstageFile);
@@ -972,4 +1089,5 @@ export function bindPanel() {
   el.postNow.addEventListener('click', postNowFromPanel);
   el.retry.addEventListener('click', retryFromPanel);
   el.deleteButton.addEventListener('click', deleteFromPanel);
+  el.updatePublished.addEventListener('click', updatePublishedFromPanel);
 }

@@ -32,6 +32,7 @@ def _get_posts_without_captions(user_id: int) -> List[Dict]:
         FROM posts
         WHERE user_id = ?
           AND status = 'pending'
+          AND COALESCE(media_type, '') != 'text'
           AND (description IS NULL OR description = '')
         ORDER BY id ASC
     ''', (user_id,))
@@ -51,13 +52,13 @@ async def handle_recover_captions_command(update: Update, context: ContextTypes.
         return
 
     await update.message.reply_text(
-        "ℹ️ *Automatic caption recovery is disabled.*\n\n"
+        "ℹ️ <b>Automatic caption recovery is disabled.</b>\n\n"
         "Telegram bots cannot read chat history, so captions cannot be "
         "recovered automatically - the old implementation guessed and could "
         "attach captions to the wrong posts.\n\n"
-        "Use /recover\\_interactive to list posts without captions, and "
-        "/edit\\_captions to add captions to them.",
-        parse_mode='Markdown'
+        "Use /recover_interactive to list posts without captions, and "
+        "/edit_captions to add captions to them.",
+        parse_mode='HTML'
     )
 
 
@@ -77,7 +78,8 @@ async def handle_recover_captions_interactive(update: Update, context: ContextTy
 
     post_list = []
     for i, post in enumerate(posts[:10], 1):
-        filename = os.path.basename(post['file_path'])
+        # A file kept only on Telegram (over 20 MB) has no local name
+        filename = os.path.basename(post['file_path']) if post['file_path'] else "file on Telegram"
         post_list.append(f"{i}. {get_media_icon(post['media_type'])} {filename} (post #{post['id']})")
 
     more = f"\n... and {len(posts) - 10} more" if len(posts) > 10 else ""

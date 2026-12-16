@@ -6,6 +6,8 @@
 export const state = {
   me: null,          // the last /api/me answer
   tab: 'scheduled',
+  view: 'list',      // 'list', or a calendar view: 'week' or 'month'
+  day: '',           // the day key a calendar view shows (its week or month); '' for today
   channel: '',       // channel_id filter, '' for all channels
   q: '',             // caption search
   cursor: null,      // next_cursor of the last page shown; null once the list is complete

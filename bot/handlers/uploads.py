@@ -1,7 +1,22 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+import asyncio
+import html
+import json
+import os
+from datetime import datetime
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from ..content import ALBUM_ID_TYPES, is_too_big_error, too_big_to_download
+from ..database import Database
+from ..utils import generate_unique_filename, save_media
+from ..states import BotStates
+from .common import (
+    caption_length_error, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
+    is_storage_quota_error, logger, signature_skip_note,
+)
 
 
 async def extract_and_save_media(update: Update, user_id: int, media_type: str) -> str:
@@ -57,13 +72,13 @@ async def mode1_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first before uploading.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
                 [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -74,9 +89,9 @@ async def mode1_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Send quality tip after channel selection
     await update.message.reply_text(
-        "💡 *Quality Tip:* For uncompressed media that preserves original file size and quality, "
+        "💡 <b>Quality Tip:</b> For uncompressed media that preserves original file size and quality, "
         "send your images and videos as documents instead of photos/videos.",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def mode2_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -92,13 +107,13 @@ async def mode2_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first before uploading.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
                 [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -109,9 +124,9 @@ async def mode2_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Send quality tip after channel selection
     await update.message.reply_text(
-        "💡 *Quality Tip:* For uncompressed media that preserves original file size and quality, "
+        "💡 <b>Quality Tip:</b> For uncompressed media that preserves original file size and quality, "
         "send your images and videos as documents instead of photos/videos.",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -270,8 +285,20 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             return
         
         logger.info(f"Media file extracted: {original_filename} for user {user.id}")
+        file_ids = (media_file.file_id, getattr(media_file, 'file_unique_id', None))
         
-        file = await context.bot.get_file(media_file.file_id)
+        if mode in (BotStates.MODE1_PHOTOS, BotStates.MODE2_PHOTOS) and too_big_to_download(media_file):
+            # Bots can't download files over 20 MB, but can send them again by id
+            await _queue_telegram_only(update, user, mode, media_type, session_data, file_ids)
+            return
+        
+        try:
+            file = await context.bot.get_file(media_file.file_id)
+        except Exception as e:
+            if mode in (BotStates.MODE1_PHOTOS, BotStates.MODE2_PHOTOS) and is_too_big_error(e):
+                await _queue_telegram_only(update, user, mode, media_type, session_data, file_ids)
+                return
+            raise
         logger.info(f"Got file from Telegram API for user {user.id}")
         
         # Generate unique filename
@@ -298,10 +325,10 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             try:
                 if mode == BotStates.MODE1_PHOTOS:
                     logger.info(f"Handling Mode 1 media for user {user.id}")
-                    await handle_mode1_media(update, user, file_path, media_type, session_data)
+                    await handle_mode1_media(update, user, file_path, media_type, session_data, file_ids=file_ids)
                 else:
                     logger.info(f"Handling Mode 2 media for user {user.id}")
-                    await handle_mode2_media(update, user, file_path, media_type, session_data)
+                    await handle_mode2_media(update, user, file_path, media_type, session_data, file_ids=file_ids)
             finally:
                 # A file whose post was never created (rejected caption, channel
                 # removed, ...) would otherwise count toward the quota forever
@@ -314,7 +341,7 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         logger.error(f"Error handling {media_type} upload for user {user.id}: {e}", exc_info=True)
         
         # Preserve user progress - don't clear session or existing uploads
-        error_message = f"❌ Error processing this {escape_markdown(_display_type(media_type))}: {escape_markdown(str(e))}"
+        error_message = f"❌ Error processing this {html.escape(_display_type(media_type))}: {html.escape(str(e))}"
         
         # Add helpful context based on error type
         if "File is too big" in str(e):
@@ -336,10 +363,10 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
                     media_type_key = post['media_type']
                     media_summary[media_type_key] = media_summary.get(media_type_key, 0) + 1
                 
-                error_message += f"\n\n*Queued for this channel ({len(current_uploads)} files):*\n"
+                error_message += f"\n\n<b>Queued for this channel ({len(current_uploads)} files):</b>\n"
                 for media_type_key, count in media_summary.items():
-                    icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(_display_type(media_type_key), '📁')
-                    error_message += f"• {icon} {count} {escape_markdown(_display_type(media_type_key))}{'s' if count > 1 else ''}\n"
+                    icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(_display_type(media_type_key), '📁')
+                    error_message += f"• {icon} {count} {html.escape(_display_type(media_type_key))}{'s' if count > 1 else ''}\n"
             
             error_message += "\n\n📤 Continue uploading more files or use /schedule when ready."
             
@@ -347,11 +374,11 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             # Show current Mode 2 progress
             current_uploads = Database.get_pending_posts(user.id, channel_id=session_data.get('selected_channel_id'), unscheduled_only=True)
             if current_uploads:
-                error_message += f"\n\n*Queued for this channel ({len(current_uploads)} files):*"
+                error_message += f"\n\n<b>Queued for this channel ({len(current_uploads)} files):</b>"
                 for i, post in enumerate(current_uploads[-3:], 1):  # Show last 3
-                    icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(post['media_type'], '📁')
+                    icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(post['media_type'], '📁')
                     desc_preview = post['description'][:30] + "..." if post['description'] and len(post['description']) > 30 else post['description'] or "No description"
-                    desc_preview = escape_markdown(desc_preview)
+                    desc_preview = html.escape(desc_preview)
                     error_message += f"\n• {icon} {desc_preview}"
             
             error_message += "\n\n📤 Continue uploading more files or use /schedule when ready."
@@ -360,7 +387,20 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
             error_message += "\n\n📤 Try uploading a different file for your recurring post."
         
         if update.message:
-            await update.message.reply_text(error_message, parse_mode='Markdown')
+            await update.message.reply_text(error_message, parse_mode='HTML')
+
+TELEGRAM_ONLY_NOTE = ("📦 Over 20 MB: bots can't download it, so it stays on Telegram and is "
+                      "sent by its Telegram file id (no thumbnail on the board).")
+
+
+async def _queue_telegram_only(update, user, mode, media_type, session_data, file_ids):
+    """Queue a file too big for the bot to download: the post keeps only its Telegram file id."""
+    logger.info(f"User {user.id}: {media_type} over the download limit, queued by file id")
+    if mode == BotStates.MODE1_PHOTOS:
+        await handle_mode1_media(update, user, None, media_type, session_data, file_ids=file_ids)
+    else:
+        await handle_mode2_media(update, user, None, media_type, session_data, file_ids=file_ids)
+
 
 def _queued_total_note(user_id, channel_id, session_count):
     """A line naming the channel's whole queue when it holds more than this session's uploads.
@@ -377,7 +417,8 @@ def _queued_total_note(user_id, channel_id, session_count):
     return f"📦 {queued} posts queued for this channel in total (including earlier uploads)\n"
 
 # Keep backward compatibility
-async def handle_mode1_media(update: Update, user, file_path: str, media_type: str, session_data: dict):
+async def handle_mode1_media(update: Update, user, file_path: str, media_type: str, session_data: dict,
+                             file_ids=(None, None)):
     """Handle media upload in Mode 1 (bulk)"""
     
     # Get the selected channel from session data
@@ -389,17 +430,25 @@ async def handle_mode1_media(update: Update, user, file_path: str, media_type: s
         await update.message.reply_text("❌ Security Error: Invalid channel in session. Please restart with /mode1.")
         return
     
-    # Add media to database with the assigned channel
-    post_id = Database.add_post(user.id, file_path, media_type=media_type, mode=1, channel_id=selected_channel_id)
+    # Add media to database with the assigned channel (and any extra channels picked)
+    channel_ids = upload_channel_ids(user.id, session_data) or [selected_channel_id]
+    post_ids, skipped = add_post_copies(user.id, channel_ids, file_path, media_type=media_type, mode=1,
+                                        file_id=file_ids[0], file_unique_id=file_ids[1])
+    post_id = post_ids[0]
     
     # Update session data
     media_items = session_data.get('media_items', [])
-    media_items.append({
+    item = {
         'post_id': post_id,
         'file_path': file_path,
         'media_type': media_type,
         'uploaded_at': datetime.now().isoformat()
-    })
+    }
+    if len(post_ids) > 1:
+        item['copy_ids'] = post_ids[1:]
+    if not file_path:
+        item['telegram_only'] = True
+    media_items.append(item)
     
     session_data['media_items'] = media_items
     Database.update_user_session(user.id, BotStates.MODE1_PHOTOS, session_data)
@@ -413,14 +462,16 @@ async def handle_mode1_media(update: Update, user, file_path: str, media_type: s
 
     summary_bits = []
     for media_type_key, count in media_summary.items():
-        icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(
+        icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(
             media_type_key.replace('document_image', 'document').replace('document_video', 'document'), '📁')
         summary_bits.append(f"{icon} {count} {media_type_key.replace('document_', '')}{'s' if count > 1 else ''}")
 
     progress_text = (
-        f"📥 *Received {len(media_items)} item{'s' if len(media_items) > 1 else ''}* "
+        f"📥 <b>Received {len(media_items)} item{'s' if len(media_items) > 1 else ''}</b> "
         f"({', '.join(summary_bits)})\n"
-        f"{_queued_total_note(user.id, selected_channel_id, len(media_items))}\n"
+        f"{_queued_total_note(user.id, selected_channel_id, len(media_items))}"
+        f"{copies_note(user.id, channel_ids, skipped)}"
+        f"{TELEGRAM_ONLY_NOTE + chr(10) if any(i.get('telegram_only') for i in media_items) else ''}\n"
         "Keep sending media, or:"
     )
     reply_markup = InlineKeyboardMarkup([
@@ -436,19 +487,20 @@ async def handle_mode1_media(update: Update, user, file_path: str, media_type: s
         try:
             await update.get_bot().edit_message_text(
                 progress_text, chat_id=update.effective_chat.id,
-                message_id=status_msg_id, reply_markup=reply_markup, parse_mode='Markdown'
+                message_id=status_msg_id, reply_markup=reply_markup, parse_mode='HTML'
             )
             edited = True
         except Exception:
             edited = False  # message deleted / too old - send a fresh one
 
     if not edited:
-        sent = await update.message.reply_text(progress_text, reply_markup=reply_markup, parse_mode='Markdown')
+        sent = await update.message.reply_text(progress_text, reply_markup=reply_markup, parse_mode='HTML')
         session_data['upload_status_msg_id'] = sent.message_id
         Database.update_user_session(user.id, BotStates.MODE1_PHOTOS, session_data)
 
 # Keep backward compatibility
-async def handle_mode2_media(update: Update, user, file_path: str, media_type: str, session_data: dict):
+async def handle_mode2_media(update: Update, user, file_path: str, media_type: str, session_data: dict,
+                             file_ids=(None, None)):
     """Handle media upload in Mode 2 (individual) - instant save with caption"""
     import json
     
@@ -468,12 +520,12 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         ])
     
     # Debug logging for caption handling
-    logger.info(f"Mode 2 media upload: User {user.id}, caption='{caption}', entities={len(caption_entities) if caption_entities else 0}")
+    logger.info(f"Mode 2 media upload: User {user.id}, caption {len(caption or '')} chars, entities={len(caption_entities) if caption_entities else 0}")
     
     too_long = caption_length_error(caption)
     if too_long:
         # Not saved: the post would fail when published
-        await update.message.reply_text(too_long + "\nResend the media with a shorter caption.", parse_mode='Markdown')
+        await update.message.reply_text(too_long + "\nResend the media with a shorter caption.", parse_mode='HTML')
         return
     
     # Get the selected channel from session data
@@ -490,27 +542,35 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         return
     
     # Save media instantly to database with caption entities for native formatting support
-    post_id = Database.add_post(user.id, file_path, media_type=media_type, description=caption, mode=2, 
-                                 channel_id=selected_channel_id, caption_entities=caption_entities_json)
+    channel_ids = upload_channel_ids(user.id, session_data) or [selected_channel_id]
+    post_ids, skipped = add_post_copies(user.id, channel_ids, file_path, media_type=media_type,
+                                        description=caption, mode=2, caption_entities=caption_entities_json,
+                                        file_id=file_ids[0], file_unique_id=file_ids[1])
+    post_id = post_ids[0]
     
     # Update session data with saved media
     media_items = session_data.get('media_items', [])
-    media_items.append({
+    item = {
         'post_id': post_id,
         'file_path': file_path,
         'media_type': media_type,
         'description': caption,
         'uploaded_at': datetime.now().isoformat()
-    })
+    }
+    if len(post_ids) > 1:
+        item['copy_ids'] = post_ids[1:]
+    if not file_path:
+        item['telegram_only'] = True
+    media_items.append(item)
     
     session_data['media_items'] = media_items
     # Keep user in MODE2_PHOTOS state for continued uploads
     Database.update_user_session(user.id, BotStates.MODE2_PHOTOS, session_data)
     
     # Format media type for display
-    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
     # Escape markdown in user-provided caption to prevent parsing errors
-    escaped_caption = escape_markdown(caption) if caption else None
+    escaped_caption = html.escape(caption) if caption else None
     desc_text = f'"{escaped_caption}"' if escaped_caption else "no caption"
     
     # Show comprehensive progress for Mode 2
@@ -520,23 +580,27 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         media_summary[media_type_key] = media_summary.get(media_type_key, 0) + 1
     
     progress_text = f"✅ {media_icon} {media_type.replace('_', ' ').title()} saved with {desc_text}! ({len(media_items)} total)\n\n"
-    progress_text += "*Ready to schedule:*\n"
+    progress_text += "<b>Ready to schedule:</b>\n"
     for media_type_key, count in media_summary.items():
-        icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(_display_type(media_type_key), '📁')
+        icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(_display_type(media_type_key), '📁')
         progress_text += f"• {icon} {count} {_display_type(media_type_key)}{'s' if count > 1 else ''}\n"
     
     progress_text += _queued_total_note(user.id, selected_channel_id, len(media_items))
-    progress_text += f"\n📤 Send more media or use /schedule when ready."
+    progress_text += copies_note(user.id, channel_ids, skipped)
+    if not file_path:
+        progress_text += TELEGRAM_ONLY_NOTE + "\n"
+    progress_text += "\n📤 Send more media or use /schedule when ready."
+    progress_text += signature_skip_note(user.id, selected_channel_id, caption)
     
     await update.message.reply_text(
         progress_text,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 # Seconds without a new album item before the album is processed (tests shorten it)
 ALBUM_DEBOUNCE_SECONDS = 1.0
 
-_MEDIA_ICONS = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}
+_MEDIA_ICONS = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}
 
 
 # Keep backward compatibility
@@ -687,16 +751,18 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
     # Validate album constraints
     if len(messages) > 10:
         await messages[0].reply_text(
-            "❌ *Album too large!*\n\n"
+            "❌ <b>Album too large!</b>\n\n"
             f"Telegram albums support maximum 10 items, but you sent {len(messages)}.\n"
             "Please send 10 or fewer media files together.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
     album_items = []      # (message, file_path, media_type) that can share one album
     separate_items = []   # (message, file_path, media_type) saved as posts of their own
     failed = []           # (item number, what, reason)
+    file_ids = {}         # id(message) -> (file_id, file_unique_id)
+    telegram_only = 0     # items over 20 MB queued by their Telegram file id
     
     for number, message in enumerate(messages, 1):
         classified = _classify_group_item(message)
@@ -704,14 +770,26 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
             failed.append((number, "item", "not a photo, video, audio or document"))
             continue
         media_file, media_type, original_filename, fits_in_album = classified
+        file_ids[id(message)] = (media_file.file_id, getattr(media_file, 'file_unique_id', None))
         try:
-            file_path = await _download_group_item(context, user, media_file, media_type, original_filename)
+            if too_big_to_download(media_file):
+                file_path = None
+            else:
+                file_path = await _download_group_item(context, user, media_file, media_type, original_filename)
         except Exception as e:
-            logger.error(f"Error processing media group item {number} for user {user.id}: {e}")
-            failed.append((number, _display_type(media_type), str(e)))
-            continue
+            if not is_too_big_error(e):
+                logger.error(f"Error processing media group item {number} for user {user.id}: {e}")
+                failed.append((number, _display_type(media_type), str(e)))
+                continue
+            file_path = None
+        if file_path is None:
+            # Too big to download: sent by file id. Only photos and videos can go
+            # into an album by id; an image/video document becomes its own post.
+            telegram_only += 1
+            if fits_in_album and media_type not in ALBUM_ID_TYPES:
+                media_type, fits_in_album = 'document', False
         (album_items if fits_in_album else separate_items).append((message, file_path, media_type))
-        logger.info(f"Downloaded album item {number} ({media_type}): {file_path}")
+        logger.info(f"Album item {number} ({media_type}): {file_path or 'by Telegram file id'}")
     
     # The album's caption: typed while it downloaded, else the one on the album itself
     typed_caption = context.user_data.pop('pending_album_caption', None)
@@ -728,41 +806,49 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
             caption = caption_message.caption
             caption_entities = entities_to_json(caption_message.caption_entities)
     
-    created = []  # (post_id, media_type, description, album_size or None, file_path)
+    created = []  # (post_id, media_type, description, album_size or None, file_path, copy ids)
+    channel_ids = upload_channel_ids(user.id, session_data) or [selected_channel_id]
+    skipped = set()
+    
+    def add_copies(file_path, **fields):
+        ids, lost = add_post_copies(user.id, channel_ids, file_path, mode=2, **fields)
+        skipped.update(lost)
+        return ids
+    
     try:
         main_post_id = None
+        main_copy_ids = []
         if len(album_items) >= 2:
-            media_bundle = [
-                {'file_path': file_path, 'media_type': media_type,
-                 'original_caption': message.caption if message.caption else None}
-                for message, file_path, media_type in album_items
-            ]
-            main_post_id = Database.add_post(
-                user.id, album_items[0][1], media_type='album', description=caption, mode=2,
-                channel_id=selected_channel_id, media_bundle_json=json.dumps(media_bundle),
-                caption_entities=caption_entities
-            )
-            created.append((main_post_id, 'album', caption, len(album_items), album_items[0][1]))
+            media_bundle = []
+            for message, file_path, media_type in album_items:
+                bundle_item = {'file_path': file_path, 'media_type': media_type,
+                               'original_caption': message.caption if message.caption else None}
+                bundle_item['file_id'], bundle_item['file_unique_id'] = file_ids[id(message)]
+                media_bundle.append(bundle_item)
+            cover_path = next((path for _, path, _ in album_items if path), None)
+            ids = add_copies(cover_path, media_type='album', description=caption,
+                             media_bundle_json=json.dumps(media_bundle), caption_entities=caption_entities)
+            main_post_id, main_copy_ids = ids[0], ids[1:]
+            created.append((main_post_id, 'album', caption, len(album_items), cover_path, main_copy_ids))
         elif len(album_items) == 1:
             # sendMediaGroup needs 2-10 items: one item is a normal post
-            _, file_path, media_type = album_items[0]
-            main_post_id = Database.add_post(
-                user.id, file_path, media_type=media_type, description=caption, mode=2,
-                channel_id=selected_channel_id, caption_entities=caption_entities
-            )
-            created.append((main_post_id, media_type, caption, None, file_path))
+            message, file_path, media_type = album_items[0]
+            fid, fuid = file_ids[id(message)]
+            ids = add_copies(file_path, media_type=media_type, description=caption,
+                             caption_entities=caption_entities, file_id=fid, file_unique_id=fuid)
+            main_post_id, main_copy_ids = ids[0], ids[1:]
+            created.append((main_post_id, media_type, caption, None, file_path, main_copy_ids))
         
         for message, file_path, media_type in separate_items:
             own_caption = message.caption if message.caption and not caption_length_error(message.caption) else None
             if message.caption and own_caption is None:
                 caption_note += (f"⚠️ A {_display_type(media_type)}'s caption is over Telegram's "
                                  f"{CAPTION_MAX_LENGTH}-character limit, so it was saved without one.\n")
-            post_id = Database.add_post(
-                user.id, file_path, media_type=media_type, description=own_caption, mode=2,
-                channel_id=selected_channel_id,
-                caption_entities=entities_to_json(message.caption_entities) if own_caption else None
-            )
-            created.append((post_id, media_type, own_caption, None, file_path))
+            fid, fuid = file_ids[id(message)]
+            ids = add_copies(file_path, media_type=media_type, description=own_caption,
+                             caption_entities=entities_to_json(message.caption_entities) if own_caption else None,
+                             file_id=fid, file_unique_id=fuid)
+            created.append((ids[0], media_type, own_caption, None, file_path, ids[1:]))
     except Exception:
         # No post may point at a half-saved album; files without a post are removed
         for _, file_path, _ in album_items + separate_items:
@@ -775,15 +861,18 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
                        and session_now.get('selected_channel_id') == selected_channel_id)
     if still_uploading and created:
         media_items = session_now.get('media_items', [])
-        for post_id, media_type, description, album_size, file_path in created:
+        for post_id, media_type, description, album_size, file_path, copy_ids in created:
             item = {'post_id': post_id, 'file_path': file_path, 'media_type': media_type,
                     'description': description, 'uploaded_at': datetime.now().isoformat()}
             if album_size:
                 item['album_size'] = album_size
+            if copy_ids:
+                item['copy_ids'] = copy_ids
             media_items.append(item)
         session_now['media_items'] = media_items
         if main_post_id:
             session_now['pending_album_post_id'] = main_post_id
+            session_now['pending_album_copy_ids'] = main_copy_ids
             session_now['pending_album_items'] = len(album_items)
         Database.update_user_session(user.id, BotStates.MODE2_PHOTOS, session_now)
     
@@ -793,9 +882,9 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
         summary = {}
         for _, _, media_type in album_items:
             summary[_display_type(media_type)] = summary.get(_display_type(media_type), 0) + 1
-        lines.append(f"✅ *Album created!* {len(album_items)} items ready to post as one")
+        lines.append(f"✅ <b>Album created!</b> {len(album_items)} items ready to post as one")
         lines.append("")
-        lines.append("*Album contents:*")
+        lines.append("<b>Album contents:</b>")
         for key, count in summary.items():
             lines.append(f"• {_MEDIA_ICONS.get(key, '📁')} {count} {key}{'s' if count > 1 else ''}")
     elif len(album_items) == 1:
@@ -812,16 +901,25 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
         lines.append("")
         lines.append(f"❌ {len(failed)} item{'s' if len(failed) != 1 else ''} could not be saved:")
         for number, what, reason in failed:
-            lines.append(f"• Item {number} ({escape_markdown(what)}): {escape_markdown(reason)}")
+            lines.append(f"• Item {number} ({html.escape(what)}): {html.escape(reason)}")
     if not created:
         lines.insert(0, "❌ Nothing from this album was saved.")
+    elif len(channel_ids) > 1 or skipped:
+        lines.append("")
+        lines.append(copies_note(user.id, channel_ids, skipped).rstrip())
+    if created and telegram_only:
+        lines.append("")
+        lines.append(f"{TELEGRAM_ONLY_NOTE} ({telegram_only} item{'s' if telegram_only != 1 else ''})")
     
     if main_post_id:
         lines.append("")
         if caption_note:
             lines.append(caption_note.rstrip())
         if caption:
-            lines.append(f'📝 Caption: "{escape_markdown(caption)}"')
+            lines.append(f'📝 Caption: "{html.escape(caption)}"')
+            note = signature_skip_note(user.id, selected_channel_id, caption)
+            if note:
+                lines.append(note.strip())
         if still_uploading:
             lines.append("💬 Send a caption now to " + ("replace this one" if caption else "add one")
                          + ", or use /schedule when ready.")
@@ -835,7 +933,7 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
         lines.append("ℹ️ The caption you typed was not used - no photo or video from the album was saved.")
     
     # Reply to the first message in the group
-    await messages[0].reply_text("\n".join(lines), parse_mode='Markdown')
+    await messages[0].reply_text("\n".join(lines), parse_mode='HTML')
 
 async def finish_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /finish command for Mode 2 and batch modes"""
@@ -862,10 +960,10 @@ async def finish_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     
     await update.message.reply_text(
-        f"✅ *Upload Complete!*\n\n"
+        f"✅ <b>Upload Complete!</b>\n\n"
         f"You've uploaded {len(media_items)} media files with descriptions.\n"
         f"Use /schedule to set posting times.",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
     
     # Update session to idle
@@ -886,16 +984,16 @@ async def handle_mode3_media_upload(update: Update, user, file_path: str, media_
     session_data['media_items'] = media_items
     Database.update_user_session(user.id, BotStates.MODE3_UPLOADING, session_data)
     
-    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
     
     keyboard = [[InlineKeyboardButton("✅ Done Uploading", callback_data="mode3_done_uploading")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
         f"{media_icon} Media {len(media_items)} uploaded!\n\n"
-        f"Continue uploading or tap *Done Uploading* when ready to add captions.",
+        f"Continue uploading or tap <b>Done Uploading</b> when ready to add captions.",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 
@@ -912,9 +1010,9 @@ async def handle_mode3_done_uploading(query, user):
     if not media_items:
         await query.answer("No media uploaded yet!")
         await query.edit_message_text(
-            "❌ *No Media Uploaded*\n\n"
+            "❌ <b>No Media Uploaded</b>\n\n"
             "Please upload at least one photo or video first.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -960,7 +1058,17 @@ async def handle_mode3_cancel(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.message.chat.send_message(
-        "❌ *Mode 3 Cancelled*\n\nUploaded media has been removed.",
+        "❌ <b>Mode 3 Cancelled</b>\n\nUploaded media has been removed.",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .batches import batch_finish_handler, handle_batch_media_upload_wrapper
+from .channels import handle_forwarded_channel, prompt_channel_selection_for_mode
+from .editing import handle_editposts_media_input, show_mode3_caption_prompt
+from .misc import handle_text_message
+from .recurring import handle_recurring_media
+from .content import add_post_copies, copies_note, upload_channel_ids

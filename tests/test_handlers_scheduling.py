@@ -177,8 +177,8 @@ def test_calendar_month_counts_post_on_first_night(user, set_now):
     scheduled_posts(user, kyiv(2027, 2, 1, 0, 30))
     feb = run(press(user, "cal_nav_2027_2", FakeContext())).last_text()
     jan = run(press(user, "cal_nav_2027_1", FakeContext())).last_text()
-    assert 'Total posts this month:* 1' in feb
-    assert 'Total posts this month:* 0' in jan
+    assert 'Total posts this month:</b> 1' in feb
+    assert 'Total posts this month:</b> 0' in jan
 
 
 # --- 6. one window rule ------------------------------------------------------------

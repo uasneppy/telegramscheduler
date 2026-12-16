@@ -25,7 +25,7 @@ from collections.abc import AsyncIterator
 from aiohttp import BodyPartReader, web
 
 from bot.database import Database
-from bot.web import captions, media, queries, service
+from bot.web import captions, media, published, queries, service
 from bot.web.errors import invalid_request, not_found
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,19 @@ async def _list_posts(request: web.Request) -> web.Response:
     return web.json_response(page)
 
 
+async def _calendar(request: web.Request) -> web.Response:
+    """Scheduled posts by day for the board's week and month views (from/to are Kyiv dates)."""
+    page = await asyncio.to_thread(
+        queries.calendar_posts,
+        request["user_id"],
+        request.query.get("from"),
+        request.query.get("to"),
+        channel_id=_query_text(request, "channel"),
+        q=_query_text(request, "q"),
+    )
+    return web.json_response(page)
+
+
 async def _post_detail(request: web.Request) -> web.Response:
     detail = await asyncio.to_thread(queries.get_post_detail, request["user_id"], _post_id(request))
     return web.json_response(detail)
@@ -205,6 +218,13 @@ async def _retry_post(request: web.Request) -> web.Response:
     post_id = _post_id(request)
     _log(request, "retry", post_id)
     return web.json_response(await service.retry_post(request["user_id"], post_id, request.app["scheduler"]))
+
+
+async def _reuse_post(request: web.Request) -> web.Response:
+    post_id = _post_id(request)
+    body = await _json_object(request)
+    _log(request, "reuse", post_id)
+    return web.json_response(await service.set_reuse(request["user_id"], post_id, body.get("on")))
 
 
 # --- media upload -------------------------------------------------------------------
@@ -312,7 +332,9 @@ async def _caption_preview(request: web.Request) -> web.Response:
     # Always 200 for a JSON object: invalid tags come back as ok=false with an error.
     body = await _json_object(request)
     signature = await asyncio.to_thread(_preview_signature, request["user_id"], body.get("channel_id"))
-    return web.json_response(await asyncio.to_thread(captions.preview, body.get("caption"), signature))
+    # A text post (media_type "text") may be 4096 characters; any other caption 1024
+    limit = captions.limit_for(body.get("media_type"))
+    return web.json_response(await asyncio.to_thread(captions.preview, body.get("caption"), signature, limit))
 
 
 # --- registration --------------------------------------------------------------------
@@ -322,6 +344,7 @@ def register_routes(app: web.Application) -> None:
     """Add the post routes of spec section 7 to the board application."""
     router = app.router
     router.add_get("/api/posts", _list_posts)
+    router.add_get("/api/calendar", _calendar)
     router.add_post("/api/posts/bulk", _bulk)
     router.add_get(_POST, _post_detail)
     router.add_patch(_POST, _update_post)
@@ -332,4 +355,7 @@ def register_routes(app: web.Application) -> None:
     router.add_post(_POST + "/post-now", _post_now)
     router.add_post(_POST + "/retry", _retry_post)
     router.add_post(_POST + "/restore", _restore_post)
+    router.add_post(_POST + "/reuse", _reuse_post)
     router.add_post("/api/caption/preview", _caption_preview)
+    # A published post's caption, changed in the channel (bot/web/published.py)
+    published.register_routes(app)

@@ -1,6 +1,9 @@
 services:
   bot:
     build: .
+    # Or run the published image instead of building: replace "build: ." with
+    #   image: ghcr.io/uasneppy/telegramscheduler:latest
+    # (pin a release with :1.2.3 in place of :latest), then `docker compose pull`.
     container_name: telegram-scheduler
     restart: unless-stopped
     environment:
@@ -10,6 +13,9 @@ services:
       ALLOWED_USER_IDS: ${ALLOWED_USER_IDS:-}
       # Optional: chat that receives unexpected-error reports
       ADMIN_CHAT_ID: ${ADMIN_CHAT_ID:-}
+      # Nightly database backup to ADMIN_CHAT_ID (false = off) and the hour it runs (Kyiv time)
+      NIGHTLY_DB_BACKUP: ${NIGHTLY_DB_BACKUP:-true}
+      NIGHTLY_DB_BACKUP_HOUR: ${NIGHTLY_DB_BACKUP_HOUR:-4}
       # Per-user media storage quota in MB (0 = unlimited)
       MAX_USER_STORAGE_MB: ${MAX_USER_STORAGE_MB:-2048}
       # Web board: leave WEB_BASE_URL empty to keep it off. Needs ALLOWED_USER_IDS.
@@ -19,3 +25,9 @@ services:
       WEB_PORT: ${WEB_PORT:-8080}
     volumes:
       - ./data:/data
+    # Keep at most 3 x 10 MB of logs (Docker's default json-file log grows forever)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

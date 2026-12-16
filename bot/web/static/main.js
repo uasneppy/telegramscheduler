@@ -16,16 +16,25 @@
 //   list.js     tabs, filters, hash, rows, loading, counts, banner, toast
 //   panel.js    the edit panel
 //   actions.js  selection and the bulk bar, deletes with Undo, the skipped-posts summary
+//   calendar.js the week and month views, with drag and drop to reschedule
+//   calendar_dates.js  the calendar's date arithmetic (pure functions)
 //   main.js     this file: wires the modules together and starts the board
 import { bindActions, syncSelection } from './actions.js';
 import { setSignedOutHandler } from './api.js';
-import { bindControls, hooks, readHash, refreshAll, showSignedOut, syncControls, writeHash } from './list.js';
+import { bindCalendar, calendarFocusTarget, loadCalendar, syncView } from './calendar.js';
+import {
+  bindControls, hooks, readHash, refreshAll, showSignedOut, showView, syncControls, writeHash,
+} from './list.js';
 import { bindPanel, dropPanel } from './panel.js';
 import { el } from './state.js';
 
 setSignedOutHandler(showSignedOut);
 hooks.dropPanel = dropPanel;
 hooks.rowsChanged = syncSelection;
+hooks.loadView = loadCalendar;
+hooks.focusView = calendarFocusTarget;
+hooks.syncView = syncView;
+hooks.viewChanged = showView;
 
 async function start() {
   Object.assign(el, {
@@ -45,6 +54,15 @@ async function start() {
     toast: document.getElementById('toast'),
     announcer: document.getElementById('announcer'),
     tabs: [...document.querySelectorAll('.tab[data-tab]')],
+    tabList: document.getElementById('tab-list'),
+    viewButtons: [...document.querySelectorAll('.view-button[data-view]')],
+    calendar: document.getElementById('calendar'),
+    calendarTitle: document.getElementById('calendar-title'),
+    calendarStatus: document.getElementById('calendar-status'),
+    calendarGrid: document.getElementById('calendar-grid'),
+    calendarPrev: document.getElementById('calendar-prev'),
+    calendarNext: document.getElementById('calendar-next'),
+    calendarToday: document.getElementById('calendar-today'),
     // Made inert while the panel is open; the dock with the banner and toast is not.
     background: [...document.querySelectorAll('#app > .topbar, #app > .tabs, #app > .board')],
     panel: document.getElementById('edit-panel'),
@@ -60,6 +78,9 @@ async function start() {
     mediaReplace: document.getElementById('media-replace'),
     mediaInput: document.getElementById('replace-media-input'),
     asFile: document.getElementById('as-file'),
+    reuseSection: document.getElementById('reuse-section'),
+    reuseInput: document.getElementById('reuse-input'),
+    reuseNote: document.getElementById('reuse-note'),
     mediaStaged: document.getElementById('media-staged'),
     mediaFileName: document.getElementById('media-file-name'),
     mediaUnstage: document.getElementById('media-unstage'),
@@ -83,6 +104,7 @@ async function start() {
     postNow: document.getElementById('post-now'),
     retry: document.getElementById('retry'),
     deleteButton: document.getElementById('delete'),
+    updatePublished: document.getElementById('update-published'),
     bulkBar: document.getElementById('bulk-bar'),
     bulkCount: document.getElementById('bulk-count'),
     bulkClear: document.getElementById('bulk-clear'),
@@ -104,9 +126,11 @@ async function start() {
   });
   readHash();
   syncControls();
+  syncView();
   bindControls();
   bindPanel();
   bindActions();
+  bindCalendar();
   writeHash();
   // /api/me first: its channel list decides whether the hash's channel is valid.
   await refreshAll();

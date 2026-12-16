@@ -90,7 +90,7 @@ flowchart LR
     H -->|"downloaded media"| FS[/"DATA_DIR/uploads/"/]
     H -->|"add / cancel jobs"| J1
 
-    subgraph SCH["bot/scheduler.py - PostScheduler (APScheduler, Europe/Kiev)"]
+    subgraph SCH["bot/scheduler.py - PostScheduler (APScheduler, Europe/Kyiv)"]
         direction TB
         J1["post_N<br/>one date job per scheduled post"]
         J2["post_monitor<br/>every 5 min"]
@@ -167,11 +167,11 @@ stateDiagram-v2
 |---|---|
 | Language | Python 3.11 (Docker image `python:3.11-slim`; `requires-python >= 3.11`) |
 | Telegram | [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 22.8 (async, long polling, HTTPX with 50-connection pool and 5-minute read/write timeouts; different users' updates run concurrently, each user's in order) |
-| Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kiev` |
+| Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kyiv` |
 | Storage | SQLite (stdlib `sqlite3`, WAL mode, foreign keys on) and media files on local disk |
 | Web board | Optional. [aiohttp](https://github.com/aio-libs/aiohttp) 3.x server inside the bot process, [Pillow](https://github.com/python-pillow/Pillow) for thumbnails, plain JavaScript and CSS with no build step |
 | Timezones | `pytz` (+ `tzdata` in the Docker image) |
-| Tests / CI | pytest, GitHub Actions (compile check, tests, Docker build) |
+| Tests / CI | pytest, GitHub Actions (compile check, tests, Docker build and smoke test; image published to `ghcr.io` from `main` and version tags), Dependabot |
 | Deployment | Docker and Docker Compose, or plain `python main.py` |
 
 > [!NOTE]
@@ -206,6 +206,24 @@ docker compose logs -f bot  # watch it start
 ```
 
 The database and uploaded media persist in `./data` on the host, which is mounted at `/data` in the container. The container restarts automatically (`restart: unless-stopped`).
+
+Inside the container the bot runs as the unprivileged user `app` (uid and gid `1000`), not as root. The image's entrypoint starts as root only to give `/data` to `app` when another user owns it, then drops root for good. `docker ps` shows the container as `healthy` while the bot works (see *Container shows (unhealthy)* under [Troubleshooting](#-troubleshooting--faq)), and Docker keeps at most 3 × 10 MB of its log.
+
+**Prebuilt image (optional).** CI publishes the image to `ghcr.io/uasneppy/telegramscheduler`: `:latest` follows `main`, and a release tag `v1.2.3` gives `:1.2.3` and `:1.2`. To use it instead of building on the server, replace `build: .` with `image: ghcr.io/uasneppy/telegramscheduler:latest` in `docker-compose.yml` (the line is there as a comment), then run `docker compose pull && docker compose up -d`. GitHub creates the package as private on the first publish: make it public in the package's settings, or run `docker login ghcr.io` on the server first. The default stays a local build.
+
+#### Updating an existing Docker deployment
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+What this update changes on the server, with nothing to do by hand:
+
+- **The bot no longer runs as root.** Existing `./data` folders belong to root. On the first start the entrypoint gives `./data` and everything in it to uid:gid `1000:1000` by itself, which can take a few extra seconds on a large media folder; later starts only check. On the host, `ls -ln data` then shows owner `1000`. If the owner cannot be changed (some network file systems refuse `chown`), the bot runs as root as before and the log says so.
+- **`docker compose exec bot …` runs as root by default.** Add `-u app` (`docker compose exec -u app bot …`) so files it creates stay the bot's. A file left owned by root is handed back at the next start.
+- **Log limit.** The new log limit applies when the container is recreated, which `up -d --build` does; the old, unlimited log is removed with the old container.
+- **Time zone name.** `config.TIMEZONE` is now `Europe/Kyiv`, the current name of the same zone (the old alias `Europe/Kiev` is used only by a `pytz` too old to know it). Stored times keep their offsets; nothing changes.
 
 ### 3b. Run natively
 
@@ -243,7 +261,9 @@ All configuration comes from environment variables, which are read in [`config.p
 |---|---|---|---|
 | `BOT_TOKEN` | **yes** | — | Bot token from @BotFather. Docker Compose refuses to start without it. |
 | `ALLOWED_USER_IDS` | strongly recommended | *(empty)* | Comma-separated numeric Telegram user IDs allowed to use the bot, e.g. `123456789,987654321`. **If empty, anyone who finds the bot can use it** (a warning is logged at startup). A non-numeric entry stops startup with an error. |
-| `ADMIN_CHAT_ID` | no | *(unset)* | Chat (e.g. your own user ID) that receives the last 1,500 characters of the traceback for any unhandled error. [Web board](#-web-board) errors answered with `500` go there too, rate limited to one message per 30 seconds. When unset, errors only go to the log. |
+| `ADMIN_CHAT_ID` | no | *(unset)* | Chat (e.g. your own user ID) that receives the last 1,500 characters of the traceback for any unhandled error. [Web board](#-web-board) errors answered with `500` go there too, rate limited to one message per 30 seconds. When unset, errors only go to the log. It also receives the [nightly database backup](#nightly-database-backup). |
+| `NIGHTLY_DB_BACKUP` | no | `true` | Once a night, send a compressed copy of the database to `ADMIN_CHAT_ID` (only when that is set). `false`, `0`, `no` or `off` turns it off. |
+| `NIGHTLY_DB_BACKUP_HOUR` | no | `4` | Hour (0-23, Kyiv time) the nightly database backup runs. Any other value falls back to `4`. |
 | `DATA_DIR` | no | `/data` | Directory for `bot_data.db` and `uploads/`. The Dockerfile sets it to `/data`. Set it to a writable path when running natively. |
 | `MAX_USER_STORAGE_MB` | no | `2048` | Per-user quota for stored media, in MB. `0` = unlimited. A non-integer value falls back to `2048`. |
 | `TELEGRAM_CHANNEL_ID` | no | *(unset)* | Legacy. `config.py` still reads it, but nothing uses it: channels are managed per user via `/channels`. |
@@ -251,14 +271,14 @@ All configuration comes from environment variables, which are read in [`config.p
 | `WEB_PORT` | no | `8080` | Port the board listens on (inside the container). A non-integer value falls back to `8080`. |
 | `WEB_HOST` | no | `0.0.0.0` | Address the board binds to. `docker-compose.yml` does not pass it into the container, so it only matters for a native run, e.g. `127.0.0.1` to listen on loopback only. |
 
-`docker-compose.yml` passes `BOT_TOKEN`, `ALLOWED_USER_IDS`, `ADMIN_CHAT_ID`, `MAX_USER_STORAGE_MB`, `WEB_BASE_URL` and `WEB_PORT` from `.env` into the container.
+`docker-compose.yml` passes `BOT_TOKEN`, `ALLOWED_USER_IDS`, `ADMIN_CHAT_ID`, `NIGHTLY_DB_BACKUP`, `NIGHTLY_DB_BACKUP_HOUR`, `MAX_USER_STORAGE_MB`, `WEB_BASE_URL` and `WEB_PORT` from `.env` into the container.
 
 <details>
 <summary><b>Built-in constants (edit the code to change)</b></summary>
 
 | Setting | Value | Where |
 |---|---|---|
-| Timezone for all times (input, display, scheduling) | `Europe/Kiev` | `config.TIMEZONE` |
+| Timezone for all times (input, display, scheduling) | `Europe/Kyiv` | `config.TIMEZONE` |
 | Default daily window and interval for new users | 10:00–20:00, every 2 h | `config.DEFAULT_START_HOUR / DEFAULT_END_HOUR / DEFAULT_INTERVAL_HOURS` |
 | Bot-side file-size limit | none (Telegram's limits apply) | `config.MAX_FILE_SIZE` |
 | Misfire grace for late jobs | 3600 s | `bot/scheduler.py` (`MISFIRE_GRACE_SECONDS`) |
@@ -396,13 +416,13 @@ These open from **Schedule now**, `/schedule`, or the end of guided captioning.
 <summary><b>Back up and restore your schedule</b></summary>
 
 1. `/backup` (needs at least one scheduled post) → **Create New Backup** → send a name (max 50 characters; reusing a name overwrites that backup).
-   The backup is a JSON snapshot of all your **pending** posts (queued and scheduled), stored in the `post_backups` table.
+   The backup is a JSON snapshot of all your **pending** posts (queued and scheduled), stored in the `post_backups` table: albums with every file and its type, captions with their formatting, recurring settings and queue order.
 2. `/restore` → pick a backup → choose:
-   - **Replace**: deletes all your current pending posts first. **Add**: keeps them.
-   - **+ Include Missing Files**: also restores posts whose media file is gone, marked as `failed`. Without it, those posts are skipped.
-3. Posts for channels you no longer own are skipped. The 5-minute monitor picks up the restored posts and schedules them. Any that are already overdue are sent shortly.
+   - **Replace**: deletes all your current pending posts first, and their media files that no other post uses. **Add**: keeps them.
+   - **+ Include Missing Files**: also restores posts whose media file (or any album file) is gone, marked as `failed`. Without it, those posts are skipped.
+3. Posts already in your schedule (pending, sending or failed) are skipped and counted, so restoring the same backup twice adds nothing twice. Posts for channels you no longer own are skipped. Restored posts get their jobs right away; any that are already overdue are handled like other overdue posts.
 
-> Backups store post **metadata and file paths, not the media itself**. Album bundles and caption formatting entities are not included. To protect against disk loss, also back up `DATA_DIR` (see [Data & security model](#-data--security-model)).
+> Backups store post **metadata and file paths, not the media itself**. A post's files are deleted when it is deleted or cleaned up, even if a backup still lists it; restoring that post then finds its file missing. To protect against disk loss, also back up `DATA_DIR` (see [Data & security model](#-data--security-model)) or turn on the [nightly database backup](#nightly-database-backup). Backups made by older versions still restore; an album in one is restored whole only while its original post is still in the database.
 
 </details>
 
@@ -490,13 +510,23 @@ $DATA_DIR/                     # /data in Docker (./data on the host via compose
 ├── bot_data.db                # SQLite database, WAL mode (+ bot_data.db-wal / -shm)
 ├── uploads/
 │   └── YYYY-MM/DD/<user_id>/<media_type>/<uuid>.<ext>
-└── thumbs/                    # web board thumbnail cache (WebP), created on first use
+├── thumbs/                    # web board thumbnail cache (WebP), created on first use
+└── heartbeat                  # time of the bot's last heartbeat, for the Docker health check
 ```
 
 - All timestamps are stored as **Kyiv-time ISO-8601 strings** (`2026-11-02T10:00:00+02:00`). At startup a one-time migration converts rows written in older formats.
 - The schema is created and migrated in place on every start (`CREATE TABLE IF NOT EXISTS` plus additive `ALTER TABLE`), so upgrades need no manual steps.
 - **Media cleanup:** the 03:00 job deletes the media file of posts published more than 7 days ago, and hard-deletes soft-deleted posts with their files. Clearing your queue or scheduled posts deletes their files immediately. The same job removes used or expired web sign-in tokens, expired web sessions and web thumbnails older than 14 days.
 - To back up the server, stop the bot and copy the whole `DATA_DIR`, including the `-wal`/`-shm` files.
+
+#### Nightly database backup
+
+When `ADMIN_CHAT_ID` is set, the bot sends a copy of its database there once a night, at `NIGHTLY_DB_BACKUP_HOUR`:00 Kyiv time (default 04:00), as a document named `bot_data-YYYY-MM-DD.db.gz`. `NIGHTLY_DB_BACKUP=false` turns it off.
+
+- The copy is taken with SQLite's online backup API while the bot runs, so it is consistent (WAL included) without stopping the bot. Unpack it with `gunzip` to get a plain `bot_data.db` (no `-wal`/`-shm` needed).
+- It holds the database only: every user's posts, channels, settings and backups, but **not the media files** in `uploads/`.
+- Telegram lets bots upload at most 50 MB. If the compressed copy is bigger, a message says so instead; copy `bot_data.db` from the server then.
+- A run that fails (the copy or the upload) is logged and reported to `ADMIN_CHAT_ID` when possible; the bot carries on and tries again the next night. A run missed by up to an hour (restart, busy moment) still happens.
 
 <details>
 <summary><b>Database tables</b></summary>
@@ -508,7 +538,7 @@ $DATA_DIR/                     # /data in Docker (./data on the host via compose
 | `scheduling_config` | Per-user daily window and interval, reminder settings, notification mode |
 | `user_sessions` | Current conversation step and scratch data per user |
 | `post_batches` | Named per-channel batches |
-| `post_backups` | Named backups (JSON snapshot of pending posts) |
+| `post_backups` | Named backups (JSON snapshot of pending posts). Each post in a backup has a stable key, stored in `posts.backup_key` when it is restored, so a second restore skips it. |
 | `schema_meta` | Markers for one-time data migrations |
 | `web_login_tokens` | Web board sign-in links: SHA-256 hash of the token, user, expiry, time used |
 | `web_sessions` | Web board browser sessions: SHA-256 hash of the session id, user, creation and expiry time |
@@ -531,20 +561,25 @@ $DATA_DIR/                     # /data in Docker (./data on the host via compose
 
 - The token comes only from the environment. `.env` is excluded from git and from the Docker build context.
 - HTTPX request logging is lowered to `WARNING`, so request URLs containing the bot token never reach the logs.
+- Captions are not written to the log: uploads and sends log the post ID and the caption's length.
+- In Docker the bot runs as the unprivileged user `app`; only the entrypoint runs as root, to fix the owner of `/data`.
 
 ## 🗂 Project structure
 
 ```text
 telegramscheduler/
 ├── main.py                   # Entry point: logging, DB init, auth gate, handler registration, polling
+├── docker_entrypoint.py      # Container entrypoint: gives /data to user app, drops root, runs the bot
 ├── config.py                 # Environment variables, paths, timezone, default window, conversation states
 ├── bot/
 │   ├── database.py           # SQLite schema, migrations and every query (Database class)
 │   ├── scheduler.py          # PostScheduler: jobs, publishing, retries, monitor, digest, reminders, cleanup
 │   ├── utils.py              # Kyiv-time helpers, schedule maths, media storage and quota, formatting
 │   ├── caption_recovery.py   # /recover_captions and /recover_interactive
+│   ├── heartbeat.py          # Heartbeat job for the Docker health check; run as a script, it is the check
+│   ├── db_backup.py          # Nightly compressed database copy sent to ADMIN_CHAT_ID
 │   ├── handlers/
-│   │   ├── __init__.py       # Merges all handler modules into one shared namespace
+│   │   ├── __init__.py       # Re-exports the handler modules' names (each module imports what it uses)
 │   │   ├── common.py         # Shared imports and constants
 │   │   ├── dispatch.py       # Router for every inline-button callback
 │   │   ├── menu.py           # /start dashboard, /help, /stats, /status
@@ -576,9 +611,11 @@ telegramscheduler/
 │   ├── dev_web.py            # Web board on seeded demo data (development only)
 │   └── smoke_web.py          # Playwright browser smoke test (manual, not in CI)
 ├── tests/                    # pytest suite: database, datetime, schedule maths, quota, UI builders, web board
-├── .github/workflows/ci.yml  # Compile check, pytest and Docker build
-├── Dockerfile                # python:3.11-slim, DATA_DIR=/data volume
-├── docker-compose.yml        # Single "bot" service, ./data mounted at /data
+├── .github/workflows/ci.yml  # Compile check, pytest, Docker build and image smoke test
+├── .github/workflows/publish.yml  # After CI: push the image to ghcr.io (main and v*.*.* tags only)
+├── .github/dependabot.yml    # Weekly update PRs: pip, GitHub Actions, Docker base image
+├── Dockerfile                # python:3.11-slim, user app, entrypoint, health check, DATA_DIR=/data volume
+├── docker-compose.yml        # Single "bot" service, ./data mounted at /data, log size capped
 ├── docker-compose.web.yml    # Optional override: publishes the web board's port on 127.0.0.1 only
 ├── .env.example              # Template for docker compose
 ├── pyproject.toml, uv.lock   # Project metadata and the fully locked dependency tree (same pins)
@@ -594,7 +631,7 @@ Run the same steps as CI:
 python3.11 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt pytest
 
-python -m compileall -q main.py config.py bot/   # compile check
+python -m compileall -q main.py config.py docker_entrypoint.py bot/   # compile check
 pytest tests/ -q                                 # no network needed
 docker build -t telegram-scheduler:dev .         # image build
 ```
@@ -612,9 +649,10 @@ docker build -t telegram-scheduler:dev .         # image build
   ```
 
   `SMOKE_URL` is the first server's sign-in link and `SMOKE_EMPTY_URL` the second one's. `CHROMIUM_PATH` names a Chromium binary; without it Playwright's own browser is used (`playwright install chromium`). `SMOKE_SHOTS=<folder>` also saves screenshots.
-- CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the compile check and tests on Python 3.11 and builds the Docker image. It triggers on every push to `main` and on every pull request.
-- **Changing a dependency.** Edit the pin in `requirements.txt` and the same pin in `pyproject.toml`, then run `uv lock` so `uv.lock` matches.
-- No linter or formatter is configured. The compile check is the only static gate.
+- CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the compile check and tests on Python 3.11, builds the Docker image and smoke-tests it (a root-owned `data` folder is taken over, the command runs as `1000:1000` and cannot get root back, the health check fails without a heartbeat and passes with one). It triggers on every push to `main` and on every pull request.
+- **Published image.** [`.github/workflows/publish.yml`](.github/workflows/publish.yml) runs CI and then pushes `ghcr.io/<owner>/<repo>` with the workflow's own `GITHUB_TOKEN`: `:main`, `:latest` and `:sha-…` on every push to `main`, `:X.Y.Z` and `:X.Y` on a `vX.Y.Z` tag. Pull requests never publish.
+- **Changing a dependency.** Edit the pin in `requirements.txt` and the same pin in `pyproject.toml`, then run `uv lock` so `uv.lock` matches. Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml)) opens weekly PRs for `requirements.txt`, the workflow actions and the `python:3.11-slim` base image; when merging a Python package update, bring `pyproject.toml` and `uv.lock` along the same way.
+- ruff (pyflakes and a few pycodestyle error rules, see `[tool.ruff]` in pyproject.toml) runs in CI next to the compile check and the tests. Run `ruff check .` before pushing.
 - **Adding a feature.** Register a command in `main.py` and implement it in the matching `bot/handlers/*` module. For a new button, add its `callback_data` prefix to `bot/handlers/dispatch.py`. Handler modules share one namespace (see `bot/handlers/__init__.py`), so they can call each other without imports. New code should still prefer explicit imports.
 
 ## 🩺 Troubleshooting & FAQ
@@ -656,9 +694,15 @@ The bot uses the standard cloud Bot API, which lets bots download files up to **
 </details>
 
 <details>
+<summary><b>Container shows <code>(unhealthy)</code></b></summary>
+
+While the bot runs, a job on its event loop rewrites `DATA_DIR/heartbeat` every 30 seconds. The image's `HEALTHCHECK` (`python -I /app/bot/heartbeat.py`, every 60 s, after a 120 s start period) fails once that file is more than 180 seconds old: the process is gone, its event loop is blocked, or the scheduler stopped firing jobs. `docker inspect --format '{{json .State.Health}}' telegram-scheduler` shows the last results, and `docker compose logs bot` the reason. Plain Docker and Compose only report the state; `restart: unless-stopped` restarts the container when the process exits, not when it is unhealthy. Restart it with `docker compose restart bot`.
+</details>
+
+<details>
 <summary><b>Which timezone are times in?</b></summary>
 
-All times you type and see are **Kyiv time** (`Europe/Kiev`), including across DST changes. To use a different zone, change `TIMEZONE` in `config.py`.
+All times you type and see are **Kyiv time** (`Europe/Kyiv`), including across DST changes. To use a different zone, change `TIMEZONE` in `config.py`.
 </details>
 
 <details>
@@ -680,7 +724,6 @@ Yes. Each allowed user registers the channel separately (both must be channel ad
 - Changing the daily window (**⚙️ Change Settings** or typed `10 20 2`) resets your reminder and notification settings to their defaults.
 - Album media files are not removed by the 7-day cleanup.
 - `/reset` leaves your uploaded media files on disk, and your backups and batches in the database.
-- Backups don't include album bundles or caption formatting entities.
 - **Web board:** changing or clearing a post's time on the board within about one second after its scheduled job has fired can still publish the post at the old time. The job waits one second and then claims the post by id, without re-checking the stored time. Deleting the post in that window is safe.
 - **Web board:** the UI has only been tested in Chromium.
 

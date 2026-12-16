@@ -138,6 +138,10 @@ def media_items(row: dict) -> list[dict]:
         for entry in _bundle_entries(row):
             file_path = entry.get("file_path") if isinstance(entry, dict) else None
             if not file_path or not isinstance(file_path, str):
+                if isinstance(entry, dict) and entry.get("file_id"):
+                    # Over 20 MB: kept only on Telegram, sent by its file id
+                    items.append({"index": len(items), "file_path": None,
+                                  "media_type": entry.get("media_type") or "photo", "telegram_only": True})
                 continue
             media_type = entry.get("media_type")
             if not media_type or not isinstance(media_type, str):
@@ -147,6 +151,10 @@ def media_items(row: dict) -> list[dict]:
 
     file_path = row.get("file_path")
     if not file_path:
+        # A file kept only on Telegram (over 20 MB) is sent by its id; the caller adds file_id
+        if row.get("file_id") and row.get("media_type") != "text":
+            return [{"index": 0, "file_path": None, "media_type": row.get("media_type") or "photo",
+                     "telegram_only": True}]
         return []
     return [{"index": 0, "file_path": file_path, "media_type": row.get("media_type") or "photo"}]
 

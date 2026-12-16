@@ -7,3 +7,9 @@ services:
   bot:
     ports:
       - "127.0.0.1:${WEB_PORT:-8080}:${WEB_PORT:-8080}"
+    # Same log limits as docker-compose.yml (Compose merges them; kept in step here)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
