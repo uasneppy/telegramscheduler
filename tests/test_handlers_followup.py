@@ -148,6 +148,70 @@ def test_leaving_by_button_discards_unsaved_uploads(data):
     assert os.path.exists(saved)
 
 
+# --- 6. captions over 1024 characters are refused when typed; batch quota --------------------
+
+LONG = "a" * 1025
+
+
+def test_recurring_description_over_1024_is_refused():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "Chan")
+    Database.update_user_session(user.id, BotStates.RECURRING_DESCRIPTION, {
+        'current_media_path': _file("r.jpg"), 'current_media_type': 'photo', 'channel_id': CH})
+
+    msg = run(send_text(user, LONG))
+
+    assert "Caption too long" in msg.texts()[-1]
+    assert _mode(user) == BotStates.RECURRING_DESCRIPTION
+    assert Database.get_unscheduled_posts(user.id) == []
+
+
+def test_recurring_caption_edit_over_1024_is_refused():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "Chan")
+    post_id = Database.add_post(user.id, _file("r.jpg"), description="old", mode=3, channel_id=CH,
+                                scheduled_time=_later(), is_recurring=True, recurring_interval_hours=24)
+    Database.update_user_session(user.id, 'RECURRING_EDIT_CAPTION', {'editing_recurring_id': post_id})
+
+    msg = run(send_text(user, LONG))
+
+    assert "Caption too long" in msg.texts()[-1]
+    assert Database.get_post_by_id(post_id)['description'] == "old"
+    assert _mode(user) == 'RECURRING_EDIT_CAPTION'
+
+
+def test_batch_description_over_1024_is_refused():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "Chan")
+    batch_id = Database.create_batch(user.id, "B", CH)
+    Database.update_user_session(user.id, BotStates.BATCH_MODE2_DESCRIPTION, {
+        'batch_id': batch_id, 'current_media_path': _file("b.jpg"), 'current_media_type': 'photo',
+        'media_items': []})
+
+    msg = run(send_text(user, LONG))
+
+    assert "Caption too long" in msg.texts()[-1]
+    assert _mode(user) == BotStates.BATCH_MODE2_DESCRIPTION
+    assert Database.get_batch_posts(batch_id) == []
+
+
+def test_batch_upload_quota_rejection_is_not_retried_in_memory(monkeypatch):
+    monkeypatch.setattr(config, 'MAX_USER_STORAGE_MB', 1)
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "Chan")
+    batch_id = Database.create_batch(user.id, "B", CH)
+    Database.update_user_session(user.id, BotStates.BATCH_MODE1_PHOTOS,
+                                 {'batch_id': batch_id, 'media_items': []})
+    big = FakeTgFile(file_size=5 * 1024 * 1024)
+    ctx = _media_ctx({"p1": big})
+
+    msg = run(_send_media(user, ctx, **_photo("p1")))
+
+    assert big.bytearray_downloads == 0
+    assert Database.get_batch_posts(batch_id) == []
+    assert "quota" in msg.texts()[-1].lower()
+
+
 # --- 7. a channel name with Markdown characters in the bulk-edit heading -----------------------
 
 def test_bulk_edit_heading_with_markdown_channel_name():

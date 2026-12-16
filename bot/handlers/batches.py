@@ -511,11 +511,13 @@ async def handle_batch_media_upload_wrapper(update: Update, context: ContextType
         filename = generate_unique_filename(original_filename)
         
         try:
-            file_path = await save_media_streaming(file, filename, media_type)
+            file_path = await save_media_streaming(file, filename, media_type, user.id)
         except Exception as e:
+            if is_storage_quota_error(e):
+                raise  # a full download would be rejected the same way
             logger.error(f"Batch streaming failed, using fallback: {e}")
             file_data = await file.download_as_bytearray()
-            file_path = save_media(bytes(file_data), filename, media_type)
+            file_path = save_media(bytes(file_data), filename, media_type, user.id)
         
         if mode == BotStates.BATCH_MODE1_PHOTOS:
             await handle_batch_mode1_media(update, user, file_path, media_type, session_data, batch_id)
@@ -523,8 +525,6 @@ async def handle_batch_media_upload_wrapper(update: Update, context: ContextType
             await handle_batch_mode2_media(update, user, file_path, media_type, session_data)
             
     except Exception as e:
-        import logging
-        logger = logging.getLogger(__name__)
         logger.error(f"Error handling batch {media_type} upload: {e}")
         
         # Preserve batch progress - don't lose existing uploads
@@ -593,6 +593,10 @@ async def handle_batch_mode2_description(update: Update, user, description: str,
     
     # Process description
     final_description = None if description.lower() == 'skip' else description
+    too_long = caption_length_error(final_description)
+    if too_long:
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
     
     # Add media to batch
     post_id = Database.add_post_to_batch(user.id, file_path, batch_id, media_type=media_type, description=final_description, mode=2)

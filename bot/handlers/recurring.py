@@ -128,6 +128,10 @@ async def handle_recurring_description(update: Update, user, description: str, s
     
     # Process description
     final_description = None if description.lower() == 'skip' else description
+    too_long = caption_length_error(final_description)
+    if too_long:
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
     
     # Add the post to database with recurring information
     post_id = Database.add_post(
@@ -2185,6 +2189,10 @@ async def handle_recurring_caption_input(update: Update, user, text: str, sessio
         new_caption = None
         caption_entities_json = None
     else:
+        too_long = caption_length_error(text)
+        if too_long:
+            await update.message.reply_text(too_long, parse_mode='Markdown')
+            return True
         new_caption = text
         caption_entities = update.message.entities
         caption_entities_json = None
