@@ -18,6 +18,7 @@ import { dayKey, dayLabel, hasIsoDate, hhmm, localTimeValue, relativeDay, whenTe
 
 const PREVIEW_DELAY_MS = 250;
 const CAPTION_LIMIT = 1024;
+const TEXT_LIMIT = 4096;
 const UPLOAD_MAX_BYTES = 50 * 1024 * 1024;
 const PANEL_THUMB_W = 512;
 const STRIP_THUMB_W = 240;
@@ -240,8 +241,15 @@ function mediaPlaceholder(iconName, text) {
   return box;
 }
 
+// The length limit of the post's text: a text post is sent as a message (4096), else a caption (1024).
+function captionLimit(panel) {
+  return panel && panel.detail && panel.detail.media_type === 'text' ? TEXT_LIMIT : CAPTION_LIMIT;
+}
+
 // One media item as the panel shows it: a picture, a player, or its type's icon.
 function mediaElement(postId, item, width, label) {
+  // Over 20 MB: the bot cannot download it, so only Telegram has the file (sent by its id)
+  if (item.telegram_only) return mediaPlaceholder(mediaKind(item.media_type)[0], 'Kept on Telegram (over 20 MB)');
   if (!item.exists) return mediaPlaceholder('alert', 'File no longer available');
   const type = item.media_type;
   const [iconName, typeLabel] = mediaKind(type);
@@ -290,9 +298,12 @@ function renderMedia(panel) {
     const item = items[0];
     const label = mediaKind(item.media_type)[1];
     el.mediaView.replaceChildren(mediaElement(detail.id, item, PANEL_THUMB_W, label));
-    if (item.exists) el.mediaCaption.textContent = label;
+    if (item.exists || item.telegram_only) el.mediaCaption.textContent = label;
     else if (replaceable) el.mediaCaption.textContent = 'The file is gone from the server. Choose new media to replace it.';
     else el.mediaCaption.textContent = 'The file is gone from the server (published media is removed after 7 days).';
+  } else if (detail.media_type === 'text') {
+    el.mediaView.replaceChildren(mediaPlaceholder('file', 'Text post'));
+    el.mediaCaption.textContent = `A text-only post: its text (up to ${captionLimit(panel)} characters) is the message.`;
   } else {
     el.mediaView.replaceChildren(mediaPlaceholder('file', 'No media'));
     el.mediaCaption.textContent = '';
@@ -384,6 +395,7 @@ async function runPreview(panel) {
     answer = await sendJson('/api/caption/preview', 'POST', {
       caption: el.captionInput.value,
       channel_id: el.channelSelect.value || null,
+      media_type: panel.detail ? panel.detail.media_type : null,
     });
   } catch (error) {
     if (!(error instanceof ApiError)) console.error(error);
@@ -600,8 +612,9 @@ function setText(node, text) {
 
 function renderCounter(panel) {
   const length = panel.check && typeof panel.check.length === 'number' ? panel.check.length : null;
-  setText(el.counter, `${length === null ? '–' : length} / ${CAPTION_LIMIT}`);
-  el.counter.classList.toggle('is-over', length !== null && length > CAPTION_LIMIT);
+  const limit = captionLimit(panel);
+  setText(el.counter, `${length === null ? '–' : length} / ${limit}`);
+  el.counter.classList.toggle('is-over', length !== null && length > limit);
 }
 
 function renderSignature(panel) {
@@ -611,7 +624,7 @@ function renderSignature(panel) {
   el.signatureNote.classList.toggle('is-warning', leftOut);
   let note = '';
   if (leftOut) {
-    note = `The channel signature will be left out: caption and signature together are over ${CAPTION_LIMIT} characters.`;
+    note = `The channel signature will be left out: caption and signature together are over ${captionLimit(panel)} characters.`;
   } else if (signature) {
     note = 'The channel signature is added below the caption when it is posted.';
   }

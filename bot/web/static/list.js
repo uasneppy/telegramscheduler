@@ -23,6 +23,7 @@ export const MEDIA_TYPES = {
   audio: ['audio', 'Audio'],
   document: ['file', 'File'],
   album: ['album', 'Album'],
+  text: ['file', 'Text post'],
 };
 export const KNOWN_STATUSES = new Set(['queued', 'scheduled', 'sending', 'failed', 'posted']);
 // What each status allows (spec 6.2), for the list rows only: list items carry no

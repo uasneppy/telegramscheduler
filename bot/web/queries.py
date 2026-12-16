@@ -12,7 +12,7 @@ from datetime import datetime
 
 from bot.database import Database, parse_dt, serialize_dt
 from bot.utils import get_current_kyiv_time
-from bot.web.captions import entities_to_tagged, parse_entities_json, render_html, signature_fits
+from bot.web.captions import entities_to_tagged, limit_for, parse_entities_json, render_html, signature_fits
 from bot.web.errors import invalid_request, not_found
 from bot.web.media import is_album, media_items, resolve_media_path
 from bot.web.rules import TABS, board_status, can_flags
@@ -241,6 +241,30 @@ def list_posts(
     return {"items": items, "next_cursor": next_cursor}
 
 
+def _with_file_id(row: dict) -> dict:
+    """The row plus its Telegram file_id when it has no file on disk (a file kept only on Telegram)."""
+    if row.get("file_path"):
+        return row
+    conn = Database.get_connection()
+    try:
+        found = conn.execute("SELECT file_id FROM posts WHERE id = ?", (row["id"],)).fetchone()
+    finally:
+        conn.close()
+    return dict(row, file_id=found[0] if found else None)
+
+
+def _media_entry(item: dict) -> dict:
+    """One media item of the detail; "telegram_only" is set for a file kept only on Telegram."""
+    entry = {
+        "index": item["index"],
+        "media_type": item["media_type"],
+        "exists": resolve_media_path(item["file_path"]) is not None,
+    }
+    if item.get("telegram_only"):
+        entry["telegram_only"] = True
+    return entry
+
+
 def get_post_detail(user_id: int, post_id: int, now: datetime | None = None) -> dict:
     """The full post (spec 7.1): the list item plus caption, media, signature and allowed actions.
 
@@ -255,19 +279,14 @@ def get_post_detail(user_id: int, post_id: int, now: datetime | None = None) -> 
     detail.update(
         caption_tagged=entities_to_tagged(row["description"], entities),
         caption_html=render_html(row["description"], entities),
-        media=[
-            {
-                "index": item["index"],
-                "media_type": item["media_type"],
-                "exists": resolve_media_path(item["file_path"]) is not None,
-            }
-            for item in media_items(row)
-        ],
+        media=[_media_entry(item) for item in media_items(_with_file_id(row))],
         signature=signature,
-        signature_fits=signature_fits(row["description"], signature),
+        signature_fits=signature_fits(row["description"], signature, limit_for(row["media_type"])),
         batch_id=row["batch_id"],
         mode=row["mode"],
         created_at=serialize_dt(row["created_at"]),
         can=can_flags(detail["status"], is_album(row)),
     )
+    if row["media_type"] == "text":
+        detail["can"]["media"] = False  # a text post has no file to replace
     return detail

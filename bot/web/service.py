@@ -27,7 +27,7 @@ from typing import Protocol
 
 from bot.database import Database, serialize_dt
 from bot.utils import delete_media_file, get_current_kyiv_time
-from bot.web.captions import entities_to_json, parse_entities_json, tagged_to_caption
+from bot.web.captions import entities_to_json, limit_for, parse_entities_json, tagged_to_caption
 from bot.web.errors import WebError, conflict, invalid_request
 from bot.web.media import StoredUpload, is_album, resolve_media_path
 from bot.web.queries import get_owned_post, get_post_detail
@@ -241,8 +241,11 @@ async def update_post(
     if "caption" in changes:
         old_entities = parse_entities_json(row["caption_entities"])
         text, entities = await asyncio.to_thread(
-            tagged_to_caption, changes["caption"], row["description"], old_entities
+            tagged_to_caption, changes["caption"], row["description"], old_entities,
+            limit_for(row["media_type"]),
         )
+        if text is None and row["media_type"] == "text":
+            raise invalid_request("A text post needs its text.")
         fields["description"] = text
         fields["caption_entities"] = entities_to_json(entities)
 
@@ -344,6 +347,8 @@ def check_media_replaceable(user_id: int, post_id: int) -> dict:
     row = get_owned_post(user_id, post_id)
     if is_album(row):
         raise conflict("Cannot replace the media of an album post.", status=board_status(row))
+    if row["media_type"] == "text":
+        raise conflict("A text post has no media to replace.", status=board_status(row))
     _require("replace the media of", "media", row)
     return row
 

@@ -312,7 +312,9 @@ async def _caption_preview(request: web.Request) -> web.Response:
     # Always 200 for a JSON object: invalid tags come back as ok=false with an error.
     body = await _json_object(request)
     signature = await asyncio.to_thread(_preview_signature, request["user_id"], body.get("channel_id"))
-    return web.json_response(await asyncio.to_thread(captions.preview, body.get("caption"), signature))
+    # A text post (media_type "text") may be 4096 characters; any other caption 1024
+    limit = captions.limit_for(body.get("media_type"))
+    return web.json_response(await asyncio.to_thread(captions.preview, body.get("caption"), signature, limit))
 
 
 # --- registration --------------------------------------------------------------------
