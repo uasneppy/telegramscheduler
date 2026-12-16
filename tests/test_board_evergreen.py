@@ -4,6 +4,7 @@ the owner's notice, and the media cleanup keeping reusable posts' files."""
 import asyncio
 import json
 import os
+import sqlite3
 from datetime import timedelta
 
 import pytest
@@ -164,8 +165,11 @@ def test_refill_skips_posts_whose_media_is_gone():
 def test_a_file_id_column_makes_a_post_without_its_file_reusable():
     # Another feature adds posts.file_id; where it exists, a stored id stands in for the file.
     conn = Database.get_connection()
-    conn.execute("ALTER TABLE posts ADD COLUMN file_id TEXT")
-    conn.commit()
+    try:
+        conn.execute("ALTER TABLE posts ADD COLUMN file_id TEXT")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # the column is already there
     conn.close()
     _turn_on(threshold=5)
     by_id = _published(days_ago=90, file_id="AgACAgIAAx")

@@ -164,16 +164,34 @@ def test_the_published_notice_offers_the_toggle_only_where_reuse_is_on():
     _setup_channel()
     post_id, notices = _publish_one()
     (text, kwargs), = notices
-    assert "successfully published" in text and "reply_markup" not in kwargs
+    assert "successfully published" in text and _reuse_buttons(kwargs) == []
 
     evergreen.update_settings(USER_ID, CHANNEL, enabled=True)
     post_id, notices = _publish_one()
     (text, kwargs), = notices
-    buttons = [b for row in kwargs["reply_markup"].inline_keyboard for b in row]
-    assert [(b.text, b.callback_data) for b in buttons] == [(evergreen.REUSE_BUTTON_OFF, f"evg_post_{post_id}")]
+    assert _reuse_buttons(kwargs) == [(evergreen.REUSE_BUTTON_OFF, f"evg_post_{post_id}")]
+    # the other buttons on the notice (Edit caption) stay
+    assert any(b.callback_data == f"pubedit_{post_id}" for row in kwargs["reply_markup"].inline_keyboard for b in row)
 
     _post_id, notices = _publish_one(is_recurring=1, recurring_interval_hours=24)
-    assert all("reply_markup" not in kwargs for _text, kwargs in notices)
+    assert all(_reuse_buttons(kwargs) == [] for _text, kwargs in notices)
+
+
+def _reuse_buttons(kwargs):
+    markup = kwargs.get("reply_markup")
+    rows = markup.inline_keyboard if markup else []
+    return [(b.text, b.callback_data) for row in rows for b in row if b.callback_data.startswith("evg_post_")]
+
+
+def test_toggling_reuse_keeps_the_notice_s_other_buttons():
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from bot.handlers.evergreen import _with_reuse_button
+    edit = InlineKeyboardButton("✏️ Edit caption", callback_data="pubedit_5")
+    old = InlineKeyboardMarkup([[edit], [InlineKeyboardButton(evergreen.REUSE_BUTTON_OFF, callback_data="evg_post_5")]])
+    query = type("Q", (), {"message": type("M", (), {"reply_markup": old})()})()
+    rows = _with_reuse_button(query, 5, True).inline_keyboard
+    assert [[(b.text, b.callback_data) for b in row] for row in rows] == [
+        [("✏️ Edit caption", "pubedit_5")], [(evergreen.REUSE_BUTTON_ON, "evg_post_5")]]
 
 
 def test_a_reused_post_s_notice_shows_it_is_still_marked():
@@ -181,6 +199,5 @@ def test_a_reused_post_s_notice_shows_it_is_still_marked():
     evergreen.update_settings(USER_ID, CHANNEL, enabled=True)
     post_id, notices = _publish_one(evergreen=1)
     (_text, kwargs), = notices
-    (button,), = kwargs["reply_markup"].inline_keyboard
-    assert button.text == evergreen.REUSE_BUTTON_ON
+    assert _reuse_buttons(kwargs) == [(evergreen.REUSE_BUTTON_ON, f"evg_post_{post_id}")]
     assert os.path.exists(raw(post_id, "file_path")[0])
