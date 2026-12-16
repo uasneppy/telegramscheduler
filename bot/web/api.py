@@ -220,6 +220,13 @@ async def _retry_post(request: web.Request) -> web.Response:
     return web.json_response(await service.retry_post(request["user_id"], post_id, request.app["scheduler"]))
 
 
+async def _reuse_post(request: web.Request) -> web.Response:
+    post_id = _post_id(request)
+    body = await _json_object(request)
+    _log(request, "reuse", post_id)
+    return web.json_response(await service.set_reuse(request["user_id"], post_id, body.get("on")))
+
+
 # --- media upload -------------------------------------------------------------------
 
 
@@ -346,4 +353,5 @@ def register_routes(app: web.Application) -> None:
     router.add_post(_POST + "/post-now", _post_now)
     router.add_post(_POST + "/retry", _retry_post)
     router.add_post(_POST + "/restore", _restore_post)
+    router.add_post(_POST + "/reuse", _reuse_post)
     router.add_post("/api/caption/preview", _caption_preview)

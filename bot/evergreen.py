@@ -204,6 +204,35 @@ def media_available(row: Dict) -> bool:
     return row.get('media_type') == 'text'
 
 
+def reuse_state(user_id: int, post_id: int) -> Optional[Dict]:
+    """For the board: {on, allowed, channel_on, media_ok} of one of the user's posts, None if not theirs.
+
+    allowed: the post can be marked (not recurring); channel_on: its channel has
+    reuse turned on; media_ok: its media can still be sent.
+    """
+    conn = Database.get_connection()
+    try:
+        columns = ['file_path', 'media_type', 'media_bundle_json', 'channel_id', 'is_recurring', 'evergreen']
+        if 'file_id' in _posts_columns(conn):
+            columns.append('file_id')
+        values = conn.execute(
+            f"SELECT {', '.join(columns)} FROM posts WHERE id = ? AND user_id = ? AND status != 'deleted'",
+            (post_id, user_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    if values is None:
+        return None
+    row = dict(zip(columns, values))
+    settings = get_settings(user_id, row['channel_id']) if row['channel_id'] else None
+    return {
+        'on': bool(row['evergreen']),
+        'allowed': not row['is_recurring'],
+        'channel_on': bool(settings and settings['enabled']),
+        'media_ok': media_available(row),
+    }
+
+
 def _reuse_candidates(conn, user_id: int, channel_id: str) -> List[Dict]:
     """The channel's published posts marked for reuse, with what the media check needs."""
     columns = ['id', 'file_path', 'media_type', 'media_bundle_json', 'posted_at']

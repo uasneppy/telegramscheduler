@@ -11,6 +11,7 @@ import json
 import re
 from datetime import date, datetime, timedelta
 
+from bot import evergreen
 from bot.database import Database, parse_dt, serialize_dt
 from bot.utils import get_current_kyiv_time, get_kyiv_timezone
 from bot.web.captions import entities_to_tagged, parse_entities_json, render_html, signature_fits
@@ -274,6 +275,8 @@ def get_post_detail(user_id: int, post_id: int, now: datetime | None = None) -> 
         mode=row["mode"],
         created_at=serialize_dt(row["created_at"]),
         can=can_flags(detail["status"], is_album(row)),
+        # Reuse when the channel's queue runs low (evergreen): {on, allowed, channel_on, media_ok}
+        reuse=evergreen.reuse_state(user_id, row["id"]),
     )
     return detail
 
