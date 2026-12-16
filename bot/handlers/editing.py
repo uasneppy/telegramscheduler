@@ -2261,6 +2261,9 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
     
     # Count posts saved
     saved_posts = [item for item in media_items if 'post_id' in item]
+    # "Schedule Posts" schedules the whole queue, so say when it holds more than these
+    saved_ids = {item['post_id'] for item in saved_posts}
+    other_queued = sum(1 for post in Database.get_unscheduled_posts(user.id) if post['id'] not in saved_ids)
     
     # Get channel name
     channels = Database.get_user_channels(user.id)
@@ -2279,6 +2282,9 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
         f"<b>Channel:</b> {html.escape(channel_name or '')}\n\n"
         f"Tap <b>Schedule Posts</b> to set posting times."
     )
+    if other_queued:
+        message_text += (f"\n\nℹ️ Your queue also has {other_queued} other unscheduled "
+                         f"post{'s' if other_queued != 1 else ''}; they are scheduled with these.")
     
     # Reset session state but keep media info for scheduling
     session_data['mode3_ready_to_schedule'] = True
