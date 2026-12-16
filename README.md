@@ -165,7 +165,7 @@ stateDiagram-v2
 
 | Layer | Technology |
 |---|---|
-| Language | Python 3.11 (Docker image `python:3.11-slim`; `requires-python >= 3.11`) |
+| Language | Python 3.11 (Docker image `python:3.11-slim`, pulled from Docker's mirror on Amazon ECR Public; `requires-python >= 3.11`) |
 | Telegram | [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 22.8 (async, long polling, HTTPX with 50-connection pool and 5-minute read/write timeouts; different users' updates run concurrently, each user's in order) |
 | Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kyiv` |
 | Storage | SQLite (stdlib `sqlite3`, WAL mode, foreign keys on) and media files on local disk |
