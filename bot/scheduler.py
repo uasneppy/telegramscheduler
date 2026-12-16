@@ -22,7 +22,7 @@ from telegram.request import HTTPXRequest
 import config
 from .database import Database
 from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
-                    cleanup_empty_directories, escape_markdown, message_link)
+                    cleanup_empty_directories, message_link)
 from .web.housekeeping import purge_web_data
 from config import BOT_TOKEN, DATA_DIR
 
@@ -1426,11 +1426,11 @@ class PostScheduler:
                 if not _user_allowed(user_id):
                     continue
                 try:
-                    lines = ["📮 *Daily posting digest*", ""]
+                    lines = ["📮 <b>Daily posting digest</b>", ""]
                     if counts['posted']:
-                        lines.append(f"✅ Published in the last 24h: *{counts['posted']}*")
+                        lines.append(f"✅ Published in the last 24h: <b>{counts['posted']}</b>")
                     if counts['failed']:
-                        lines.append(f"⚠️ Currently failed: *{counts['failed']}*")
+                        lines.append(f"⚠️ Currently failed: <b>{counts['failed']}</b>")
                     keyboard = None
                     if counts['failed']:
                         keyboard = InlineKeyboardMarkup([
@@ -1439,7 +1439,7 @@ class PostScheduler:
                     await self.bot.send_message(
                         chat_id=user_id,
                         text="\n".join(lines),
-                        parse_mode='Markdown',
+                        parse_mode='HTML',
                         reply_markup=keyboard
                     )
                 except Exception as e:
@@ -1467,8 +1467,8 @@ class PostScheduler:
                     
                     # Send reminder message
                     message = (
-                        f"⚠️ *Low Post Alert!*\n\n"
-                        f"You currently have only *{post_count}* unscheduled posts remaining.\n\n"
+                        f"⚠️ <b>Low Post Alert!</b>\n\n"
+                        f"You currently have only <b>{post_count}</b> unscheduled posts remaining.\n\n"
                         f"Your reminder threshold is set to {threshold} posts.\n"
                         f"Consider uploading more content to maintain consistent posting!\n\n"
                         f"Use /mode1 or /mode2 to upload new posts.\n"
@@ -1478,7 +1478,7 @@ class PostScheduler:
                     await self.bot.send_message(
                         chat_id=user_id,
                         text=message,
-                        parse_mode='Markdown'
+                        parse_mode='HTML'
                     )
                     
                     # Update last reminder sent
@@ -1793,30 +1793,30 @@ class PostScheduler:
         """Send detailed failure notification with actionable steps"""
         try:
             message = f"""
-🚨 **Post #{post_id} Failed to Publish**
+🚨 <b>Post #{post_id} Failed to Publish</b>
 
-**Error Type:** {diagnosis.get('error_type', 'Unknown').replace('_', ' ').title()}
-**Error:** {escape_markdown(diagnosis['error_message'][:200])}
+<b>Error Type:</b> {html.escape(diagnosis.get('error_type', 'Unknown').replace('_', ' ').title())}
+<b>Error:</b> {html.escape(diagnosis['error_message'][:200])}
 
-**📋 Diagnosis:**
-{diagnosis.get('solution', 'An unexpected error occurred.')}
+<b>📋 Diagnosis:</b>
+{html.escape(diagnosis.get('solution', 'An unexpected error occurred.'))}
 
 """
             
             if diagnosis.get('user_action_required'):
                 message += """
-**⚠️ Action Required:**
+<b>⚠️ Action Required:</b>
 Please resolve the issue above and try again.
 You can use /retry to attempt posting again.
 """
             else:
                 message += """
-**ℹ️ Status:**
+<b>ℹ️ Status:</b>
 The system has attempted automatic recovery but was unsuccessful.
 """
             
             message += """
-**🔧 Troubleshooting Steps:**
+<b>🔧 Troubleshooting Steps:</b>
 1. Check if the bot is still admin in your channel
 2. Verify channel ID is correct
 3. Ensure file size is under 50MB
@@ -1828,7 +1828,7 @@ Use /help for more assistance.
             await self.bot.send_message(
                 chat_id=user_id,
                 text=message,
-                parse_mode='Markdown',
+                parse_mode='HTML',
                 reply_markup=_failure_keyboard(post_id)
             )
         except Exception as e:
@@ -1838,18 +1838,18 @@ Use /help for more assistance.
         """Notify user about file-related errors"""
         try:
             message = f"""
-🚨 **Post #{post_id} Failed - File Error**
+🚨 <b>Post #{post_id} Failed - File Error</b>
 
-**Problem:** The media file for this post could not be found.
+<b>Problem:</b> The media file for this post could not be found.
 
-**Possible Causes:**
+<b>Possible Causes:</b>
 • File was deleted after scheduling
 • File path changed
 • Storage issue
 
-**File Path:** {file_path if file_path else 'Unknown'}
+<b>File Path:</b> {html.escape(file_path) if file_path else 'Unknown'}
 
-**💡 Solution:**
+<b>💡 Solution:</b>
 Please re-upload the media and schedule it again.
 Use /mode1 or /mode2 to upload new content.
 """
@@ -1857,7 +1857,7 @@ Use /mode1 or /mode2 to upload new content.
             await self.bot.send_message(
                 chat_id=user_id,
                 text=message,
-                parse_mode='Markdown',
+                parse_mode='HTML',
                 reply_markup=_failure_keyboard(post_id)
             )
         except Exception as e:
@@ -1867,18 +1867,18 @@ Use /mode1 or /mode2 to upload new content.
         """Notify user about unexpected errors"""
         try:
             message = f"""
-⚠️ **Post #{post_id} Encountered an Issue**
+⚠️ <b>Post #{post_id} Encountered an Issue</b>
 
 An unexpected error occurred while trying to publish your post.
 
-**Error Details:** {escape_markdown(error[:200])}
+<b>Error Details:</b> {html.escape(error[:200])}
 
-**🔄 What We Did:**
+<b>🔄 What We Did:</b>
 • Attempted automatic retry 3 times
 • Checked network connectivity
 • Verified post parameters
 
-**📋 Next Steps:**
+<b>📋 Next Steps:</b>
 1. Check bot status with /start
 2. Verify channel settings with /channels
 3. Try posting manually with /retry
@@ -1890,7 +1890,7 @@ The post has been marked for manual review.
             await self.bot.send_message(
                 chat_id=user_id,
                 text=message,
-                parse_mode='Markdown',
+                parse_mode='HTML',
                 reply_markup=_failure_keyboard(post_id)
             )
         except Exception as e:

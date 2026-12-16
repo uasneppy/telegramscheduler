@@ -1,18 +1,23 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
 import asyncio
+import html
 import json
 import os
+import zlib
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
-from ..database import Database
-from ..utils import escape_markdown, get_current_kyiv_time, get_kyiv_timezone, get_media_icon
+from ..database import Database, serialize_dt
+from ..utils import get_current_kyiv_time, get_kyiv_timezone, get_media_icon
 from ..states import BotStates
-from .common import caption_length_error, discard_unused_upload, entities_to_json, logger
+from .common import (
+    caption_length_error_html, discard_unused_upload, entities_to_json, logger, signature_skip_note,
+    signature_skip_note_for_post,
+)
 
 
 def _typed_caption_entities(message, text):
@@ -32,9 +37,9 @@ def _typed_caption_entities(message, text):
 
 async def handle_early_album_caption(update: Update, context, text: str):
     """Keep a caption typed while an album is still downloading; the album post takes it."""
-    too_long = caption_length_error(text)
+    too_long = caption_length_error_html(text)
     if too_long:
-        await update.message.reply_text(too_long, parse_mode='Markdown')
+        await update.message.reply_text(too_long, parse_mode='HTML')
         return
     context.user_data['pending_album_caption'] = {
         'text': text,
@@ -54,9 +59,9 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
         return
     
     # Validate caption length (Telegram limit is 1024 characters)
-    too_long = caption_length_error(text)
+    too_long = caption_length_error_html(text)
     if too_long:
-        await update.message.reply_text(too_long, parse_mode='Markdown')
+        await update.message.reply_text(too_long, parse_mode='HTML')
         return
     
     # The typed caption replaces any caption (and its formatting) the album came with
@@ -80,14 +85,15 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
     logger.info(f"Updated album post {pending_album_post_id} with caption for user {user.id}")
     
     # Send confirmation - escape user-provided caption to prevent Markdown parsing errors
-    escaped_text = escape_markdown(text)
+    escaped_text = html.escape(text)
     size_line = f"📱 Album size: {album_items_count} items\n" if album_items_count > 1 else ""
     await update.message.reply_text(
-        f"✅ *Caption saved!*\n\n"
+        f"✅ <b>Caption saved!</b>\n\n"
         f'📝 Caption: "{escaped_text}"\n'
         f"{size_line}\n"
-        f"📤 Send more media or use /schedule when ready.",
-        parse_mode='Markdown'
+        f"📤 Send more media or use /schedule when ready."
+        f"{signature_skip_note(user.id, session_data.get('selected_channel_id'), text)}",
+        parse_mode='HTML'
     )
 
 async def preview_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -101,7 +107,7 @@ async def preview_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "📭 No posts found for preview.\n\n"
             "Upload some media first using /mode1 or /mode2, then you can preview them here.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -122,7 +128,7 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
     
     # Format post details
     media_icon = get_media_icon(post['media_type'])
-    description_text = f'"{escape_markdown(post["description"])}"' if post.get('description') else "_No caption_"
+    description_text = f'"{html.escape(post["description"])}"' if post.get('description') else "<i>No caption</i>"
     
     # Get channel name
     channel_name = "Unknown"
@@ -140,14 +146,14 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
         scheduled_text = "⏰ Not scheduled yet"
     
     preview_text = f"""
-👁️ *Post Preview* ({post_index + 1}/{len(posts_list)})
+👁️ <b>Post Preview</b> ({post_index + 1}/{len(posts_list)})
 
-{media_icon} *Media:* {post['media_type'].title()}
-📺 *Channel:* {escape_markdown(channel_name)}
-📝 *Caption:* {description_text}
+{media_icon} <b>Media:</b> {post['media_type'].title()}
+📺 <b>Channel:</b> {html.escape(channel_name)}
+📝 <b>Caption:</b> {description_text}
 {scheduled_text}
 
-*Post ID:* #{post['id']}
+<b>Post ID:</b> #{post['id']}
 """
     
     # Create navigation and editing keyboard
@@ -179,7 +185,7 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
         await update_or_query.message.reply_text(
             preview_text,
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     else:
         # It's a CallbackQuery object
@@ -187,14 +193,14 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
             await update_or_query.edit_message_text(
                 preview_text,
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
         except Exception:
             # If edit fails, send new message
             await update_or_query.message.reply_text(
                 preview_text,
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
 
 async def send_post_preview_to_user(update_or_query, post_id: int, user_id: int):
@@ -300,23 +306,27 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
         return
     
     new_caption = text.strip()
-    too_long = caption_length_error(new_caption)
+    too_long = caption_length_error_html(new_caption)
     if too_long:
         # Keep waiting for a shorter caption
-        await update.message.reply_text(too_long, parse_mode='Markdown')
+        await update.message.reply_text(too_long, parse_mode='HTML')
         return
     
-    # Update post caption in database (the old formatting does not fit the new text)
-    Database.update_post_description(post_id, new_caption, None, user_id=user.id)
+    # Update post caption in database (the old formatting does not fit the new text),
+    # only while the post is still queued
+    if not update_pending_post(user.id, post_id, description=new_caption, caption_entities=None):
+        await refuse_stale_edit_input(update.message, user, post_id)
+        return
     
     # Reset user session before replying, so a failed reply cannot leave the state behind
     Database.update_user_session(user.id, BotStates.IDLE)
     
     await update.message.reply_text(
         f"✅ Caption updated successfully!\n\n"
-        f"*New caption:* {escape_markdown(new_caption)}\n\n"
-        f"Use /preview to see your updated post.",
-        parse_mode='Markdown'
+        f"<b>New caption:</b> {html.escape(new_caption)}\n\n"
+        f"Use /preview to see your updated post."
+        f"{signature_skip_note_for_post(user.id, post_id, new_caption)}",
+        parse_mode='HTML'
     )
 
 async def delete_post_from_preview(post_id: int, user_id: int):
@@ -334,10 +344,14 @@ async def delete_post_from_preview(post_id: int, user_id: int):
     row = cursor.fetchone()
     
     if row:
-        # Delete the post from database
-        cursor.execute('DELETE FROM posts WHERE id = ? AND user_id = ?', (post_id, user_id))
-        in_use = Database.media_paths_in_use(conn)
-        conn.commit()
+        # Delete the post from database, unless it was published or is being sent
+        cursor.execute("DELETE FROM posts WHERE id = ? AND user_id = ? AND status IN ('pending', 'failed')",
+                       (post_id, user_id))
+        if cursor.rowcount == 0:
+            row = None
+        else:
+            in_use = Database.media_paths_in_use(conn)
+            conn.commit()
     
     conn.close()
     if row:
@@ -361,15 +375,24 @@ async def handle_preview_navigation(query, user, post_index: int):
 async def handle_edit_caption_callback(query, user, post_id: int):
     """Handle edit caption callback"""
     
+    post = Database.get_post_by_id(post_id)
+    if not post or post['user_id'] != user.id:
+        await query.answer("❌ Post not found or access denied", show_alert=True)
+        return
+    reason = post_change_refusal(post)
+    if reason:
+        await query.answer(reason, show_alert=True)
+        return
+    
     # Set user session to caption editing mode
     session_data = {'editing_post_id': post_id}
     Database.update_user_session(user.id, BotStates.WAITING_CAPTION_EDIT, session_data)
     
     await query.edit_message_text(
-        f"✏️ *Edit Caption*\n\n"
+        f"✏️ <b>Edit Caption</b>\n\n"
         f"Send me the new caption for post #{post_id}.\n"
         f"The current caption will be completely replaced.",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def main_preview_handler(query, user):
@@ -380,11 +403,11 @@ async def main_preview_handler(query, user):
     
     if not all_posts:
         await query.edit_message_text(
-            "📭 *No posts found for preview.*\n\n"
+            "📭 <b>No posts found for preview.</b>\n\n"
             "Upload some media first using /mode1 or /mode2, then you can preview them here.\n\n"
             "Click the button below to go back to the main menu.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Back to Menu", callback_data="main_menu")]]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -393,10 +416,10 @@ async def main_preview_handler(query, user):
     
     if not channels:
         await query.edit_message_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command before previewing posts.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Back to Menu", callback_data="main_menu")]]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -412,8 +435,8 @@ async def edit_mode2_posts_handler(query, user, channel_id):
         if not Database.user_has_channel(user.id, channel_id):
             logger.error(f"Security violation: User {user.id} attempted to edit posts for channel {channel_id} they don't own")
             await query.edit_message_text(
-                "❌ *Security Error*\n\nYou don't have access to this channel.",
-                parse_mode='Markdown'
+                "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+                parse_mode='HTML'
             )
             return
         
@@ -435,15 +458,15 @@ async def edit_mode2_posts_handler(query, user, channel_id):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"*✏️ Edit Captioned Posts* - {escape_markdown(channel['channel_name'])}\n\n"
+                f"<b>✏️ Edit Captioned Posts</b> - {html.escape(channel['channel_name'])}\n\n"
                 "No Mode 2 scheduled posts found for editing.",
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
         # Build post list with edit buttons
-        message = f"*✏️ Edit Captioned Posts* - {escape_markdown(channel['channel_name'])}\n\n"
+        message = f"<b>✏️ Edit Captioned Posts</b> - {html.escape(channel['channel_name'])}\n\n"
         message += "Select a post to edit its schedule:\n\n"
         
         keyboard = []
@@ -465,9 +488,9 @@ async def edit_mode2_posts_handler(query, user, channel_id):
                 
                 # Truncate description if too long, escaped for Markdown
                 raw_desc = post['description'][:25] + "..." if post['description'] and len(post['description']) > 25 else post['description'] or "No description"
-                desc = escape_markdown(raw_desc)
+                desc = html.escape(raw_desc)
                 
-                message += f"{i+1}. {status_icon}*{time_str}* - {desc}\n"
+                message += f"{i+1}. {status_icon}<b>{time_str}</b> - {desc}\n"
                 
                 keyboard.append([InlineKeyboardButton(
                     f"✏️ Edit #{i+1}",
@@ -483,7 +506,7 @@ async def edit_mode2_posts_handler(query, user, channel_id):
         keyboard.append([InlineKeyboardButton("🔙 Back to Channel", callback_data=f"stats_channel_{channel_id}")])
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         logger.info(f"Successfully displayed edit interface for {len(mode2_posts)} posts")
         
     except Exception as e:
@@ -516,8 +539,9 @@ async def edit_post_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -542,12 +566,12 @@ async def edit_post_handler(query, user, post_id):
         
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
         
-        message = f"*✏️ Edit Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
-        message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Description:* {escape_markdown(description or 'No description')}\n"
-        message += f"*⏰ Current Schedule:* {time_str}\n\n"
-        message += "*What would you like to edit?*"
+        message = f"<b>✏️ Edit Post #{post_id}</b>\n\n"
+        message += f"<b>📺 Channel:</b> {html.escape(channel_name)}\n"
+        message += f"<b>📁 Type:</b> {media_icon} {media_type.title()}\n"
+        message += f"<b>📝 Description:</b> {html.escape(description or 'No description')}\n"
+        message += f"<b>⏰ Current Schedule:</b> {time_str}\n\n"
+        message += "<b>What would you like to edit?</b>"
         
         keyboard = [
             [InlineKeyboardButton("⏰ Edit Schedule", callback_data=f"edit_schedule_{post_id}")],
@@ -556,7 +580,7 @@ async def edit_post_handler(query, user, post_id):
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         logger.info(f"Successfully displayed edit options for post {post_id}")
         
     except Exception as e:
@@ -589,8 +613,9 @@ async def edit_post_schedule_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -619,20 +644,20 @@ async def edit_post_schedule_handler(query, user, post_id):
         from config import BotStates
         Database.update_user_session(user.id, BotStates.WAITING_DATE_INPUT, {'editing_post_id': post_id})
         
-        message = f"*⏰ Edit Schedule - Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
-        message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Description:* {escape_markdown(description or 'No description')}\n"
-        message += f"*⏰ Current Schedule:* {time_str}\n\n"
-        message += "*Enter new date and time:*\n"
-        message += "`YYYY-MM-DD HH:MM`\n\n"
-        message += "*Example:* `2025-07-25 14:30`\n"
-        message += "*(Time in Kyiv timezone)*"
+        message = f"<b>⏰ Edit Schedule - Post #{post_id}</b>\n\n"
+        message += f"<b>📺 Channel:</b> {html.escape(channel_name)}\n"
+        message += f"<b>📁 Type:</b> {media_icon} {media_type.title()}\n"
+        message += f"<b>📝 Description:</b> {html.escape(description or 'No description')}\n"
+        message += f"<b>⏰ Current Schedule:</b> {time_str}\n\n"
+        message += "<b>Enter new date and time:</b>\n"
+        message += "<code>YYYY-MM-DD HH:MM</code>\n\n"
+        message += "<b>Example:</b> <code>2025-07-25 14:30</code>\n"
+        message += "<b>(Time in Kyiv timezone)</b>"
         
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"edit_post_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         logger.info(f"Successfully displayed schedule edit interface for post {post_id}")
         
     except Exception as e:
@@ -665,8 +690,9 @@ async def edit_post_description_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -695,18 +721,18 @@ async def edit_post_description_handler(query, user, post_id):
         from config import BotStates
         Database.update_user_session(user.id, BotStates.WAITING_DESCRIPTION_INPUT, {'editing_post_id': post_id})
         
-        message = f"*📝 Edit Description - Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
-        message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Current Description:* {escape_markdown(description or 'No description')}\n"
-        message += f"*⏰ Schedule:* {time_str}\n\n"
-        message += "*Enter new description:*\n"
+        message = f"<b>📝 Edit Description - Post #{post_id}</b>\n\n"
+        message += f"<b>📺 Channel:</b> {html.escape(channel_name)}\n"
+        message += f"<b>📁 Type:</b> {media_icon} {media_type.title()}\n"
+        message += f"<b>📝 Current Description:</b> {html.escape(description or 'No description')}\n"
+        message += f"<b>⏰ Schedule:</b> {time_str}\n\n"
+        message += "<b>Enter new description:</b>\n"
         message += "Type your new description or send 'skip' to remove description."
         
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"edit_post_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         logger.info(f"Successfully displayed description edit interface for post {post_id}")
         
     except Exception as e:
@@ -732,9 +758,9 @@ async def edit_captions_handler(update: Update, context: ContextTypes.DEFAULT_TY
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command before editing captions.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -752,20 +778,20 @@ async def edit_captions_handler(update: Update, context: ContextTypes.DEFAULT_TY
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = """
-✏️ *Edit Captions*
+✏️ <b>Edit Captions</b>
 
 This tool lets you edit captions for your scheduled posts one by one.
 
-*How it works:*
+<b>How it works:</b>
 1. Select a channel
 2. View scheduled posts in chronological order
 3. Edit captions for each post
 4. Navigate through posts with Previous/Next buttons
 
-*Select a channel to start:*
+<b>Select a channel to start:</b>
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def delete_all_captions_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /delete_all_captions command"""
@@ -796,18 +822,18 @@ async def delete_all_captions_handler(update: Update, context: ContextTypes.DEFA
         
         if posts_with_captions == 0:
             await update.message.reply_text(
-                "📝 *No Captions Found*\n\n"
+                "📝 <b>No Captions Found</b>\n\n"
                 "You don't have any posts with captions to delete.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
         confirmation_message = f"""
-⚠️ *Delete All Captions*
+⚠️ <b>Delete All Captions</b>
 
-You currently have *{posts_with_captions}* posts with captions.
+You currently have <b>{posts_with_captions}</b> posts with captions.
 
-*This action will:*
+<b>This action will:</b>
 • Remove ALL captions from ALL your posts
 • Keep your media files and schedule intact
 • Cannot be undone automatically
@@ -818,7 +844,7 @@ Are you sure you want to delete all captions?
         await update.message.reply_text(
             confirmation_message,
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         
     except Exception as e:
@@ -826,7 +852,7 @@ Are you sure you want to delete all captions?
         logger.error(f"Error checking captions for user {user.id}: {e}")
         await update.message.reply_text(
             "❌ Error checking your captions. Please try again later.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 async def handle_delete_captions_callback(query, user, data):
@@ -838,26 +864,26 @@ async def handle_delete_captions_callback(query, user, data):
         
         if deleted_count > 0:
             message = f"""
-✅ *Captions Deleted Successfully*
+✅ <b>Captions Deleted Successfully</b>
 
-*{deleted_count}* captions have been removed from your posts.
+<b>{deleted_count}</b> captions have been removed from your posts.
 
-Your media files and schedules remain intact. You can use `/recover_captions` or `/recover_interactive` if you need to restore any captions later.
+Your media files and schedules remain intact. You can use <code>/recover_captions</code> or <code>/recover_interactive</code> if you need to restore any captions later.
 """
         else:
             message = """
-📝 *No Captions to Delete*
+📝 <b>No Captions to Delete</b>
 
 No captions were found to delete. All your posts are already without captions.
 """
         
-        await query.edit_message_text(message, parse_mode='Markdown')
+        await query.edit_message_text(message, parse_mode='HTML')
         
     elif data == "delete_captions_cancel":
         await query.edit_message_text(
-            "🚫 *Operation Cancelled*\n\n"
+            "🚫 <b>Operation Cancelled</b>\n\n"
             "Your captions remain unchanged.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 async def handle_edit_captions_callback(query, user, data):
@@ -885,9 +911,9 @@ async def handle_edit_captions_callback(query, user, data):
         # Leave the caption-editing state so later text input isn't misrouted
         Database.update_user_session(user.id, BotStates.IDLE)
         await query.edit_message_text(
-            "✅ *Caption Editing Complete*\n\n"
+            "✅ <b>Caption Editing Complete</b>\n\n"
             "All your caption edits have been saved successfully!",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 async def show_post_for_caption_editing(query, user, channel_id, post_index, posts_list=None):
@@ -897,9 +923,9 @@ async def show_post_for_caption_editing(query, user, channel_id, post_index, pos
     
     if post_index >= len(posts_list) or post_index < 0:
         await query.edit_message_text(
-            "✅ *Caption Editing Complete*\n\n"
+            "✅ <b>Caption Editing Complete</b>\n\n"
             "You've reviewed all scheduled posts for this channel!",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -926,7 +952,7 @@ async def show_post_for_caption_editing(query, user, channel_id, post_index, pos
     media_icon = get_media_icon(post['media_type'])
     
     # Current caption - escaped for Markdown display
-    current_caption = escape_markdown(post['description'] or "No caption")
+    current_caption = html.escape(post['description'] or "No caption")
     
     # Create navigation buttons
     keyboard = []
@@ -953,13 +979,13 @@ async def show_post_for_caption_editing(query, user, channel_id, post_index, pos
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-✏️ *Edit Captions* - Post {post_index + 1}/{len(posts_list)}
+✏️ <b>Edit Captions</b> - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {escape_markdown(channel_name)}
-{media_icon} *Post #{post['id']}*
-📅 *Scheduled:* {time_str}
+📺 <b>Channel:</b> {html.escape(channel_name)}
+{media_icon} <b>Post #{post['id']}</b>
+📅 <b>Scheduled:</b> {time_str}
 
-*Current Caption:*
+<b>Current Caption:</b>
 {current_caption}
 
 Choose an action or navigate to another post:
@@ -972,7 +998,7 @@ Choose an action or navigate to another post:
         'post_id': post['id']
     })
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_caption_editing_navigation(query, user, channel_id, post_index, action):
     """Handle navigation during caption editing"""
@@ -1010,7 +1036,7 @@ async def prompt_caption_input(query, user, channel_id, post_index):
     media_icon = get_media_icon(post['media_type'])
     
     # Current caption - escaped for Markdown display
-    current_caption = escape_markdown(post['description'] or "No caption")
+    current_caption = html.escape(post['description'] or "No caption")
     
     keyboard = [[
         InlineKeyboardButton("🚫 Cancel", callback_data=f"edit_captions_nav_{channel_id}_{post_index}_cancel")
@@ -1018,18 +1044,18 @@ async def prompt_caption_input(query, user, channel_id, post_index):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-✏️ *Edit Caption* - Post {post_index + 1}/{len(posts_list)}
+✏️ <b>Edit Caption</b> - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {escape_markdown(channel_name)}
-{media_icon} *Post #{post['id']}*
+📺 <b>Channel:</b> {html.escape(channel_name)}
+{media_icon} <b>Post #{post['id']}</b>
 
-*Current Caption:*
+<b>Current Caption:</b>
 {current_caption}
 
-*Type your new caption:*
+<b>Type your new caption:</b>
 Send your new caption as a text message (up to 1024 characters).
 
-To remove the caption entirely, send: *REMOVE*
+To remove the caption entirely, send: <b>REMOVE</b>
 """
     
     # Set user state to await caption input
@@ -1039,7 +1065,7 @@ To remove the caption entirely, send: *REMOVE*
         'post_id': post['id']
     })
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_new_caption_input(update: Update, user, text: str, session_data: dict):
     """Handle new caption input during caption editing"""
@@ -1060,45 +1086,42 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
     else:
         new_caption = text
         action_text = "updated"
-        too_long = caption_length_error(new_caption)
+        too_long = caption_length_error_html(new_caption)
         if too_long:
             # Keep waiting for a shorter caption
-            await update.message.reply_text(too_long, parse_mode='Markdown')
+            await update.message.reply_text(too_long, parse_mode='HTML')
             return
     
-    # Update the caption in database
-    success = Database.update_post_description(post_id, new_caption, user_id=user.id)
-    
-    if success:
-        # Show success message and move to next post
+    # Update the caption in database, only while the post is still queued
+    if not update_pending_post(user.id, post_id, description=new_caption, caption_entities=None):
+        await refuse_stale_edit_input(update.message, user, post_id)
+        return
+
+    # Show success message and move to next post
+    await update.message.reply_text(
+        f"✅ <b>Caption {action_text.title()}!</b>\n\n"
+        f"Post #{post_id} caption has been {action_text}.\n\n"
+        f"Moving to next post..."
+        f"{signature_skip_note(user.id, channel_id, new_caption)}",
+        parse_mode='HTML'
+    )
+
+    # Move to next post automatically
+    posts_list = Database.get_scheduled_posts_for_channel(user.id, channel_id)
+    next_index = post_index + 1
+
+    if next_index >= len(posts_list):
+        # We're done with all posts
+        Database.update_user_session(user.id, BotStates.IDLE)
         await update.message.reply_text(
-            f"✅ *Caption {action_text.title()}!*\n\n"
-            f"Post #{post_id} caption has been {action_text}.\n\n"
-            f"Moving to next post...",
-            parse_mode='Markdown'
+            "🎉 <b>All Done!</b>\n\n"
+            "You've finished editing captions for all scheduled posts in this channel!",
+            parse_mode='HTML'
         )
-        
-        # Move to next post automatically
-        posts_list = Database.get_scheduled_posts_for_channel(user.id, channel_id)
-        next_index = post_index + 1
-        
-        if next_index >= len(posts_list):
-            # We're done with all posts
-            Database.update_user_session(user.id, BotStates.IDLE)
-            await update.message.reply_text(
-                "🎉 *All Done!*\n\n"
-                "You've finished editing captions for all scheduled posts in this channel!",
-                parse_mode='Markdown'
-            )
-        else:
-            # Show next post for editing
-            await asyncio.sleep(1)  # Brief pause before showing next post
-            await show_post_for_caption_editing_via_message(update, user, channel_id, next_index, posts_list)
     else:
-        await update.message.reply_text(
-            f"❌ Error updating caption for post #{post_id}. Please try again.",
-            parse_mode='Markdown'
-        )
+        # Show next post for editing
+        await asyncio.sleep(1)  # Brief pause before showing next post
+        await show_post_for_caption_editing_via_message(update, user, channel_id, next_index, posts_list)
 
 async def show_post_for_caption_editing_via_message(update, user, channel_id, post_index, posts_list=None):
     """Show post for caption editing via new message (not query edit)"""
@@ -1108,9 +1131,9 @@ async def show_post_for_caption_editing_via_message(update, user, channel_id, po
     if post_index >= len(posts_list) or post_index < 0:
         Database.update_user_session(user.id, BotStates.IDLE)
         await update.message.reply_text(
-            "✅ *Caption Editing Complete*\n\n"
+            "✅ <b>Caption Editing Complete</b>\n\n"
             "You've reviewed all scheduled posts for this channel!",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1137,7 +1160,7 @@ async def show_post_for_caption_editing_via_message(update, user, channel_id, po
     media_icon = get_media_icon(post['media_type'])
     
     # Current caption - escaped for Markdown display
-    current_caption = escape_markdown(post['description'] or "No caption")
+    current_caption = html.escape(post['description'] or "No caption")
     
     # Create navigation buttons
     keyboard = []
@@ -1164,13 +1187,13 @@ async def show_post_for_caption_editing_via_message(update, user, channel_id, po
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-✏️ *Edit Captions* - Post {post_index + 1}/{len(posts_list)}
+✏️ <b>Edit Captions</b> - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {escape_markdown(channel_name)}
-{media_icon} *Post #{post['id']}*
-📅 *Scheduled:* {time_str}
+📺 <b>Channel:</b> {html.escape(channel_name)}
+{media_icon} <b>Post #{post['id']}</b>
+📅 <b>Scheduled:</b> {time_str}
 
-*Current Caption:*
+<b>Current Caption:</b>
 {current_caption}
 
 Choose an action or navigate to another post:
@@ -1183,7 +1206,7 @@ Choose an action or navigate to another post:
         'post_id': post['id']
     })
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def editposts_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /editposts command - show comprehensive edit menu for Mode 2 posts"""
@@ -1199,9 +1222,9 @@ async def editposts_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1221,16 +1244,16 @@ async def editposts_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
-        "✏️ *Edit Scheduled Posts*\n\n"
+        "✏️ <b>Edit Scheduled Posts</b>\n\n"
         "Select a channel to edit its scheduled captioned posts:\n\n"
-        "*Features:*\n"
+        "<b>Features:</b>\n"
         "• Edit captions (with formatting preserved)\n"
         "• Replace media files\n"
         "• Reschedule posts\n"
         "• Delete posts\n"
         "• Preview media before changes",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 
@@ -1258,12 +1281,12 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
         # Truncate long descriptions for display
         display_desc = description[:100] + "..." if len(description) > 100 else description
         
-        message = f"✏️ *Edit Post {current_index + 1}/{total_posts}*\n\n"
-        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
-        message += f"*📁 Type:* {media_icon} {media_type.replace('document_', '').title()}\n"
-        message += f"*📝 Caption:* {escape_markdown(display_desc)}\n"
-        message += f"*⏰ Scheduled:* {time_str}\n\n"
-        message += "*Select an action:*"
+        message = f"✏️ <b>Edit Post {current_index + 1}/{total_posts}</b>\n\n"
+        message += f"<b>📺 Channel:</b> {html.escape(channel_name)}\n"
+        message += f"<b>📁 Type:</b> {media_icon} {media_type.replace('document_', '').title()}\n"
+        message += f"<b>📝 Caption:</b> {html.escape(display_desc)}\n"
+        message += f"<b>⏰ Scheduled:</b> {time_str}\n\n"
+        message += "<b>Select an action:</b>"
         
         # Build keyboard with all editing options
         keyboard = []
@@ -1288,7 +1311,7 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
                          InlineKeyboardButton("🔙 Back", callback_data="editposts_menu")])
         
         reply_markup = InlineKeyboardMarkup(keyboard)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in show_edit_post_details: {e}", exc_info=True)
@@ -1352,20 +1375,20 @@ async def handle_editposts_preview(query, user, post_id):
             return
         
         # Send the media as a preview - escape user description to avoid Markdown parsing errors
-        escaped_description = escape_markdown(description)
-        preview_caption = f"*Preview Post #{post_id}*\n{escaped_description}"
+        escaped_description = html.escape(description)
+        preview_caption = f"<b>Preview Post #{post_id}</b>\n{escaped_description}"
         
         with open(file_path, 'rb') as media_file:
             if media_type == 'photo':
-                await query.message.reply_photo(photo=media_file, caption=preview_caption, parse_mode='Markdown')
+                await query.message.reply_photo(photo=media_file, caption=preview_caption, parse_mode='HTML')
             elif media_type == 'video':
-                await query.message.reply_video(video=media_file, caption=preview_caption, parse_mode='Markdown')
+                await query.message.reply_video(video=media_file, caption=preview_caption, parse_mode='HTML')
             elif media_type == 'audio':
-                await query.message.reply_audio(audio=media_file, caption=preview_caption, parse_mode='Markdown')
+                await query.message.reply_audio(audio=media_file, caption=preview_caption, parse_mode='HTML')
             elif media_type == 'animation':
-                await query.message.reply_animation(animation=media_file, caption=preview_caption, parse_mode='Markdown')
+                await query.message.reply_animation(animation=media_file, caption=preview_caption, parse_mode='HTML')
             else:
-                await query.message.reply_document(document=media_file, caption=preview_caption, parse_mode='Markdown')
+                await query.message.reply_document(document=media_file, caption=preview_caption, parse_mode='HTML')
         
         await query.answer("Preview sent!")
         
@@ -1400,6 +1423,81 @@ def _end_post_edit(user_id):
         Database.update_user_session(user_id, BotStates.IDLE)
 
 
+# Why a post that is no longer queued can't be edited (Bug 10: stale buttons and prompts)
+_NOT_EDITABLE = {
+    'failed': "⚠️ This post failed to publish, so it can't be changed any more. "
+              "Use 🔄 Retry (/retry) to queue it again, then edit it.",
+    'sending': "⏳ This post is being published right now, so it can't be changed any more.",
+    'posted': "✅ This post has already been published, so it can't be changed any more.",
+}
+_NOT_DELETABLE = {
+    'sending': "⏳ This post is being published right now, so it can't be deleted.",
+    'posted': "✅ This post has already been published, so it can't be deleted here.",
+}
+
+
+def post_change_refusal(post, deleting=False):
+    """None if the post may still be changed (or deleted); else the reason to show the user.
+
+    Only a queued ('pending') post can be edited. A failed post can still be deleted,
+    but editing it needs Retry first; published, sending and deleted posts are final.
+    """
+    status = post.get('status') if post else None
+    if status == 'pending' or (deleting and status == 'failed'):
+        return None
+    if deleting:
+        return _NOT_DELETABLE.get(status, "🗑️ This post was already deleted.")
+    return _NOT_EDITABLE.get(status, "🗑️ This post was deleted, so it can't be changed any more.")
+
+
+def update_pending_post(user_id, post_id, **columns):
+    """Set columns of the user's post only while it is still pending; True if it was.
+
+    The status check is part of the UPDATE itself, so a post that was published,
+    deleted or claimed for sending after the caller looked is never changed.
+    """
+    if 'scheduled_time' in columns:
+        columns['scheduled_time'] = serialize_dt(columns['scheduled_time'])
+    assignments = ', '.join(f"{name} = ?" for name in columns)
+    conn = Database.get_connection()
+    try:
+        cursor = conn.execute(
+            f"UPDATE posts SET {assignments} WHERE id = ? AND user_id = ? AND status = 'pending'",
+            [*columns.values(), post_id, user_id])
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_queued_post(user_id, post_id):
+    """Mark the user's pending or failed post deleted; False if it was published, sending or gone."""
+    conn = Database.get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE posts SET status = 'deleted', deleted_from_status = NULL "
+            "WHERE id = ? AND user_id = ? AND status IN ('pending', 'failed')", (post_id, user_id))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def stale_post_refusal(user_id, post_id, deleting=False):
+    """The reason the user's post can no longer be changed, read fresh from the database."""
+    post = Database.get_post_by_id(post_id)
+    if not post or post.get('user_id') != user_id:
+        return "❌ Post not found or access denied"
+    return post_change_refusal(post, deleting) or "❌ This post can't be changed any more."
+
+
+async def refuse_stale_edit_input(message, user, post_id):
+    """Answer edit input for a post that moved on (published, failed, deleted) and stop waiting for it."""
+    reason = stale_post_refusal(user.id, post_id)
+    _end_post_edit(user.id)
+    await message.reply_text(reason)
+
+
 async def handle_editposts_caption(query, user, post_id):
     """Start caption editing for a post"""
     try:
@@ -1408,15 +1506,19 @@ async def handle_editposts_caption(query, user, post_id):
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
             return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
         
         # Store editing context in session
         _start_post_edit(user.id, post_id, 'caption', BotStates.EDIT_POST_CAPTION)
         
         current_caption = post['description'] or 'No caption'
         
-        message = f"📝 *Edit Caption - Post #{post_id}*\n\n"
-        message += f"*Current Caption:*\n{escape_markdown(current_caption)}\n\n"
-        message += "*Send your new caption:*\n"
+        message = f"📝 <b>Edit Caption - Post #{post_id}</b>\n\n"
+        message += f"<b>Current Caption:</b>\n{html.escape(current_caption)}\n\n"
+        message += "<b>Send your new caption:</b>\n"
         message += "• Use Telegram's formatting menu to format text\n"
         message += "• Bold, italic, and other formatting will be preserved\n"
         message += "• Send 'skip' to remove the caption"
@@ -1424,7 +1526,7 @@ async def handle_editposts_caption(query, user, post_id):
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"editposts_cancel_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_caption: {e}", exc_info=True)
@@ -1439,6 +1541,10 @@ async def handle_editposts_media(query, user, post_id):
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
             return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
         
         # Store editing context in session
         _start_post_edit(user.id, post_id, 'media', BotStates.EDIT_POST_MEDIA)
@@ -1446,9 +1552,9 @@ async def handle_editposts_media(query, user, post_id):
         media_type = post['media_type'] or 'photo'
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
         
-        message = f"🖼️ *Replace Media - Post #{post_id}*\n\n"
-        message += f"*Current Media:* {media_icon} {media_type.title()}\n\n"
-        message += "*Send new media file:*\n"
+        message = f"🖼️ <b>Replace Media - Post #{post_id}</b>\n\n"
+        message += f"<b>Current Media:</b> {media_icon} {media_type.title()}\n\n"
+        message += "<b>Send new media file:</b>\n"
         message += "• Send a photo, video, audio, animation, or document\n"
         message += "• For best quality, send as document (uncompressed)\n"
         message += "• The new file will replace the current one"
@@ -1456,7 +1562,7 @@ async def handle_editposts_media(query, user, post_id):
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"editposts_cancel_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_media: {e}", exc_info=True)
@@ -1470,6 +1576,10 @@ async def handle_editposts_schedule(query, user, post_id):
         
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         scheduled_time = post.get('scheduled_time')
@@ -1497,12 +1607,12 @@ async def handle_editposts_schedule(query, user, post_id):
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        message = f"⏰ *Reschedule Post #{post_id}*\n\n"
-        message += f"*Current Schedule:* {time_str}\n"
-        message += f"*Current Time (Kyiv):* {current_time.strftime('%Y-%m-%d %H:%M')}\n\n"
-        message += "*Choose new time:*"
+        message = f"⏰ <b>Reschedule Post #{post_id}</b>\n\n"
+        message += f"<b>Current Schedule:</b> {time_str}\n"
+        message += f"<b>Current Time (Kyiv):</b> {current_time.strftime('%Y-%m-%d %H:%M')}\n\n"
+        message += "<b>Choose new time:</b>"
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_schedule: {e}", exc_info=True)
@@ -1518,11 +1628,15 @@ async def handle_editposts_post_next(query, user, post_id, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
 
-        new_time = get_current_kyiv_time() + timedelta(minutes=1)
-        success = Database.update_post_schedule(post_id, new_time, user_id=user.id)
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
 
-        if not success:
-            await query.answer("Failed to reschedule", show_alert=True)
+        new_time = get_current_kyiv_time() + timedelta(minutes=1)
+        if not update_pending_post(user.id, post_id, scheduled_time=new_time):
+            # It moved on (published, deleted, claimed for sending) since we looked
+            await query.answer(stale_post_refusal(user.id, post_id), show_alert=True)
             return
 
         scheduler = get_shared_scheduler(context)
@@ -1556,12 +1670,17 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
         
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+        
         # Calculate new time from now
         current_time = get_current_kyiv_time()
         new_time = current_time + timedelta(hours=hours)
         
-        # Update database
-        success = Database.update_post_schedule(post_id, new_time, user_id=user.id)
+        # Update database, only while the post is still queued
+        success = update_pending_post(user.id, post_id, scheduled_time=new_time)
         
         if success:
             # Update scheduler if available
@@ -1585,7 +1704,7 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
                 updated_post = Database.get_post_by_id(post_id)
                 await show_edit_post_details(query, user, updated_post, current_index, len(session_data['edit_post_ids']), channel_name)
         else:
-            await query.answer("Failed to update schedule", show_alert=True)
+            await query.answer(stale_post_refusal(user.id, post_id), show_alert=True)
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_schedule_quick: {e}", exc_info=True)
@@ -1595,19 +1714,28 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
 async def handle_editposts_schedule_custom(query, user, post_id):
     """Start custom schedule input for a post"""
     try:
+        post = Database.get_post_by_id(post_id)
+        if not post or post['user_id'] != user.id:
+            await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+
         # Store editing context
         _start_post_edit(user.id, post_id, 'schedule', BotStates.EDIT_POST_SCHEDULE)
         
-        message = f"📅 *Custom Schedule - Post #{post_id}*\n\n"
-        message += "*Enter new date and time:*\n"
-        message += "`YYYY-MM-DD HH:MM`\n\n"
-        message += "*Example:* `2025-12-30 14:30`\n"
-        message += "*(Time in Kyiv timezone)*"
+        message = f"📅 <b>Custom Schedule - Post #{post_id}</b>\n\n"
+        message += "<b>Enter new date and time:</b>\n"
+        message += "<code>YYYY-MM-DD HH:MM</code>\n\n"
+        message += "<b>Example:</b> <code>2025-12-30 14:30</code>\n"
+        message += "<b>(Time in Kyiv timezone)</b>"
         
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"editposts_cancel_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_schedule_custom: {e}", exc_info=True)
@@ -1622,13 +1750,17 @@ async def handle_editposts_delete(query, user, post_id):
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
             return
+        reason = post_change_refusal(post, deleting=True)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
         
         description = post['description'] or 'No caption'
         display_desc = description[:50] + "..." if len(description) > 50 else description
         
-        message = f"🗑️ *Delete Post #{post_id}?*\n\n"
-        message += f"*Caption:* {escape_markdown(display_desc)}\n\n"
-        message += "⚠️ *This action cannot be undone!*\n"
+        message = f"🗑️ <b>Delete Post #{post_id}?</b>\n\n"
+        message += f"<b>Caption:</b> {html.escape(display_desc)}\n\n"
+        message += "⚠️ <b>This action cannot be undone!</b>\n"
         message += "The post will be removed from the schedule."
         
         keyboard = [
@@ -1637,7 +1769,7 @@ async def handle_editposts_delete(query, user, post_id):
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_delete: {e}", exc_info=True)
@@ -1653,18 +1785,19 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
         
-        # Delete the post
-        success = Database.delete_post(post_id, user.id)
+        reason = post_change_refusal(post, deleting=True)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+        
+        # Delete the post, only while it is still queued or failed
+        success = delete_queued_post(user.id, post_id)
         
         if success:
-            # Remove from scheduler if available
-            if context and context.application and context.application.bot_data:
-                scheduler = context.application.bot_data.get('scheduler')
-                if scheduler:
-                    try:
-                        scheduler.scheduler.remove_job(f"post_{post_id}")
-                    except:
-                        pass  # Job might not exist
+            # Remove its job from the scheduler if available
+            scheduler = get_shared_scheduler(context)
+            if scheduler:
+                await scheduler.cancel_post_job(post_id)
             
             # The row is only marked deleted: its media file stays until the daily
             # purge, which also keeps files that another post still uses
@@ -1705,7 +1838,7 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
                     
                     await show_edit_post_details(query, user, next_post, current_index, len(post_ids), channel_name)
         else:
-            await query.answer("Failed to delete post", show_alert=True)
+            await query.answer(stale_post_refusal(user.id, post_id, deleting=True), show_alert=True)
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_confirm_delete: {e}", exc_info=True)
@@ -1748,9 +1881,9 @@ async def show_editposts_menu(query, user):
         
         if not channels:
             await query.edit_message_text(
-                "❌ *No channels configured!*\n\n"
+                "❌ <b>No channels configured!</b>\n\n"
                 "Please add a channel first using /channels command.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -1768,10 +1901,10 @@ async def show_editposts_menu(query, user):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "✏️ *Edit Scheduled Posts*\n\n"
+            "✏️ <b>Edit Scheduled Posts</b>\n\n"
             "Select a channel to edit its scheduled captioned posts:",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         
     except Exception as e:
@@ -1809,24 +1942,29 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                     for e in caption_entities
                 ])
         
-        too_long = caption_length_error(new_caption)
+        too_long = caption_length_error_html(new_caption)
         if too_long:
             # Keep waiting for a shorter caption
-            await update.message.reply_text(too_long, parse_mode='Markdown')
+            await update.message.reply_text(too_long, parse_mode='HTML')
             return True
         
-        # Update the post
-        success = Database.update_post_description(editing_post_id, new_caption, caption_entities_json, user_id=user.id)
+        # Update the post, only while it is still queued
+        success = update_pending_post(user.id, editing_post_id, description=new_caption,
+                                      caption_entities=caption_entities_json)
+        if not success:
+            await refuse_stale_edit_input(update.message, user, editing_post_id)
+            return True
         
         if success:
             # Stop waiting for caption input before replying
             _end_post_edit(user.id)
             
             await update.message.reply_text(
-                f"✅ *Caption Updated Successfully!*\n\n"
-                f"*Post #{editing_post_id}* has been updated.\n"
-                f"Use /editposts to continue editing.",
-                parse_mode='Markdown'
+                f"✅ <b>Caption Updated Successfully!</b>\n\n"
+                f"<b>Post #{editing_post_id}</b> has been updated.\n"
+                f"Use /editposts to continue editing."
+                f"{signature_skip_note_for_post(user.id, editing_post_id, new_caption)}",
+                parse_mode='HTML'
             )
         else:
             await update.message.reply_text("❌ Failed to update caption. Please try again.")
@@ -1846,15 +1984,18 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
             if new_time <= get_current_kyiv_time():
                 # Keep waiting for a valid time
                 await update.message.reply_text(
-                    "❌ *That time is in the past.*\n\n"
+                    "❌ <b>That time is in the past.</b>\n\n"
                     f"It is now {get_current_kyiv_time().strftime('%Y-%m-%d %H:%M')} (Kyiv time). "
-                    "Please enter a future date and time as `YYYY-MM-DD HH:MM`.",
-                    parse_mode='Markdown'
+                    "Please enter a future date and time as <code>YYYY-MM-DD HH:MM</code>.",
+                    parse_mode='HTML'
                 )
                 return True
             
-            # Update the post
-            success = Database.update_post_schedule(editing_post_id, new_time, user_id=user.id)
+            # Update the post, only while it is still queued
+            success = update_pending_post(user.id, editing_post_id, scheduled_time=new_time)
+            if not success:
+                await refuse_stale_edit_input(update.message, user, editing_post_id)
+                return True
             
             if success:
                 # Stop waiting for time input before anything else can fail
@@ -1867,26 +2008,37 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                         await scheduler.schedule_single_post(editing_post_id, new_time)
                 
                 await update.message.reply_text(
-                    f"✅ *Schedule Updated!*\n\n"
-                    f"*Post #{editing_post_id}* rescheduled to:\n"
-                    f"`{new_time.strftime('%Y-%m-%d %H:%M')}` (Kyiv time)\n\n"
+                    f"✅ <b>Schedule Updated!</b>\n\n"
+                    f"<b>Post #{editing_post_id}</b> rescheduled to:\n"
+                    f"<code>{new_time.strftime('%Y-%m-%d %H:%M')}</code> (Kyiv time)\n\n"
                     f"Use /editposts to continue editing.",
-                    parse_mode='Markdown'
+                    parse_mode='HTML'
                 )
             else:
                 await update.message.reply_text("❌ Failed to update schedule. Please try again.")
             
         except ValueError:
             await update.message.reply_text(
-                "❌ *Invalid date format!*\n\n"
-                "Please use: `YYYY-MM-DD HH:MM`\n"
-                "Example: `2025-12-30 14:30`",
-                parse_mode='Markdown'
+                "❌ <b>Invalid date format!</b>\n\n"
+                "Please use: <code>YYYY-MM-DD HH:MM</code>\n"
+                "Example: <code>2025-12-30 14:30</code>",
+                parse_mode='HTML'
             )
         
         return True
     
     return False
+
+
+MODE3_SKIP_PREFIX = "mode3_skip_caption"
+
+
+def mode3_skip_callback(index, item):
+    """Skip button data naming the media item it belongs to: its place and a short hash of its file.
+
+    The hash tells this upload's item apart from the same place in an earlier guided upload.
+    """
+    return f"{MODE3_SKIP_PREFIX}_{index}_{zlib.crc32(item['file_path'].encode()):08x}"
 
 
 async def show_mode3_caption_prompt(query_or_message, user, session_data: dict, index: int):
@@ -1906,7 +2058,7 @@ async def show_mode3_caption_prompt(query_or_message, user, session_data: dict, 
     media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
     
     keyboard = [
-        [InlineKeyboardButton("⏭️ Skip (No Caption)", callback_data="mode3_skip_caption")],
+        [InlineKeyboardButton("⏭️ Skip (No Caption)", callback_data=mode3_skip_callback(index, item))],
         [InlineKeyboardButton("❌ Cancel Mode 3", callback_data="mode3_cancel")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -2002,10 +2154,10 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
         await update.message.reply_text("❌ Error: Invalid media index.")
         return
     
-    too_long = caption_length_error(text)
+    too_long = caption_length_error_html(text)
     if too_long:
         # Stay on this item until a shorter caption arrives
-        await update.message.reply_text(too_long, parse_mode='Markdown')
+        await update.message.reply_text(too_long, parse_mode='HTML')
         return
     
     item = media_items[index]
@@ -2051,12 +2203,22 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
     session_data['media_items'] = media_items
     Database.update_user_session(user.id, BotStates.MODE3_CAPTIONING, session_data)
     
+    note = signature_skip_note(user.id, selected_channel_id, text)
+    if note:
+        await update.message.reply_text(note.strip(), parse_mode='HTML')
+    
     # Show next media or finish
     await show_mode3_caption_prompt(update.message, user, session_data, index + 1)
 
 
-async def handle_mode3_skip_caption(query, user):
-    """Handle skip caption button in Mode 3"""
+async def handle_mode3_skip_caption(query, user, button_data=MODE3_SKIP_PREFIX):
+    """Handle skip caption button in Mode 3.
+
+    The button names the media item it was shown with; a press for any other item
+    (a double tap arriving after the first tap moved on, or a button from an earlier
+    upload) is ignored, so an item the user never saw is not skipped. Buttons sent
+    before they carried the item (plain "mode3_skip_caption") skip the current one.
+    """
     mode, session_data = Database.get_user_session(user.id)
     
     if mode != BotStates.MODE3_CAPTIONING:
@@ -2072,6 +2234,9 @@ async def handle_mode3_skip_caption(query, user):
         return
     
     item = media_items[index]
+    if button_data != MODE3_SKIP_PREFIX and button_data != mode3_skip_callback(index, item):
+        await query.answer("That media was already handled. Answer the newest one.", show_alert=True)
+        return
     file_path = item['file_path']
     media_type = item['media_type']
     
@@ -2107,6 +2272,9 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
     
     # Count posts saved
     saved_posts = [item for item in media_items if 'post_id' in item]
+    # "Schedule Posts" schedules the whole queue, so say when it holds more than these
+    saved_ids = {item['post_id'] for item in saved_posts}
+    other_queued = sum(1 for post in Database.get_unscheduled_posts(user.id) if post['id'] not in saved_ids)
     
     # Get channel name
     channels = Database.get_user_channels(user.id)
@@ -2120,11 +2288,14 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message_text = (
-        f"✅ *All Captions Added!*\n\n"
-        f"*Media:* {len(saved_posts)} items\n"
-        f"*Channel:* {escape_markdown(channel_name or '')}\n\n"
-        f"Tap *Schedule Posts* to set posting times."
+        f"✅ <b>All Captions Added!</b>\n\n"
+        f"<b>Media:</b> {len(saved_posts)} items\n"
+        f"<b>Channel:</b> {html.escape(channel_name or '')}\n\n"
+        f"Tap <b>Schedule Posts</b> to set posting times."
     )
+    if other_queued:
+        message_text += (f"\n\nℹ️ Your queue also has {other_queued} other unscheduled "
+                         f"post{'s' if other_queued != 1 else ''}; they are scheduled with these.")
     
     # Reset session state but keep media info for scheduling
     session_data['mode3_ready_to_schedule'] = True
@@ -2142,7 +2313,7 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
         chat_id=chat_id,
         text=message_text,
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 
@@ -2171,17 +2342,18 @@ async def handle_editposts_media_input(update: Update, user, file_path: str, med
             except (ValueError, TypeError):
                 pass
     
-    # Update the post with new media
-    success = bool(post) and Database.update_post_media(editing_post_id, file_path, media_type, user_id=user.id)
+    # Update the post with new media, only while it is still queued; a single
+    # media post now, so the scheduler must not send the old album
+    success = bool(post) and update_pending_post(user.id, editing_post_id, file_path=file_path,
+                                                 media_type=media_type, media_bundle_json=None)
+    
+    if not success and post and post.get('user_id') == user.id:
+        # It was published, failed or deleted meanwhile: the new file was never attached
+        discard_unused_upload(file_path)
+        await refuse_stale_edit_input(update.message, user, editing_post_id)
+        return True
     
     if success:
-        if post.get('media_bundle_json'):
-            # The post is a single media post now; the scheduler must not send the old album
-            conn = Database.get_connection()
-            conn.execute('UPDATE posts SET media_bundle_json = NULL WHERE id = ? AND user_id = ?',
-                         (editing_post_id, user.id))
-            conn.commit()
-            conn.close()
         
         # Delete the old files no post uses any more
         for old_path in dict.fromkeys(p for p in old_paths if p and p != file_path):
@@ -2193,10 +2365,10 @@ async def handle_editposts_media_input(update: Update, user, file_path: str, med
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
         
         await update.message.reply_text(
-            f"✅ *Media Replaced Successfully!*\n\n"
-            f"*Post #{editing_post_id}* now has new {media_icon} {media_type.replace('_', ' ')}.\n\n"
+            f"✅ <b>Media Replaced Successfully!</b>\n\n"
+            f"<b>Post #{editing_post_id}</b> now has new {media_icon} {media_type.replace('_', ' ')}.\n\n"
             f"Use /editposts to continue editing.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     else:
         # The new file was never attached to a post

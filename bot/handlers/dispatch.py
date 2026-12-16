@@ -92,10 +92,11 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("cfg_s_") or data.startswith("cfg_e_") or data.startswith("cfg_i_"):
         # Tap-based schedule configuration picker
         await handle_schedule_config_callback(query, user, data)
-    elif data == "upload_done":
-        # "Schedule now" button on the upload status message
+    elif data in ("upload_done", "mode3_schedule"):
+        # "Schedule now" on the upload status message, and "Schedule Posts" at the end of
+        # guided captioning: the same screen, whose count is what "Schedule All" schedules
         message, reply_markup = build_schedule_options(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     elif data == "queue_shuffle":
         # Randomize which queued post lands in which time slot
         count = Database.shuffle_queued_posts(user.id)
@@ -108,13 +109,13 @@ async def _dispatch_callback(query, user, data, context):
     elif data == "upload_discard":
         # Confirm before discarding the queued uploads
         await query.edit_message_text(
-            "🗑 *Discard all queued (unscheduled) posts?*\n\n"
+            "🗑 <b>Discard all queued (unscheduled) posts?</b>\n\n"
             "Scheduled posts are not affected.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("✅ Yes, discard", callback_data="clearqueue_confirm"),
                  InlineKeyboardButton("❌ Keep them", callback_data="clearqueue_cancel")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     elif data == "cancel":
         # Generic cancel button used by several menus
@@ -122,7 +123,7 @@ async def _dispatch_callback(query, user, data, context):
         await show_main_menu(query, user)
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
-        await handle_channel_callback(query, user, data)
+        await handle_channel_callback(query, user, data, context)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -172,10 +173,8 @@ async def _dispatch_callback(query, user, data, context):
             await query.edit_message_text("❌ Invalid selection.")
     elif data == "mode3_done_uploading":
         await handle_mode3_done_uploading(query, user)
-    elif data == "mode3_skip_caption":
-        await handle_mode3_skip_caption(query, user)
-    elif data == "mode3_schedule":
-        await handle_mode3_schedule(query, user)
+    elif data == "mode3_skip_caption" or data.startswith("mode3_skip_caption_"):
+        await handle_mode3_skip_caption(query, user, data)
     elif data == "mode3_cancel":
         await handle_mode3_cancel(query, user)
     elif data == "stats_channels":
@@ -367,7 +366,7 @@ from .recurring import (
 from .scheduling import (
     build_schedule_options, execute_next_slot_scheduling, execute_scheduled_shuffle,
     execute_scheduling, handle_bulk_edit_callback, handle_calendar_callback,
-    handle_clearscheduled_callback, handle_mode3_schedule, handle_overdue_callback,
+    handle_clearscheduled_callback, handle_overdue_callback,
     handle_reschedule_action_callback, handle_schedule_config_callback, prompt_custom_date_schedule,
     prompt_custom_schedule,
 )
