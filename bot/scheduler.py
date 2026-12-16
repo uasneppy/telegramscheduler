@@ -401,7 +401,7 @@ class PostScheduler:
                         caption_entities = None
 
                 # Debug logging for caption handling
-                logger.info(f"Post {post_id}: Retrieved description='{description}', entities={len(caption_entities) if caption_entities else 0}")
+                logger.info(f"Post {post_id}: caption {len(description or '')} chars, entities={len(caption_entities) if caption_entities else 0}")
 
                 # Check if channel_id is provided
                 if not channel_id:
@@ -474,7 +474,7 @@ class PostScheduler:
                 with open(actual_file_path, 'rb') as media_file:
                     send_started = True
                     if media_type == 'photo':
-                        logger.info(f"Post {post_id}: Sending photo with caption='{description}' to {target_channel}")
+                        logger.info(f"Post {post_id}: Sending photo to {target_channel}")
                         await self.bot.send_photo(
                             chat_id=target_channel,
                             photo=media_file,
@@ -482,7 +482,7 @@ class PostScheduler:
                             caption_entities=caption_entities
                         )
                     elif media_type == 'video':
-                        logger.info(f"Post {post_id}: Sending video with caption='{description}' to {target_channel}")
+                        logger.info(f"Post {post_id}: Sending video to {target_channel}")
                         await self.bot.send_video(
                             chat_id=target_channel,
                             video=media_file,
@@ -505,7 +505,7 @@ class PostScheduler:
                         )
                     elif media_type in ['document', 'document_image', 'document_video']:
                         # Send as document to preserve original quality and file size
-                        logger.info(f"Post {post_id}: Sending document with caption='{description}' to {target_channel}")
+                        logger.info(f"Post {post_id}: Sending document to {target_channel}")
                         await self.bot.send_document(
                             chat_id=target_channel,
                             document=media_file,
@@ -1070,7 +1070,7 @@ class PostScheduler:
             )
             return None
 
-        logger.info(f"Post {post_id}: Album caption='{description}' on first media")
+        logger.info(f"Post {post_id}: Album caption ({len(description or '')} chars) on first media")
         return media_group
 
     async def cancel_post_job(self, post_id: int):

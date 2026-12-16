@@ -468,7 +468,7 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         ])
     
     # Debug logging for caption handling
-    logger.info(f"Mode 2 media upload: User {user.id}, caption='{caption}', entities={len(caption_entities) if caption_entities else 0}")
+    logger.info(f"Mode 2 media upload: User {user.id}, caption {len(caption or '')} chars, entities={len(caption_entities) if caption_entities else 0}")
     
     too_long = caption_length_error(caption)
     if too_long:
