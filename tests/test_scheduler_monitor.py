@@ -222,12 +222,14 @@ def test_board_write_after_the_retry_count_was_raised_is_kept(monkeypatch, caplo
 
 @pytest.mark.parametrize("board_write", BOARD_WRITES)
 def test_board_write_while_notifying_about_an_earlier_post_is_kept(caplog, board_write):
+    # The monitor now finishes every write of its pass before it sends anything (one
+    # summary per owner), so a board write landing during that await finds no monitor
+    # write after it: whatever the board stored stays.
     first = _overdue_post()
     later = insert_post(scheduled=get_current_kyiv_time() - timedelta(minutes=5))
-    before = Database.get_post_by_id(later)
 
     def board_acts_during_the_await(text):
-        if f"#{first} " in text:
+        if f"#{first}" in text:
             BOARD_WRITES[board_write](later)
 
     monitor = _monitor(FakeBot(on_send=board_acts_during_the_await))
@@ -235,8 +237,14 @@ def test_board_write_while_notifying_about_an_earlier_post_is_kept(caplog, board
     _run(monitor, caplog)
 
     assert monitor.scheduler.get_job(f"post_{first}") is not None
-    _assert_left_as_board_stored(monitor, later, before, board_write)
-    assert Database.get_post_by_id(later)["retry_count"] == 0
+    assert len(monitor.bot.sent) == 1
+    row = Database.get_post_by_id(later)
+    if board_write == "deleted":
+        assert row["status"] == "deleted"
+    elif board_write == "unscheduled":
+        assert (row["status"], row["scheduled_time"]) == ("pending", None)
+    else:
+        assert (row["status"], row["scheduled_time"]) == ("pending", RETIMED)
 
 
 @pytest.mark.parametrize("board_write", BOARD_WRITES)

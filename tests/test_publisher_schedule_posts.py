@@ -11,10 +11,11 @@ import sqlite3
 import threading
 from datetime import timedelta
 
+from publisher_fakes import insert_post, publisher, row
+
 import config
 from bot import scheduler as scheduler_module
 from bot.utils import get_current_kyiv_time
-from publisher_fakes import insert_post, publisher, row
 
 
 def _write_from_another_connection(post_id, results):

@@ -269,6 +269,24 @@ def init_database():
     except sqlite3.OperationalError:
         pass
 
+    # --- Publisher (round 2) migrations -------------------------------------------------
+    # posted_*: where a published post landed (the latest run of a recurring post);
+    # albums list every message id. recurring_slot_time: the grid slot the next run of
+    # a recurring post belongs to (see _migrate_publisher_round2).
+    publisher_columns = [
+        ('posted_chat_id', 'INTEGER'),
+        ('posted_message_id', 'INTEGER'),
+        ('posted_message_ids_json', 'TEXT'),
+        ('recurring_slot_time', 'TIMESTAMP'),
+    ]
+    for column_name, column_def in publisher_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    _migrate_publisher_round2(cursor)
+
     # Web board sign-in: single-use login tokens and browser sessions (hashes only)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS web_login_tokens (
@@ -318,6 +336,30 @@ def init_database():
     conn.commit()
     conn.close()
     logger.info("Database initialized successfully")
+
+
+def _migrate_publisher_round2(cursor):
+    """Keep a recurring series on its grid when one run is moved.
+
+    Retry, Post now, an edit of one run and the startup/monitor rescue all move a
+    recurring post's scheduled_time. The first such move records the time it
+    replaced in recurring_slot_time, so the next run is computed from the series'
+    own slot, not from when this run happened to go out. The publisher sets the
+    slot itself whenever it arms the next run, so a statement that sets the slot
+    is left alone.
+    """
+    cursor.execute('''
+        CREATE TRIGGER IF NOT EXISTS posts_keep_recurring_slot
+        AFTER UPDATE OF scheduled_time ON posts
+        WHEN NEW.is_recurring
+             AND OLD.scheduled_time IS NOT NULL
+             AND NEW.scheduled_time IS NOT OLD.scheduled_time
+             AND OLD.recurring_slot_time IS NULL
+             AND NEW.recurring_slot_time IS NULL
+        BEGIN
+            UPDATE posts SET recurring_slot_time = OLD.scheduled_time WHERE id = NEW.id;
+        END
+    ''')
 
 
 def _migrate_datetime_formats(cursor):
@@ -570,6 +612,132 @@ class Database:
         claimed = cursor.rowcount > 0
         conn.close()
         return claimed
+
+    # --- Publisher (round 2): writes on a post claimed for sending ------------------------
+    # Every outcome write below applies only while the post is still 'sending', so a post
+    # the user deleted (or the bot removed) during its send keeps what the user did.
+
+    @staticmethod
+    def _update_if_sending(post_id: int, assignments: str, params: tuple) -> bool:
+        conn = Database.get_connection()
+        try:
+            cursor = conn.execute(
+                f"UPDATE posts SET {assignments} WHERE id = ? AND status = 'sending'",
+                (*params, post_id)
+            )
+            conn.commit()
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def mark_sending_post_posted(post_id: int) -> bool:
+        """'sending' -> 'posted'. False if the post was deleted or changed during the send."""
+        return Database._update_if_sending(post_id, "status = 'posted', posted_at = ?", (kyiv_now_iso(),))
+
+    @staticmethod
+    def fail_sending_post(post_id: int, failure_reason: str) -> bool:
+        """'sending' -> 'failed' with a reason. False if the post is no longer being sent."""
+        changed = Database._update_if_sending(post_id, "status = 'failed', failure_reason = ?", (failure_reason,))
+        if changed:
+            logger.warning(f"Marked post {post_id} as failed: {failure_reason}")
+        return changed
+
+    @staticmethod
+    def release_sending_post(post_id: int) -> bool:
+        """'sending' -> 'pending' for a send that certainly never reached Telegram."""
+        return Database._update_if_sending(post_id, "status = 'pending'", ())
+
+    @staticmethod
+    def touch_sending_post(post_id: int) -> bool:
+        """Mark the moment a send attempt starts (a long pacing wait is not a stuck send)."""
+        return Database._update_if_sending(post_id, "last_retry_at = ?", (kyiv_now_iso(),))
+
+    @staticmethod
+    def schedule_next_recurring_run(post_id: int, next_time: datetime) -> bool:
+        """Set a recurring post's next run after a successful send and return it to 'pending'.
+
+        The next run is also its grid slot, and the monitor's rescue counter starts
+        again. False (nothing changed) if the post was deleted during the send.
+        """
+        when = serialize_dt(next_time)
+        return Database._update_if_sending(
+            post_id,
+            "scheduled_time = ?, recurring_slot_time = ?, status = 'pending', retry_count = 0",
+            (when, when)
+        )
+
+    @staticmethod
+    def save_published_message(post_id: int, chat_id, message_ids: List[int]):
+        """Record where a send landed: the chat id and the message id(s) (albums: all of them).
+
+        Written whatever the post's status, so a post deleted while it was being sent
+        still says which message is in the channel.
+        """
+        if chat_id is None or not message_ids:
+            return
+        conn = Database.get_connection()
+        try:
+            conn.execute(
+                "UPDATE posts SET posted_chat_id = ?, posted_message_id = ?, posted_message_ids_json = ? WHERE id = ?",
+                (int(chat_id), int(message_ids[0]), json.dumps([int(m) for m in message_ids]), post_id)
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_published_message(post_id: int) -> Optional[Dict]:
+        """Where a published post is: {'chat_id', 'message_id', 'message_ids'}, or None.
+
+        message_id is the first (for an album) message; message_ids lists all of them.
+        For a recurring post it is the latest run.
+        """
+        conn = Database.get_connection()
+        try:
+            found = conn.execute(
+                "SELECT posted_chat_id, posted_message_id, posted_message_ids_json FROM posts WHERE id = ?",
+                (post_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if not found or found[0] is None or found[1] is None:
+            return None
+        chat_id, message_id, ids_json = found
+        try:
+            message_ids = [int(m) for m in json.loads(ids_json)] if ids_json else [message_id]
+        except (ValueError, TypeError):
+            message_ids = [message_id]
+        return {'chat_id': chat_id, 'message_id': message_id, 'message_ids': message_ids}
+
+    @staticmethod
+    def get_channels_with_pending_posts() -> List[Dict]:
+        """Every (owner, channel) that has pending posts, scheduled or queued.
+
+        Returns dicts with user_id, channel_id, channel_name (the owner's name for the
+        channel, or the id when none is stored), post_count and next_time (the earliest
+        scheduled time, None when all are queued).
+        """
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT p.user_id, p.channel_id, MAX(uc.channel_name), COUNT(*), MIN(p.scheduled_time)
+                FROM posts p
+                LEFT JOIN user_channels uc
+                       ON uc.user_id = p.user_id AND uc.channel_id = p.channel_id
+                WHERE p.status = 'pending' AND p.channel_id IS NOT NULL AND p.channel_id != ''
+                GROUP BY p.user_id, p.channel_id
+                ORDER BY p.user_id, p.channel_id
+            ''').fetchall()
+        finally:
+            conn.close()
+        return [{
+            'user_id': user_id,
+            'channel_id': channel_id,
+            'channel_name': name or str(channel_id),
+            'post_count': count,
+            'next_time': Database._parse_datetime(next_time),
+        } for user_id, channel_id, name, count, next_time in rows]
 
     @staticmethod
     def fail_stale_sending_posts(reason: str, max_age_minutes: int = 30) -> List[Tuple[int, int]]:
@@ -1301,7 +1469,7 @@ class Database:
 
         cursor.execute('''
             UPDATE posts
-            SET status = 'pending', posted_at = NULL
+            SET status = 'pending', posted_at = NULL, retry_count = 0
             WHERE id = ? AND user_id = ? AND status = 'failed'
         ''', (post_id, user_id))
 

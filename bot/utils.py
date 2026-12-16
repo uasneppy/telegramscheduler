@@ -731,3 +731,20 @@ def get_calendar_navigation_dates(current_date: datetime) -> Tuple[datetime, dat
         next_month = current_date.replace(month=current_date.month + 1)
     
     return prev_month, next_month
+
+
+def message_link(chat_id, message_id, username: Optional[str] = None) -> Optional[str]:
+    """The t.me link of a message in a channel or supergroup, or None when it has none.
+
+    A public chat (with a username) links as t.me/<username>/<id>; a private one as
+    t.me/c/<internal id>/<id>, where the internal id is the chat id without its -100.
+    Basic groups and private chats have no message links.
+    """
+    if message_id is None or chat_id is None:
+        return None
+    if username:
+        return f"https://t.me/{username}/{message_id}"
+    chat = str(chat_id)
+    if chat.startswith("-100") and chat[4:].isdigit():
+        return f"https://t.me/c/{chat[4:]}/{message_id}"
+    return None

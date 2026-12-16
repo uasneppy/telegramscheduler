@@ -11,10 +11,11 @@ import json
 import os
 from types import SimpleNamespace
 
+from handler_helpers import check_legacy_markdown
+
 import config
 from bot.database import Database, serialize_dt
 from bot.scheduler import PostScheduler
-from handler_helpers import check_legacy_markdown
 
 USER = 1
 CHANNEL = "-1001234567890"
