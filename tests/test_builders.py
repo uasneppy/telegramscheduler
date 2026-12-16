@@ -31,8 +31,8 @@ def test_main_menu_dashboard_with_data(user):
     assert 'queued' in msg and 'Next post' in msg
     assert '1 failed' in kb_str and 'main_retry' in kb_str
     assert 'main_settings' in kb_str and 'main_multibatch' in kb_str
-    # Markdown-hostile first name must be escaped
-    assert 'Test\\_' in msg
+    # A first name with markup characters is shown as typed (HTML-escaped)
+    assert 'Test_*user*' in msg
 
 
 def test_retry_menu_states(user):

@@ -1,5 +1,6 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import html
 import os
 from datetime import datetime
 
@@ -7,7 +8,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..database import Database
-from ..utils import escape_markdown, get_kyiv_timezone, get_media_icon
+from ..utils import get_kyiv_timezone, get_media_icon
 from ..states import BotStates
 from .common import BOT_STARTED_AT, logger
 
@@ -26,15 +27,15 @@ def build_main_menu(user):
             [InlineKeyboardButton("❓ Help", callback_data="main_help")]
         ]
         message = (
-            f"👋 *Welcome,* {escape_markdown(user.first_name or 'there')}!\n\n"
+            f"👋 <b>Welcome,</b> {html.escape(user.first_name or 'there')}!\n\n"
             "I schedule posts to your Telegram channels - bulk uploads, "
             "captions, albums, recurring posts and more.\n\n"
-            "*Let's set up your first channel:*\n\n"
-            "*1.* Add this bot as an *administrator* to your channel "
+            "<b>Let's set up your first channel:</b>\n\n"
+            "<b>1.</b> Add this bot as an <b>administrator</b> to your channel "
             "(with permission to post)\n"
-            "*2.* Tap the button below\n"
-            "*3.* Forward me any post from the channel - or send its "
-            "`@name` / `-100...` ID\n\n"
+            "<b>2.</b> Tap the button below\n"
+            "<b>3.</b> Forward me any post from the channel - or send its "
+            "<code>@name</code> / <code>-100...</code> ID\n\n"
             "I'll verify you're an admin and send a quick self-deleting "
             "test post to confirm everything works."
         )
@@ -42,14 +43,14 @@ def build_main_menu(user):
 
     # Dashboard summary line(s)
     summary = (
-        f"📺 *{stats['channels']}* channels · "
-        f"📥 *{stats['queued']}* queued · "
-        f"📅 *{stats['scheduled']}* scheduled"
+        f"📺 <b>{stats['channels']}</b> channels · "
+        f"📥 <b>{stats['queued']}</b> queued · "
+        f"📅 <b>{stats['scheduled']}</b> scheduled"
     )
     if stats['next_post']:
         np = stats['next_post']
-        summary += (f"\n⏭ Next post: *{np['time'].strftime('%d.%m %H:%M')}* → "
-                    f"{escape_markdown(np['channel_name'])}")
+        summary += (f"\n⏭ Next post: <b>{np['time'].strftime('%d.%m %H:%M')}</b> → "
+                    f"{html.escape(np['channel_name'])}")
 
     keyboard = [
         [InlineKeyboardButton("📤 Bulk upload", callback_data="main_mode1"),
@@ -79,7 +80,7 @@ def build_main_menu(user):
     ])
 
     message = (
-        f"👋 *Hi,* {escape_markdown(user.first_name or 'there')}!\n\n"
+        f"👋 <b>Hi,</b> {html.escape(user.first_name or 'there')}!\n\n"
         f"{summary}\n\n"
         "Choose an action:"
     )
@@ -120,16 +121,16 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     stats = Database.get_dashboard_stats(user.id)
 
     await update.message.reply_text(
-        f"🩺 *Bot Status*\n\n"
-        f"*Uptime:* {uptime_str}\n"
-        f"*Scheduler jobs:* {job_count}\n"
-        f"*Database:* {db_size_str}\n"
-        f"*Disk:* {disk_str}\n"
-        f"*Your media storage:* {quota_str}\n\n"
-        f"*Your posts:* {stats['queued']} queued · {stats['scheduled']} scheduled · "
+        f"🩺 <b>Bot Status</b>\n\n"
+        f"<b>Uptime:</b> {uptime_str}\n"
+        f"<b>Scheduler jobs:</b> {job_count}\n"
+        f"<b>Database:</b> {db_size_str}\n"
+        f"<b>Disk:</b> {disk_str}\n"
+        f"<b>Your media storage:</b> {quota_str}\n\n"
+        f"<b>Your posts:</b> {stats['queued']} queued · {stats['scheduled']} scheduled · "
         f"{stats['failed']} failed · {stats['overdue']} overdue",
         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]]),
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -141,7 +142,7 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
     message, reply_markup = build_main_menu(user)
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
     # Reset user session
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -162,54 +163,54 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     # /web is listed only when the board is running (main.post_init fills bot_data["web_runner"])
-    web_line = "• `/web` - Open the web board\n" if context.application.bot_data.get("web_runner") else ""
+    web_line = "• <code>/web</code> - Open the web board\n" if context.application.bot_data.get("web_runner") else ""
 
     help_text = f"""
-❓ *Help & Commands*
+❓ <b>Help &amp; Commands</b>
 
-*🎯 Quick Start:*
+<b>🎯 Quick Start:</b>
 1. Add a channel using 📺 Manage Channels
 2. Choose your upload mode (bulk, with captions, or recurring)
 3. Upload your media files (photos, videos, audio, documents)
 4. Schedule them with flexible timing options
 
-*📱 Core Commands:*
-• `/start` - Main menu with all options
-• `/mode1` - Bulk media upload (auto descriptions)
-• `/mode2` - Individual media upload (custom descriptions)
-• `/recurring` - Single post recurring scheduler
-• `/schedule` - Schedule uploaded media
-• `/channels` - Manage multiple channels
-• `/stats` - Detailed statistics & post management
+<b>📱 Core Commands:</b>
+• <code>/start</code> - Main menu with all options
+• <code>/mode1</code> - Bulk media upload (auto descriptions)
+• <code>/mode2</code> - Individual media upload (custom descriptions)
+• <code>/recurring</code> - Single post recurring scheduler
+• <code>/schedule</code> - Schedule uploaded media
+• <code>/channels</code> - Manage multiple channels
+• <code>/stats</code> - Detailed statistics &amp; post management
 
-*🔧 Management Commands:*
-• `/multibatch` - Advanced multi-channel batch system
-• `/bulkedit` - Redistribute scheduled posts evenly across time range
-• `/retry` - Retry failed posts (individual/bulk/by channel)
-• `/recover_captions` - Info about caption recovery (list posts missing captions)
-• `/recover_interactive` - Interactive caption recovery with manual input
-• `/delete_all_captions` - Remove all captions from all your posts
-• `/edit_captions` - Edit captions for scheduled posts one by one
-• `/clearqueue` - Clear pending (unscheduled) posts
-• `/clearscheduled` - Clear scheduled posts
-{web_line}• `/reset` - Clear all user data
-• `/cancel` - Leave the current step (queued posts are kept)
-• `/help` - This comprehensive help
+<b>🔧 Management Commands:</b>
+• <code>/multibatch</code> - Advanced multi-channel batch system
+• <code>/bulkedit</code> - Redistribute scheduled posts evenly across time range
+• <code>/retry</code> - Retry failed posts (individual/bulk/by channel)
+• <code>/recover_captions</code> - Info about caption recovery (list posts missing captions)
+• <code>/recover_interactive</code> - Interactive caption recovery with manual input
+• <code>/delete_all_captions</code> - Remove all captions from all your posts
+• <code>/edit_captions</code> - Edit captions for scheduled posts one by one
+• <code>/clearqueue</code> - Clear pending (unscheduled) posts
+• <code>/clearscheduled</code> - Clear scheduled posts
+{web_line}• <code>/reset</code> - Clear all user data
+• <code>/cancel</code> - Leave the current step (queued posts are kept)
+• <code>/help</code> - This comprehensive help
 
-*🕐 Scheduling Options:*
+<b>🕐 Scheduling Options:</b>
 • Immediate posting
 • Hourly intervals (10 AM - 8 PM Kyiv time)
 • Custom date/time with intervals
 • Recurring posts (daily, weekly, custom)
 • Multi-channel batch scheduling
 
-*📱 Supported Media:*
+<b>📱 Supported Media:</b>
 Photos 📸, Videos 🎥, Audio 🎵, GIFs 🎬, Documents 📄
 
 Choose a topic for detailed help:
 """
     
-    await update.message.reply_text(help_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(help_text, reply_markup=reply_markup, parse_mode='HTML')
 
 async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /stats command - show user statistics (same as View Statistics button)"""
@@ -254,14 +255,14 @@ async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Build channel summary (compact)
     channel_summary = ""
     if channel_breakdown:
-        channel_summary = "\n*📺 Channels:*\n"
+        channel_summary = "\n📺 Channels:\n"
         for channel, data in channel_breakdown.items():
             channel_summary += f"• {channel}: {data['total']} posts ({data['scheduled']} scheduled)\n"
     
     # Build next posts preview (compact - only first 2)
     next_posts_text = ""
     if stats['next_posts']:
-        next_posts_text = "\n*⏰ Next Posts:*\n"
+        next_posts_text = "\n⏰ Next Posts:\n"
         for post in stats['next_posts'][:2]:
             scheduled_time, channel_name, channel_id, media_type = post
             try:
@@ -282,13 +283,13 @@ async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     # Add channel summary if available (without markdown)
     if channel_summary:
-        clean_summary = channel_summary.replace('*', '').replace('_', '').strip()
+        clean_summary = channel_summary.strip()
         if clean_summary:
             message += f"\n{clean_summary}\n"
     
     # Add next posts if available (without markdown)
     if next_posts_text:
-        clean_next_posts = next_posts_text.replace('*', '').replace('_', '').strip()
+        clean_next_posts = next_posts_text.strip()
         if clean_next_posts:
             message += f"\n{clean_next_posts}\n"
     
@@ -314,13 +315,13 @@ async def handle_main_menu_callback(query, user, data):
         
         if not channels:
             await query.edit_message_text(
-                "❌ *No channels configured!*\n\n"
+                "❌ <b>No channels configured!</b>\n\n"
                 "Please add a channel first before uploading.",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
                     [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
                 ]),
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -333,13 +334,13 @@ async def handle_main_menu_callback(query, user, data):
         
         if not channels:
             await query.edit_message_text(
-                "❌ *No channels configured!*\n\n"
+                "❌ <b>No channels configured!</b>\n\n"
                 "Please add a channel first before uploading.",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
                     [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
                 ]),
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -352,13 +353,13 @@ async def handle_main_menu_callback(query, user, data):
         
         if not channels:
             await query.edit_message_text(
-                "❌ *No channels configured!*\n\n"
+                "❌ <b>No channels configured!</b>\n\n"
                 "Please add a channel first before uploading.",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
                     [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
                 ]),
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -408,11 +409,11 @@ async def handle_main_menu_callback(query, user, data):
     elif action == "retry":
         # Failed posts recovery (dashboard alert button / digest link)
         message, reply_markup = build_retry_menu(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
     elif action == "settings":
         message, reply_markup = build_settings_view(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def stats_handler_inline(query, user):
     """Handle inline statistics display"""
@@ -456,14 +457,14 @@ async def stats_handler_inline(query, user):
     # Build channel summary (compact)
     channel_summary = ""
     if channel_breakdown:
-        channel_summary = "\n*📺 Channels:*\n"
+        channel_summary = "\n📺 Channels:\n"
         for channel, data in channel_breakdown.items():
             channel_summary += f"• {channel}: {data['total']} posts ({data['scheduled']} scheduled)\n"
     
     # Build next posts preview (compact - only first 2)
     next_posts_text = ""
     if stats['next_posts']:
-        next_posts_text = "\n*⏰ Next Posts:*\n"
+        next_posts_text = "\n⏰ Next Posts:\n"
         for post in stats['next_posts'][:2]:
             scheduled_time, channel_name, channel_id, media_type = post
             try:
@@ -485,13 +486,13 @@ async def stats_handler_inline(query, user):
     
     # Add channel summary if available (without markdown)
     if channel_summary:
-        clean_summary = channel_summary.replace('*', '').replace('_', '').strip()
+        clean_summary = channel_summary.strip()
         if clean_summary:
             message += f"\n{clean_summary}\n"
     
     # Add next posts if available (without markdown)
     if next_posts_text:
-        clean_next_posts = next_posts_text.replace('*', '').replace('_', '').strip()
+        clean_next_posts = next_posts_text.strip()
         if clean_next_posts:
             message += f"\n{clean_next_posts}\n"
     
@@ -515,42 +516,42 @@ async def help_handler_inline(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = """
-❓ *Help & Commands*
+❓ <b>Help &amp; Commands</b>
 
-*🎯 Quick Start:*
+<b>🎯 Quick Start:</b>
 1. Add a channel using 📺 Manage Channels
 2. Choose Mode 1 (bulk) or Mode 2 (individual)
 3. Upload your photos
 4. Schedule them automatically
 
-*📱 Commands:*
-• `/start` - Main menu
-• `/mode1` - Bulk photo upload
-• `/mode2` - Individual photo upload
-• `/schedule` - Schedule uploaded photos
-• `/channels` - Manage channels
-• `/stats` - View statistics
-• `/reset` - Clear all data
-• `/cancel` - Leave the current step (queued posts are kept)
-• `/help` - Show help
+<b>📱 Commands:</b>
+• <code>/start</code> - Main menu
+• <code>/mode1</code> - Bulk photo upload
+• <code>/mode2</code> - Individual photo upload
+• <code>/schedule</code> - Schedule uploaded photos
+• <code>/channels</code> - Manage channels
+• <code>/stats</code> - View statistics
+• <code>/reset</code> - Clear all data
+• <code>/cancel</code> - Leave the current step (queued posts are kept)
+• <code>/help</code> - Show help
 
 Choose a topic for detailed help:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def show_main_menu(query, user):
     """Show the main menu (live dashboard)"""
     message, reply_markup = build_main_menu(user)
 
     try:
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         logger.info(f"Main menu successfully displayed for user {user.id}")
     except Exception as e:
         logger.error(f"Failed to edit message in show_main_menu for user {user.id}: {e}")
         # Try sending a new message instead
         try:
-            await query.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+            await query.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
             logger.info(f"Sent new main menu message for user {user.id}")
         except Exception as e2:
             logger.error(f"Failed to send new message in show_main_menu for user {user.id}: {e2}")
@@ -565,8 +566,8 @@ async def help_delete_post_handler(query, user, channel_id, page: int = 0):
             f"Security violation: User {user.id} attempted to access delete menu for channel {channel_id} they don't own"
         )
         await query.edit_message_text(
-            "❌ *Security Error*\n\nYou don't have access to this channel.",
-            parse_mode='Markdown'
+            "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+            parse_mode='HTML'
         )
         return
 
@@ -578,13 +579,13 @@ async def help_delete_post_handler(query, user, channel_id, page: int = 0):
             [InlineKeyboardButton("🏠 Back to Help", callback_data="main_help")]
         ]
         message = (
-            "📅 *No Scheduled Posts*\n\n"
+            "📅 <b>No Scheduled Posts</b>\n\n"
             "There are no scheduled posts to delete for this channel."
         )
         await query.edit_message_text(
             message,
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
 
@@ -611,7 +612,7 @@ async def help_delete_post_handler(query, user, channel_id, page: int = 0):
 
     channels = Database.get_user_channels(user.id)
     channel_info = next((ch for ch in channels if ch['channel_id'] == channel_id), {})
-    channel_name = escape_markdown(channel_info.get('channel_name', channel_id))
+    channel_name = html.escape(channel_info.get('channel_name', channel_id))
 
     keyboard = []
     for post in page_posts:
@@ -643,14 +644,14 @@ async def help_delete_post_handler(query, user, channel_id, page: int = 0):
     keyboard.append([InlineKeyboardButton("🏠 Back to Help", callback_data="main_help")])
 
     message = (
-        "🗑 *Delete Scheduled Post*\n\n"
-        f"*Channel:* {channel_name}\n"
-        f"*Scheduled Posts:* {len(scheduled_posts)}\n"
-        f"*Page:* {page + 1}/{total_pages}\n\n"
+        "🗑 <b>Delete Scheduled Post</b>\n\n"
+        f"<b>Channel:</b> {channel_name}\n"
+        f"<b>Scheduled Posts:</b> {len(scheduled_posts)}\n"
+        f"<b>Page:</b> {page + 1}/{total_pages}\n\n"
         "Select a post to delete. This will remove the scheduled post and its media file."
     )
 
-    await query.edit_message_text(message, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='HTML')
 
 
 async def help_delete_post_confirm(query, user, channel_id, post_id: int):
@@ -659,11 +660,11 @@ async def help_delete_post_confirm(query, user, channel_id, post_id: int):
 
     if not post or post['user_id'] != user.id or post.get('channel_id') != channel_id or not post.get('scheduled_time'):
         await query.edit_message_text(
-            "❌ *Post Not Found*\n\nThe scheduled post could not be found. It may have already been deleted.",
+            "❌ <b>Post Not Found</b>\n\nThe scheduled post could not be found. It may have already been deleted.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Back", callback_data=f"help_delete_post|{channel_id}|0")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
 
@@ -678,21 +679,21 @@ async def help_delete_post_confirm(query, user, channel_id, post_id: int):
     else:
         scheduled_str = "Not scheduled"
 
-    description = escape_markdown(post.get('description') or 'No description')
+    description = html.escape(post.get('description') or 'No description')
 
     channels = Database.get_user_channels(user.id)
     channel_info = next((ch for ch in channels if ch['channel_id'] == channel_id), {})
-    channel_name = escape_markdown(channel_info.get('channel_name', channel_id))
+    channel_name = html.escape(channel_info.get('channel_name', channel_id))
 
     media_icon = get_media_icon(post.get('media_type'))
 
     message = (
-        "🗑 *Confirm Deletion*\n\n"
+        "🗑 <b>Confirm Deletion</b>\n\n"
         f"Are you sure you want to delete scheduled post #{post_id}?\n\n"
-        f"*Channel:* {channel_name}\n"
-        f"*Scheduled:* {scheduled_str}\n"
-        f"*Type:* {media_icon}\n\n"
-        "*Caption:*\n"
+        f"<b>Channel:</b> {channel_name}\n"
+        f"<b>Scheduled:</b> {scheduled_str}\n"
+        f"<b>Type:</b> {media_icon}\n\n"
+        "<b>Caption:</b>\n"
         f"{description}\n\n"
         "This action permanently removes the post and its media file from the schedule."
     )
@@ -702,7 +703,7 @@ async def help_delete_post_confirm(query, user, channel_id, post_id: int):
         [InlineKeyboardButton("🔙 Back", callback_data=f"help_delete_post|{channel_id}|0")]
     ]
 
-    await query.edit_message_text(message, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='HTML')
 
 
 async def help_delete_post_execute(query, user, channel_id, post_id: int):
@@ -711,11 +712,11 @@ async def help_delete_post_execute(query, user, channel_id, post_id: int):
 
     if not post or post['user_id'] != user.id or post.get('channel_id') != channel_id or not post.get('scheduled_time'):
         await query.edit_message_text(
-            "❌ *Delete Failed*\n\nThe post could not be deleted because it was not found.",
+            "❌ <b>Delete Failed</b>\n\nThe post could not be deleted because it was not found.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Back", callback_data=f"help_delete_post|{channel_id}|0")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
 
@@ -744,11 +745,11 @@ async def help_delete_post_execute(query, user, channel_id, post_id: int):
         await help_delete_post_handler(query, user, channel_id, page=0)
     else:
         await query.edit_message_text(
-            "❌ *Delete Failed*\n\nAn unexpected error occurred while deleting the post.",
+            "❌ <b>Delete Failed</b>\n\nAn unexpected error occurred while deleting the post.",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Back", callback_data=f"help_delete_post|{channel_id}|0")]
             ]),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 
@@ -784,24 +785,24 @@ async def handle_help_callback(query, user, data):
     
     if topic == "mode1":
         message = """
-📸 *Bulk Upload Help*
+📸 <b>Bulk Upload Help</b>
 
-*Perfect for:* Multiple photos without descriptions
+<b>Perfect for:</b> Multiple photos without descriptions
 
-*📋 Steps:*
-1. Use `/mode1` or click Mode 1 button
+<b>📋 Steps:</b>
+1. Use <code>/mode1</code> or click Mode 1 button
 2. Send photos one by one (just send, no text)
-3. When done, use `/schedule` command
+3. When done, use <code>/schedule</code> command
 4. Choose your scheduling options
 5. Select target channel
 
-*⚡ Features:*
+<b>⚡ Features:</b>
 • Fast bulk uploading
 • Automatic time distribution
 • One-click scheduling
 • Perfect for photo dumps
 
-*💡 Tips:*
+<b>💡 Tips:</b>
 • Send photos in the order you want them posted
 • Use /cancel to stop uploading (photos already received stay queued)
 • Maximum file size: 10MB per photo
@@ -809,25 +810,25 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "mode2":
         message = """
-📝 *Upload with Captions Help*
+📝 <b>Upload with Captions Help</b>
 
-*Perfect for:* Photos with custom descriptions
+<b>Perfect for:</b> Photos with custom descriptions
 
-*📋 Steps:*
-1. Use `/mode2` or click Mode 2 button
+<b>📋 Steps:</b>
+1. Use <code>/mode2</code> or click Mode 2 button
 2. Send a photo
 3. Type description for that photo
 4. Repeat for more photos
-5. Use `/finish` when done uploading
-6. Use `/schedule` to set posting times
+5. Use <code>/finish</code> when done uploading
+6. Use <code>/schedule</code> to set posting times
 
-*⚡ Features:*
+<b>⚡ Features:</b>
 • Custom descriptions per photo
 • Review each post individually
 • Edit descriptions before scheduling
 • Perfect for curated content
 
-*💡 Tips:*
+<b>💡 Tips:</b>
 • Descriptions can be any length
 • Use /finish before scheduling
 • Can mix photos with/without descriptions
@@ -835,25 +836,25 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "channels":
         message = """
-📺 *Channels Management Help*
+📺 <b>Channels Management Help</b>
 
-*🔧 Setup:*
+<b>🔧 Setup:</b>
 1. Go to your Telegram channel
 2. Add your bot as administrator
 3. Give it "Post Messages" permission
-4. Use `/channels` to add the channel
+4. Use <code>/channels</code> to add the channel
 
-*📝 Channel ID Formats:*
-• *Public:* @channelname
-• *Private:* -1001234567890 (get from web.telegram.org)
+<b>📝 Channel ID Formats:</b>
+• <b>Public:</b> @channelname
+• <b>Private:</b> -1001234567890 (get from web.telegram.org)
 
-*⚙️ Features:*
+<b>⚙️ Features:</b>
 • Multiple channels per user
 • Set default channel
 • Switch between channels
 • Remove unused channels
 
-*💡 Tips:*
+<b>💡 Tips:</b>
 • First channel is auto-set as default
 • Bot needs admin rights to post
 • Can post to groups too (same setup)
@@ -861,32 +862,32 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "recurring":
         message = """
-🔄 *Recurring Posts Help*
+🔄 <b>Recurring Posts Help</b>
 
-*🎯 Two Recurring Modes:*
-• *Bulk recurring:* Upload multiple posts, schedule as recurring set
-• *Individual recurring:* `/recurring` command for single post repeating
+<b>🎯 Two Recurring Modes:</b>
+• <b>Bulk recurring:</b> Upload multiple posts, schedule as recurring set
+• <b>Individual recurring:</b> <code>/recurring</code> command for single post repeating
 
-*📋 How to set up bulk recurring:*
+<b>📋 How to set up bulk recurring:</b>
 1. Upload photos (Mode 1 or 2)
-2. Use `/schedule` command
+2. Use <code>/schedule</code> command
 3. Choose "Recurring Schedule" option
 4. Set interval (hours between posts)
 5. Set end condition (count or date)
 
-*📋 How to set up individual recurring:*
-1. Use `/recurring` command
+<b>📋 How to set up individual recurring:</b>
+1. Use <code>/recurring</code> command
 2. Upload one media file with description
 3. Choose frequency (daily, weekly, custom)
 4. Set end condition
 
-*⚙️ Options:*
-• *Interval:* 1-168 hours (1 week max)
-• *End by count:* Stop after X posts
-• *End by date:* Stop on specific date
-• *No end:* Continue until manually stopped
+<b>⚙️ Options:</b>
+• <b>Interval:</b> 1-168 hours (1 week max)
+• <b>End by count:</b> Stop after X posts
+• <b>End by date:</b> Stop on specific date
+• <b>No end:</b> Continue until manually stopped
 
-*💡 Use cases:*
+<b>💡 Use cases:</b>
 • Daily motivational quotes
 • Weekly product showcases
 • Regular announcements
@@ -895,72 +896,72 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "management":
         message = """
-🔧 *Management Commands Help*
+🔧 <b>Management Commands Help</b>
 
-*📊 Statistics & Monitoring:*
-• `/stats` - Detailed statistics with channel breakdowns
+<b>📊 Statistics &amp; Monitoring:</b>
+• <code>/stats</code> - Detailed statistics with channel breakdowns
 • View queued, scheduled, posted, and failed posts
 • Access individual post editing and management
 
-*🔄 Post Recovery:*
-• `/retry` - Retry failed posts (individual/bulk/by channel)
+<b>🔄 Post Recovery:</b>
+• <code>/retry</code> - Retry failed posts (individual/bulk/by channel)
 • Smart retry logic resets failed posts to pending
 
-*🗑️ Clearing Commands:*
-• `/clearqueue` - Clear pending (unscheduled) posts
-• `/clearscheduled` - Clear scheduled posts (all or by channel)
-• `/reset` - Clear ALL user data (complete reset)
+<b>🗑️ Clearing Commands:</b>
+• <code>/clearqueue</code> - Clear pending (unscheduled) posts
+• <code>/clearscheduled</code> - Clear scheduled posts (all or by channel)
+• <code>/reset</code> - Clear ALL user data (complete reset)
 
-*⚙️ Advanced Features:*
+<b>⚙️ Advanced Features:</b>
 • Custom date scheduling (YYYY-MM-DD HH:MM format)
 • Multi-channel post management
 • Timezone-aware scheduling (Kyiv time)
 • Failed post automatic detection and recovery
 
-*💡 Pro Tips:*
-• Use `/stats` regularly to monitor post performance
-• `/retry` is perfect for network failures or API issues
+<b>💡 Pro Tips:</b>
+• Use <code>/stats</code> regularly to monitor post performance
+• <code>/retry</code> is perfect for network failures or API issues
 • Clear commands have confirmation dialogs for safety
 """
         
     elif topic == "batches":
         message = """
-📊 *Batch System Help*
+📊 <b>Batch System Help</b>
 
-*🎯 What are batches?*
+<b>🎯 What are batches?</b>
 Advanced multi-channel posting system for complex campaigns
 
-*📋 How to use `/multibatch`:*
+<b>📋 How to use <code>/multibatch</code>:</b>
 1. Create new batch with name
 2. Add posts using Mode 1 or Mode 2 workflows
 3. Assign posts to different channels
 4. Schedule entire batch with unified timing
 
-*⚡ Batch Features:*
+<b>⚡ Batch Features:</b>
 • Multiple channels in one batch
 • Mixed Mode 1 and Mode 2 content
 • Independent scheduling per batch
 • Batch-wide management and editing
 
-*🔧 Batch Management:*
+<b>🔧 Batch Management:</b>
 • View all batches with post counts
 • Edit batch contents before scheduling
 • Delete unused batches
 • Schedule batches independently
 
-*💡 Perfect for:*
+<b>💡 Perfect for:</b>
 • Multi-channel marketing campaigns
 • Coordinated product launches
 • Event announcements across channels
 • Complex content distribution strategies
 
-*⚙️ Advanced:*
+<b>⚙️ Advanced:</b>
 • Batches are completely isolated from regular modes
 • Can run multiple batches simultaneously
 • Each batch maintains its own scheduling queue
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
 # The handler modules call one another in cycles, so imports from sibling

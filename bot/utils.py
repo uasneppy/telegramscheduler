@@ -2,6 +2,7 @@
 Utility functions for the bot
 """
 
+import html
 import os
 import uuid
 import logging
@@ -632,13 +633,13 @@ def get_media_icon(media_type: str) -> str:
     return icons.get(media_type, '📎')
 
 def generate_mini_calendar(year: int, month: int, posts_by_date: Dict[str, List[Dict]]) -> str:
-    """Generate a mini-calendar view with scheduled posts indicators"""
+    """Generate a mini-calendar view with scheduled posts indicators (HTML)"""
     cal = calendar.monthcalendar(year, month)
     month_name = calendar.month_name[month]
     
     # Calendar header
-    calendar_str = f"📅 *{month_name} {year}*\n\n"
-    calendar_str += "```\n"
+    calendar_str = f"📅 <b>{month_name} {year}</b>\n\n"
+    calendar_str += "<pre>"
     calendar_str += "Mo Tu We Th Fr Sa Su\n"
     
     # Calendar grid
@@ -659,8 +660,8 @@ def generate_mini_calendar(year: int, month: int, posts_by_date: Dict[str, List[
                     week_str += f"{day:2d} "
         calendar_str += week_str + "\n"
     
-    calendar_str += "```\n"
-    calendar_str += "\n*Legend:* Number = posts scheduled that day • ● = indicator\n"
+    calendar_str += "</pre>\n"
+    calendar_str += "\n<b>Legend:</b> Number = posts scheduled that day • ● = indicator\n"
     
     return calendar_str
 
@@ -680,14 +681,14 @@ def escape_markdown(text: str) -> str:
     return text
 
 def format_daily_schedule(date_str: str, posts: List[Dict]) -> str:
-    """Format posts for a specific day"""
+    """Format posts for a specific day as HTML (parse_mode='HTML')."""
     if not posts:
-        return f"📅 *{date_str}*\n\nNo posts scheduled for this day."
+        return f"📅 <b>{html.escape(date_str)}</b>\n\nNo posts scheduled for this day."
     
     date_obj = datetime.strptime(date_str, '%Y-%m-%d')
     formatted_date = date_obj.strftime('%B %d, %Y')
     
-    schedule_str = f"📅 *{formatted_date}*\n\n"
+    schedule_str = f"📅 <b>{formatted_date}</b>\n\n"
     
     # Group posts by time
     posts_by_time = {}
@@ -700,20 +701,20 @@ def format_daily_schedule(date_str: str, posts: List[Dict]) -> str:
     # Display posts ordered by time
     for time_key in sorted(posts_by_time.keys()):
         time_posts = posts_by_time[time_key]
-        schedule_str += f"🕐 *{time_key}*\n"
+        schedule_str += f"🕐 <b>{time_key}</b>\n"
         
         for post in time_posts:
             icon = get_media_icon(post['media_type'])
             recurring_icon = "🔄 " if post['is_recurring'] else ""
             
-            # Escape markdown in channel name and description
+            # Channel name and caption are user text: escape after shortening
             channel_name = post['channel_name'][:15] + "..." if len(post['channel_name']) > 15 else post['channel_name']
-            channel_name = escape_markdown(channel_name)
+            channel_name = html.escape(channel_name)
             
             desc_preview = ""
             if post['description']:
                 desc_preview = post['description'][:30] + "..." if len(post['description']) > 30 else post['description']
-                desc_preview = escape_markdown(desc_preview)
+                desc_preview = html.escape(desc_preview)
                 desc_preview = f" - {desc_preview}"
             
             schedule_str += f"  {icon} {recurring_icon}→ {channel_name}{desc_preview}\n"

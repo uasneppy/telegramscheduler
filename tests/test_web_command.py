@@ -131,11 +131,11 @@ def test_help_lists_web_command_only_when_board_runs():
     enabled = _help_text(web_runner=object())
     disabled = _help_text(web_runner=None)
 
-    assert "• `/web` - Open the web board\n" in enabled
+    assert "• <code>/web</code> - Open the web board\n" in enabled
     assert "/web" not in disabled
     # The line sits in the Management Commands list and nothing else differs.
     assert enabled.index("Management Commands") < enabled.index("/web") < enabled.index("/reset")
-    assert enabled.replace("• `/web` - Open the web board\n", "") == disabled
+    assert enabled.replace("• <code>/web</code> - Open the web board\n", "") == disabled
 
 
 # --- start_web / stop_web --------------------------------------------------------------

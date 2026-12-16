@@ -416,15 +416,8 @@ def test_no_literal_double_asterisks_in_recurring_messages():
     assert [line for line in src.splitlines() if '**' in line and '{**' not in line] == []
 
 
-def _check_markdown_v2(text):
-    """Reserved MarkdownV2 characters outside code spans must be escaped."""
-    plain = re.sub(r'`[^`]*`', '', text.replace('\\\\', ''))
-    plain = re.sub(r'\\.', '', plain)
-    bad = [c for c in plain if c in '_[]()~>#+-=|{}.!']
-    assert not bad, (bad, text)
-
-
-def test_recurring_end_date_edit_replies_are_valid_markdown_v2(monkeypatch):
+def test_recurring_end_date_edit_replies_are_valid_html(monkeypatch):
+    from screens_html import check_telegram_html
     user = FakeUser()
     Database.add_user_channel(user.id, CH, "Chan")
     pid = Database.add_post(user.id, make_file("r.jpg"), mode=3, channel_id=CH, is_recurring=True,
@@ -434,13 +427,13 @@ def test_recurring_end_date_edit_replies_are_valid_markdown_v2(monkeypatch):
     Database.update_user_session(user.id, 'RECURRING_EDIT_END_DATE', {'editing_recurring_id': pid})
     msg = run(send_text(user, "2020-01-01 10:00", FakeContext()))
     text, kwargs = last_reply(msg)
-    assert kwargs.get('parse_mode') == 'MarkdownV2'
-    _check_markdown_v2(text)
+    assert kwargs.get('parse_mode') == 'HTML'
+    check_telegram_html(text)
 
     msg = run(send_text(user, "2031-02-03 18:00", FakeContext()))
     text, kwargs = last_reply(msg)
     assert "End Date Updated" in text
-    _check_markdown_v2(text)
+    check_telegram_html(text)
 
 
 # --- finding 6: DST -----------------------------------------------------------------------

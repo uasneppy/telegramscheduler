@@ -1,12 +1,12 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import html
 from datetime import datetime
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..database import Database
-from ..utils import escape_markdown
 from ..states import BotStates
 from .common import caption_length_error, is_storage_quota_error, logger
 
@@ -22,9 +22,9 @@ async def multibatch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add channels first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -47,26 +47,26 @@ async def multibatch_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     
     batch_summary = ""
     if batches:
-        batch_summary = f"\n\n*Current Batches:* {len(batches)}"
+        batch_summary = f"\n\n<b>Current Batches:</b> {len(batches)}"
         for batch in batches[:3]:  # Show first 3 batches
-            batch_summary += f"\n• {escape_markdown(batch['batch_name'])} → {escape_markdown(batch['channel_name'])} ({batch['post_count']} posts)"
+            batch_summary += f"\n• {html.escape(batch['batch_name'])} → {html.escape(batch['channel_name'])} ({batch['post_count']} posts)"
         if len(batches) > 3:
             batch_summary += f"\n• ... and {len(batches) - 3} more"
     
     message = f"""
-🔥 *Multi-Channel Batch Scheduler*
+🔥 <b>Multi-Channel Batch Scheduler</b>
 
 Create separate batches of posts for different channels! This lets you:
 • Upload photos for multiple channels at once
 • Schedule each batch independently
 • Mix bulk uploads and uploads with captions
 
-*Available Channels:* {len(channels)}{batch_summary}
+<b>Available Channels:</b> {len(channels)}{batch_summary}
 
 Choose an option:
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_batch_callback(query, user, data, context=None):
     """Handle batch management callbacks"""
@@ -122,26 +122,26 @@ async def show_multibatch_menu(query, user):
 
     batch_summary = ""
     if batches:
-        batch_summary = f"\n\n*Current Batches:* {len(batches)}"
+        batch_summary = f"\n\n<b>Current Batches:</b> {len(batches)}"
         for batch in batches[:3]:
-            batch_summary += f"\n• {escape_markdown(batch['batch_name'])} → {escape_markdown(batch['channel_name'])} ({batch['post_count']} posts)"
+            batch_summary += f"\n• {html.escape(batch['batch_name'])} → {html.escape(batch['channel_name'])} ({batch['post_count']} posts)"
         if len(batches) > 3:
             batch_summary += f"\n• ... and {len(batches) - 3} more"
 
     message = f"""
-🔥 *Multi-Channel Batch Scheduler*
+🔥 <b>Multi-Channel Batch Scheduler</b>
 
 Create separate batches of posts for different channels! This lets you:
 • Upload photos for multiple channels at once
 • Schedule each batch independently
 • Mix bulk uploads and uploads with captions
 
-*Available Channels:* {len(channels)}{batch_summary}
+<b>Available Channels:</b> {len(channels)}{batch_summary}
 
 Choose an option:
 """
 
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_batch_mode_callback(query, user, data):
     """Handle batch mode selection callbacks"""
@@ -168,10 +168,10 @@ async def prompt_batch_creation(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        "*📦 Create New Batch*\n\n"
+        "<b>📦 Create New Batch</b>\n\n"
         "Select which channel this batch will be for:",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def create_batch_for_channel(query, user, channel_id):
@@ -180,8 +180,8 @@ async def create_batch_for_channel(query, user, channel_id):
     if not Database.user_has_channel(user.id, channel_id):
         logger.error(f"Security violation: User {user.id} attempted to create batch for channel {channel_id} they don't own")
         await query.edit_message_text(
-            "❌ *Security Error*\n\nYou don't have access to this channel.",
-            parse_mode='Markdown'
+            "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+            parse_mode='HTML'
         )
         return
     
@@ -195,14 +195,14 @@ async def create_batch_for_channel(query, user, channel_id):
     channel_name = next((c['channel_name'] for c in channels if c['channel_id'] == channel_id), channel_id)
     
     await query.edit_message_text(
-        f"*📦 Create Batch for {escape_markdown(channel_name)}*\n\n"
+        f"<b>📦 Create Batch for {html.escape(channel_name)}</b>\n\n"
         "Please send a name for this batch.\n\n"
-        "*Examples:*\n"
+        "<b>Examples:</b>\n"
         "• Morning Posts\n"
         "• Product Launch\n"
         "• Weekly Updates\n\n"
         "Send the batch name:",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def handle_batch_name_input(update: Update, user, text: str, session_data: dict):
@@ -233,12 +233,12 @@ async def handle_batch_name_input(update: Update, user, text: str, session_data:
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await update.message.reply_text(
-            f"✅ *Batch Created!*\n\n"
-            f"*Name:* {escape_markdown(batch_name)}\n"
-            f"*Channel:* {escape_markdown(channel_name)}\n\n"
+            f"✅ <b>Batch Created!</b>\n\n"
+            f"<b>Name:</b> {html.escape(batch_name)}\n"
+            f"<b>Channel:</b> {html.escape(channel_name)}\n\n"
             "Now choose how to add posts:",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         
         Database.update_user_session(user.id, BotStates.MULTI_BATCH_MENU, {
@@ -260,13 +260,13 @@ async def start_batch_mode1(query, user, batch_id):
     })
     
     await query.edit_message_text(
-        "*📸 Batch Bulk Upload*\n\n"
+        "<b>📸 Batch Bulk Upload</b>\n\n"
         "Send me all the photos/media you want for this batch:\n"
         "• Upload one by one or as albums\n"
         "• All types supported (photos, videos, etc.)\n"
         "• Use /finish when done uploading\n\n"
         "🔄 Ready to receive media...",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def start_batch_mode2(query, user, batch_id):
@@ -279,14 +279,14 @@ async def start_batch_mode2(query, user, batch_id):
     })
     
     await query.edit_message_text(
-        "*📝 Batch Batch Upload with Captions*\n\n"
+        "<b>📝 Batch Batch Upload with Captions</b>\n\n"
         "Upload media one by one with descriptions:\n"
         "1. Send a photo/video/document\n"
         "2. I'll ask for a description\n"
         "3. Repeat for each item\n"
         "4. Use /finish when done\n\n"
         "📸 Send your first media...",
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def show_batch_list(query, user):
@@ -298,10 +298,10 @@ async def show_batch_list(query, user):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "*📋 No Batches Yet*\n\n"
+            "<b>📋 No Batches Yet</b>\n\n"
             "Create your first batch to start organizing posts by channel!",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -317,10 +317,10 @@ async def show_batch_list(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        f"*📋 Your Batches ({len(batches)})*\n\n"
+        f"<b>📋 Your Batches ({len(batches)})</b>\n\n"
         "Select a batch to view details or schedule:",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def show_batch_details(query, user, batch_id):
@@ -351,19 +351,19 @@ async def show_batch_details(query, user, batch_id):
             media_type = post['media_type']
             media_types[media_type] = media_types.get(media_type, 0) + 1
         
-        post_summary = "\n\n*Contents:*\n"
+        post_summary = "\n\n<b>Contents:</b>\n"
         for media_type, count in media_types.items():
             icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
             post_summary += f"• {icon} {count} {media_type}{'s' if count > 1 else ''}\n"
     
     await query.edit_message_text(
-        f"*📦 Batch Details*\n\n"
-        f"*Name:* {escape_markdown(batch['batch_name'])}\n"
-        f"*Channel:* {escape_markdown(batch['channel_name'])}\n"
-        f"*Status:* {status_text}\n"
-        f"*Posts:* {len(posts)}{post_summary}",
+        f"<b>📦 Batch Details</b>\n\n"
+        f"<b>Name:</b> {html.escape(batch['batch_name'])}\n"
+        f"<b>Channel:</b> {html.escape(batch['channel_name'])}\n"
+        f"<b>Status:</b> {status_text}\n"
+        f"<b>Posts:</b> {len(posts)}{post_summary}",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 def _store_batch_times(batch_id, batch_posts, new_times, user_id):
@@ -424,14 +424,14 @@ async def schedule_single_batch(query, user, batch_id, context=None):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        f"✅ *Batch Scheduled!*\n\n"
-        f"*Batch:* {escape_markdown(batch['batch_name']) if batch else 'Unknown'}\n"
-        f"*Posts:* {len(posts)}\n"
-        f"*First post:* {schedule_times[0].strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-        f"*Last post:* {schedule_times[-1].strftime('%Y-%m-%d %H:%M')} (Kyiv)\n\n"
+        f"✅ <b>Batch Scheduled!</b>\n\n"
+        f"<b>Batch:</b> {html.escape(batch['batch_name']) if batch else 'Unknown'}\n"
+        f"<b>Posts:</b> {len(posts)}\n"
+        f"<b>First post:</b> {schedule_times[0].strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
+        f"<b>Last post:</b> {schedule_times[-1].strftime('%Y-%m-%d %H:%M')} (Kyiv)\n\n"
         "All posts are now scheduled for automatic posting!",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
     
 
@@ -464,13 +464,13 @@ async def batch_finish_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
-        f"✅ *Batch Complete!*\n\n"
-        f"*Batch:* {escape_markdown(batch['batch_name']) if batch else 'Unknown'}\n"
-        f"*Channel:* {escape_markdown(batch['channel_name']) if batch else 'Unknown'}\n"
-        f"*Media uploaded:* {len(media_items)}\n\n"
+        f"✅ <b>Batch Complete!</b>\n\n"
+        f"<b>Batch:</b> {html.escape(batch['batch_name']) if batch else 'Unknown'}\n"
+        f"<b>Channel:</b> {html.escape(batch['channel_name']) if batch else 'Unknown'}\n"
+        f"<b>Media uploaded:</b> {len(media_items)}\n\n"
         "What would you like to do next?",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
     
     Database.update_user_session(user.id, BotStates.MULTI_BATCH_MENU, {})
@@ -601,7 +601,7 @@ async def handle_batch_mode2_description(update: Update, user, description: str,
     final_description = None if description.lower() == 'skip' else description
     too_long = caption_length_error(final_description)
     if too_long:
-        await update.message.reply_text(too_long, parse_mode='Markdown')
+        await update.message.reply_text(too_long, parse_mode='HTML')
         return
     
     # Add media to batch
@@ -684,12 +684,12 @@ async def schedule_all_batches(query, user, context=None):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        f"✅ *All Batches Scheduled!*\n\n"
-        f"*Batches:* {len(pending_batches)}\n"
-        f"*Total Posts:* {total_scheduled}\n\n"
+        f"✅ <b>All Batches Scheduled!</b>\n\n"
+        f"<b>Batches:</b> {len(pending_batches)}\n"
+        f"<b>Total Posts:</b> {total_scheduled}\n\n"
         "All posts are now scheduled for automatic posting!",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def confirm_clear_all_batches(query, user):
@@ -711,14 +711,14 @@ async def confirm_clear_all_batches(query, user):
     total_posts = sum(b['post_count'] for b in batches)
     
     await query.edit_message_text(
-        f"⚠️ *Confirm Clear All Batches*\n\n"
+        f"⚠️ <b>Confirm Clear All Batches</b>\n\n"
         f"This will delete:\n"
         f"• {len(batches)} batches\n"
         f"• {total_posts} posts\n"
         f"• All media files\n\n"
         "This action cannot be undone. Continue?",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def delete_batch_confirm(query, user, batch_id):
@@ -739,12 +739,12 @@ async def delete_batch_confirm(query, user, batch_id):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
-        f"⚠️ *Confirm Delete Batch*\n\n"
-        f"*Batch:* {escape_markdown(batch['batch_name'])}\n"
-        f"*Posts:* {batch['post_count']}\n\n"
+        f"⚠️ <b>Confirm Delete Batch</b>\n\n"
+        f"<b>Batch:</b> {html.escape(batch['batch_name'])}\n"
+        f"<b>Posts:</b> {batch['post_count']}\n\n"
         "This will delete all posts and media files in this batch. Continue?",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 

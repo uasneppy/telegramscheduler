@@ -1,5 +1,6 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import html
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -8,7 +9,7 @@ from telegram.ext import ContextTypes
 from ..database import Database
 from ..utils import (
     calculate_custom_date_schedule, calculate_evenly_distributed_schedule,
-    calculate_next_slot_times, escape_markdown, format_daily_schedule, format_schedule_summary,
+    calculate_next_slot_times, format_daily_schedule, format_schedule_summary,
     generate_mini_calendar, get_calendar_navigation_dates, get_current_kyiv_time, get_kyiv_timezone,
     get_media_icon, parse_bulk_edit_input, parse_date_input, parse_schedule_input,
 )
@@ -51,9 +52,9 @@ def schedule_all_times(user_id, posts, start_hour, end_hour, interval_hours):
                                      after=latest, not_before=tomorrow)
 
 def _channel_label(channels, channel_id):
-    """Markdown-safe display name for a channel id."""
+    """HTML-escaped display name for a channel id."""
     channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-    return escape_markdown(channel['channel_name'] if channel else f"Unknown ({channel_id})")
+    return html.escape(channel['channel_name'] if channel else f"Unknown ({channel_id})")
 
 async def execute_scheduled_shuffle(query, user, context):
     """Randomly swap times among the user's already-scheduled future posts."""
@@ -75,7 +76,7 @@ async def execute_scheduled_shuffle(query, user, context):
     # Refresh the menu so the "Next post" summary reflects the new order
     try:
         message, reply_markup = build_main_menu(user)
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     except Exception as e:
         if "message is not modified" not in str(e).lower():
             logger.warning(f"Could not refresh menu after shuffle: {e}")
@@ -86,7 +87,7 @@ async def schedule_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
     message, reply_markup = build_schedule_options(user)
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 def build_schedule_options(user):
     """Build the scheduling options panel: (message, reply_markup).
@@ -113,7 +114,7 @@ def build_schedule_options(user):
             [InlineKeyboardButton("➕ Add a channel", callback_data="channels_add")],
             [InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
         ])
-        return ("❌ *No channels configured!*\n\nAdd a channel first:", keyboard)
+        return ("❌ <b>No channels configured!</b>\n\nAdd a channel first:", keyboard)
 
     # Get current scheduling config
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
@@ -127,7 +128,7 @@ def build_schedule_options(user):
         posts_by_channel[channel_id].append(post)
     
     # Build channel info text showing posts per channel
-    channel_info = "\n*Posts by Channel:*\n"
+    channel_info = "\n<b>Posts by Channel:</b>\n"
     for channel_id, posts in posts_by_channel.items():
         channel_info += f"• {_channel_label(channels, channel_id)}: {len(posts)} posts\n"
     
@@ -148,20 +149,20 @@ def build_schedule_options(user):
     posts_by_channel = Database.get_scheduled_posts_by_channel(user.id)
     preview_text = ""
     if posts_by_channel:
-        preview_text = "\n\n*Current scheduled posts:*\n"
+        preview_text = "\n\n<b>Current scheduled posts:</b>\n"
         for channel_key, posts in posts_by_channel.items():
             preview_text += f"• {_channel_label(channels, channel_key)}: {len(posts)} posts\n"
 
     message = f"""
-📅 *Schedule {len(pending_posts)} Posts*
+📅 <b>Schedule {len(pending_posts)} Posts</b>
 
-*Current Settings:*
+<b>Current Settings:</b>
 • Start: {start_hour}:00 (Kyiv time)
 • End: {end_hour}:00 (Kyiv time)  
 • Interval: Every {interval_hours} hours
 
 {channel_info}
-*Preview Schedule:*
+<b>Preview Schedule:</b>
 {format_schedule_summary(schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours))}{preview_text}
 
 Choose an option:
@@ -181,9 +182,9 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
     channels = Database.get_user_channels(user.id)
     if not channels:
         await query.edit_message_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -209,9 +210,9 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
     # For large batches, show progress message first
     if total_posts > 20:
         await query.edit_message_text(
-            f"⏳ *Scheduling {total_posts} posts...*\n\n"
+            f"⏳ <b>Scheduling {total_posts} posts...</b>\n\n"
             f"This may take a moment. Please wait.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     # First, save all scheduled times to database (fast, reliable)
@@ -239,24 +240,24 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
     # Build summary message showing channels
     channel_summary = ""
     for channel_id, posts in posts_by_channel.items():
-        channel_summary += f"• *{_channel_label(channels, channel_id)}*: {len(posts)} posts\n"
+        channel_summary += f"• <b>{_channel_label(channels, channel_id)}</b>: {len(posts)} posts\n"
     
     summary_text = format_schedule_summary(schedule_times)
     
     # Ensure message doesn't exceed Telegram's limit
     msg = (
-        f"✅ *Successfully scheduled {total_posts} posts!*\n\n"
-        f"*Channels:*\n{channel_summary}\n"
-        f"*Schedule:*\n{summary_text}\n"
+        f"✅ <b>Successfully scheduled {total_posts} posts!</b>\n\n"
+        f"<b>Channels:</b>\n{channel_summary}\n"
+        f"<b>Schedule:</b>\n{summary_text}\n"
         f"You'll receive notifications when each post is published."
     )
     
     if len(msg) > 4000:
         msg = (
-            f"✅ *Successfully scheduled {total_posts} posts!*\n\n"
-            f"*Channels:*\n{channel_summary}\n"
-            f"*First post:* {schedule_times[0].strftime('%Y-%m-%d %I:%M %p')}\n"
-            f"*Last post:* {schedule_times[-1].strftime('%Y-%m-%d %I:%M %p')}\n\n"
+            f"✅ <b>Successfully scheduled {total_posts} posts!</b>\n\n"
+            f"<b>Channels:</b>\n{channel_summary}\n"
+            f"<b>First post:</b> {schedule_times[0].strftime('%Y-%m-%d %I:%M %p')}\n"
+            f"<b>Last post:</b> {schedule_times[-1].strftime('%Y-%m-%d %I:%M %p')}\n\n"
             f"You'll receive notifications when each post is published."
         )
     
@@ -265,9 +266,9 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
          InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
     ])
     try:
-        await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='Markdown')
+        await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='HTML')
     except Exception:
-        await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='Markdown')
+        await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='HTML')
     
     # Clear only the posts that were just scheduled (channel-specific clearing)
     # Get the unique channels that were scheduled
@@ -290,9 +291,9 @@ async def execute_next_slot_scheduling(query, user, context=None):
     channels = Database.get_user_channels(user.id)
     if not channels:
         await query.edit_message_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -328,9 +329,9 @@ async def execute_next_slot_scheduling(query, user, context=None):
     # For large batches, show progress message first
     if total_posts > 20:
         await query.edit_message_text(
-            f"⏳ *Scheduling {total_posts} posts...*\n\n"
+            f"⏳ <b>Scheduling {total_posts} posts...</b>\n\n"
             f"This may take a moment. Please wait.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     # First, save all scheduled times to database (fast, reliable)
@@ -358,7 +359,7 @@ async def execute_next_slot_scheduling(query, user, context=None):
     # Build summary message showing channels
     channel_summary = ""
     for channel_id, posts in posts_by_channel.items():
-        channel_summary += f"• *{_channel_label(channels, channel_id)}*: {len(posts)} posts\n"
+        channel_summary += f"• <b>{_channel_label(channels, channel_id)}</b>: {len(posts)} posts\n"
     
     # Format first post time for clarity
     first_time_str = schedule_times[0].strftime("%B %d at %H:%M")
@@ -366,30 +367,30 @@ async def execute_next_slot_scheduling(query, user, context=None):
     # Create a more informative message about the scheduling strategy
     if latest_scheduled_time:
         latest_str = latest_scheduled_time.strftime("%B %d at %H:%M")
-        strategy_msg = f"⏭️ *Starting after your last scheduled post:*\n" \
+        strategy_msg = f"⏭️ <b>Starting after your last scheduled post:</b>\n" \
                       f"Last scheduled: {latest_str}\n" \
                       f"Next available: {first_time_str} (Kyiv time)\n\n"
     else:
-        strategy_msg = f"⏭️ *Starting from next available slot:*\n" \
+        strategy_msg = f"⏭️ <b>Starting from next available slot:</b>\n" \
                       f"First post: {first_time_str} (Kyiv time)\n\n"
     
     summary_text = format_schedule_summary(schedule_times)
     
     msg = (
-        f"✅ *Successfully scheduled {total_posts} posts!*\n\n"
+        f"✅ <b>Successfully scheduled {total_posts} posts!</b>\n\n"
         f"{strategy_msg}"
-        f"*Channels:*\n{channel_summary}\n"
-        f"*Schedule:*\n{summary_text}\n"
+        f"<b>Channels:</b>\n{channel_summary}\n"
+        f"<b>Schedule:</b>\n{summary_text}\n"
         f"You'll receive notifications when each post is published."
     )
     
     if len(msg) > 4000:
         msg = (
-            f"✅ *Successfully scheduled {total_posts} posts!*\n\n"
+            f"✅ <b>Successfully scheduled {total_posts} posts!</b>\n\n"
             f"{strategy_msg}"
-            f"*Channels:*\n{channel_summary}\n"
-            f"*First post:* {schedule_times[0].strftime('%Y-%m-%d %I:%M %p')}\n"
-            f"*Last post:* {schedule_times[-1].strftime('%Y-%m-%d %I:%M %p')}\n\n"
+            f"<b>Channels:</b>\n{channel_summary}\n"
+            f"<b>First post:</b> {schedule_times[0].strftime('%Y-%m-%d %I:%M %p')}\n"
+            f"<b>Last post:</b> {schedule_times[-1].strftime('%Y-%m-%d %I:%M %p')}\n\n"
             f"You'll receive notifications when each post is published."
         )
     
@@ -398,9 +399,9 @@ async def execute_next_slot_scheduling(query, user, context=None):
          InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
     ])
     try:
-        await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='Markdown')
+        await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='HTML')
     except Exception:
-        await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='Markdown')
+        await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='HTML')
     
     # Clear only the posts that were just scheduled (channel-specific clearing)
     # Get the unique channels that were scheduled
@@ -430,11 +431,11 @@ async def prompt_custom_schedule(query, user):
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
 
     await query.edit_message_text(
-        "⚙️ *Schedule Settings - Step 1 of 3*\n\n"
-        "*Tap the hour of the first post of the day* (Kyiv time):\n\n"
-        "_Or type all three at once, e.g. `10 20 2` = 10:00-20:00 every 2 hours._",
+        "⚙️ <b>Schedule Settings - Step 1 of 3</b>\n\n"
+        "<b>Tap the hour of the first post of the day</b> (Kyiv time):\n\n"
+        "<i>Or type all three at once, e.g. <code>10 20 2</code> = 10:00-20:00 every 2 hours.</i>",
         reply_markup=InlineKeyboardMarkup(keyboard),
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def handle_schedule_config_callback(query, user, data):
@@ -450,11 +451,11 @@ async def handle_schedule_config_callback(query, user, data):
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="schedule_custom"),
                          InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
         await query.edit_message_text(
-            f"⚙️ *Schedule Settings - Step 2 of 3*\n\n"
-            f"Daily window starts at *{start_hour:02d}:00*.\n"
-            f"*Tap the hour it should end:*",
+            f"⚙️ <b>Schedule Settings - Step 2 of 3</b>\n\n"
+            f"Daily window starts at <b>{start_hour:02d}:00</b>.\n"
+            f"<b>Tap the hour it should end:</b>",
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
     elif data.startswith("cfg_e_"):
@@ -473,11 +474,11 @@ async def handle_schedule_config_callback(query, user, data):
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data=f"cfg_s_{start_hour}"),
                          InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
         await query.edit_message_text(
-            f"⚙️ *Schedule Settings - Step 3 of 3*\n\n"
-            f"Daily window: *{start_hour:02d}:00 - {end_hour:02d}:00*.\n"
-            f"*Tap the posting interval:*",
+            f"⚙️ <b>Schedule Settings - Step 3 of 3</b>\n\n"
+            f"Daily window: <b>{start_hour:02d}:00 - {end_hour:02d}:00</b>.\n"
+            f"<b>Tap the posting interval:</b>",
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
     elif data.startswith("cfg_i_"):
@@ -498,16 +499,16 @@ async def handle_schedule_config_callback(query, user, data):
         keyboard = [[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]]
         if pending_posts:
             schedule_times = schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours)
-            preview = f"\n*Preview for your {len(pending_posts)} queued posts:*\n{format_schedule_summary(schedule_times)}\n"
+            preview = f"\n<b>Preview for your {len(pending_posts)} queued posts:</b>\n{format_schedule_summary(schedule_times)}\n"
             keyboard.insert(0, [InlineKeyboardButton("✅ Schedule posts now", callback_data="schedule_current")])
 
         await query.edit_message_text(
-            f"✅ *Schedule saved!*\n\n"
-            f"*Window:* {start_hour:02d}:00 - {end_hour:02d}:00 (Kyiv)\n"
-            f"*Interval:* every {interval_hours}h\n"
+            f"✅ <b>Schedule saved!</b>\n\n"
+            f"<b>Window:</b> {start_hour:02d}:00 - {end_hour:02d}:00 (Kyiv)\n"
+            f"<b>Interval:</b> every {interval_hours}h\n"
             f"{preview}",
             reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 async def prompt_custom_date_schedule(query, user):
@@ -515,15 +516,15 @@ async def prompt_custom_date_schedule(query, user):
     Database.update_user_session(user.id, BotStates.WAITING_DATE_INPUT)
     
     await query.edit_message_text(
-        "📅 *Custom Date Scheduling*\n\n"
+        "📅 <b>Custom Date Scheduling</b>\n\n"
         "Please send your start date and time settings in this format:\n"
-        "`YYYY-MM-DD HH:MM interval_hours`\n\n"
-        "*Examples:*\n"
-        "• `2025-07-25 10:00 2` - Start July 25th at 10am, every 2 hours\n"
-        "• `2025-07-30 14:30 3` - Start July 30th at 2:30pm, every 3 hours\n"
-        "• `2025-08-01 09:00 1` - Start August 1st at 9am, every hour\n\n"
-        "*Note:* Times are in Kyiv timezone",
-        parse_mode='Markdown'
+        "<code>YYYY-MM-DD HH:MM interval_hours</code>\n\n"
+        "<b>Examples:</b>\n"
+        "• <code>2025-07-25 10:00 2</code> - Start July 25th at 10am, every 2 hours\n"
+        "• <code>2025-07-30 14:30 3</code> - Start July 30th at 2:30pm, every 3 hours\n"
+        "• <code>2025-08-01 09:00 1</code> - Start August 1st at 9am, every hour\n\n"
+        "<b>Note:</b> Times are in Kyiv timezone",
+        parse_mode='HTML'
     )
 
 async def handle_date_input(update: Update, user, text: str, session_data: dict, context=None):
@@ -550,13 +551,13 @@ async def handle_date_input(update: Update, user, text: str, session_data: dict,
     
     if start_hour < default_start or start_hour >= default_end:
         await update.message.reply_text(
-            f"❌ *Schedule window violation!*\n\n"
+            f"❌ <b>Schedule window violation!</b>\n\n"
             f"Your custom time: {start_datetime.strftime('%H:%M')}\n"
             f"Your default window: {default_start}:00 - {default_end}:00\n\n"
-            f"*Custom schedules must respect your default window.*\n"
+            f"<b>Custom schedules must respect your default window.</b>\n"
             f"Please use a time within your configured range, or use /schedule to change your defaults.\n\n"
             f"Try again:",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -674,15 +675,15 @@ async def handle_schedule_input(update: Update, user, text: str, session_data: d
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
-        f"✅ *Schedule Updated!*\n\n"
-        f"*New Settings:*\n"
+        f"✅ <b>Schedule Updated!</b>\n\n"
+        f"<b>New Settings:</b>\n"
         f"• Start: {start_hour}:00 (Kyiv time)\n"
         f"• End: {end_hour}:00 (Kyiv time)\n"
         f"• Interval: Every {interval_hours} hours\n\n"
-        f"*Preview for {len(pending_posts)} posts:*\n"
+        f"<b>Preview for {len(pending_posts)} posts:</b>\n"
         f"{format_schedule_summary(schedule_times)}",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 async def clearscheduled_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -695,10 +696,10 @@ async def clearscheduled_handler(update: Update, context: ContextTypes.DEFAULT_T
     
     if total_scheduled == 0:
         await update.message.reply_text(
-            "📅 *No Scheduled Posts*\n\n"
+            "📅 <b>No Scheduled Posts</b>\n\n"
             "You don't have any scheduled posts to clear.\n\n"
             "Use /schedule to set up automatic posting!",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -709,7 +710,7 @@ async def clearscheduled_handler(update: Update, context: ContextTypes.DEFAULT_T
             # Get channel name
             channels = Database.get_user_channels(user.id)
             channel_name = next((ch['channel_name'] for ch in channels if ch['channel_id'] == channel_id), channel_id)
-            channel_breakdown += f"• {escape_markdown(channel_name)}: {len(posts)} posts\n"
+            channel_breakdown += f"• {html.escape(channel_name)}: {len(posts)} posts\n"
     
     # Show options: clear all or select channel
     keyboard = [
@@ -720,15 +721,15 @@ async def clearscheduled_handler(update: Update, context: ContextTypes.DEFAULT_T
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-⚠️ *Clear Scheduled Posts*
+⚠️ <b>Clear Scheduled Posts</b>
 
-You have *{total_scheduled} scheduled posts* across your channels:
+You have <b>{total_scheduled} scheduled posts</b> across your channels:
 
 {channel_breakdown}
 Choose an option:
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def help_scheduled_posts_handler(query, user):
     """Display channel selection for viewing scheduled posts"""
@@ -742,13 +743,13 @@ async def help_scheduled_posts_handler(query, user):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         message = """
-📅 *Scheduled Posts*
+📅 <b>Scheduled Posts</b>
 
 ❌ No channels configured yet.
 
 Add a channel first to view your scheduled posts.
 """
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
         return
     
     keyboard = []
@@ -762,14 +763,14 @@ Add a channel first to view your scheduled posts.
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-📅 *Scheduled Posts*
+📅 <b>Scheduled Posts</b>
 
 Select a channel to view scheduled posts:
 
-*Available Channels:* {len(channels)}
+<b>Available Channels:</b> {len(channels)}
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_clearscheduled_callback(query, user, data, context=None):
     """Handle clearscheduled confirmation callbacks"""
@@ -789,10 +790,10 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         cleared_count = Database.clear_scheduled_posts(user.id)
         
         await query.edit_message_text(
-            f"✅ *Scheduled Posts Cleared*\n\n"
-            f"Successfully cleared *{cleared_count} scheduled posts* and removed all media files.\n\n"
+            f"✅ <b>Scheduled Posts Cleared</b>\n\n"
+            f"Successfully cleared <b>{cleared_count} scheduled posts</b> and removed all media files.\n\n"
             f"Your posting schedule has been reset. Use /mode1 or /mode2 to upload new content!",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     elif data == "clearscheduled_select_channel":
@@ -801,9 +802,9 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         
         if not channels:
             await query.edit_message_text(
-                "❌ *No Channels Found*\n\n"
+                "❌ <b>No Channels Found</b>\n\n"
                 "You need to add channels first using /channels command.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -813,9 +814,9 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         
         if not channels_with_posts:
             await query.edit_message_text(
-                "📅 *No Channels with Scheduled Posts*\n\n"
+                "📅 <b>No Channels with Scheduled Posts</b>\n\n"
                 "None of your channels have scheduled posts to clear.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -831,10 +832,10 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "📺 *Select Channel to Clear*\n\n"
+            "📺 <b>Select Channel to Clear</b>\n\n"
             "Choose which channel's scheduled posts to clear:",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     elif data.startswith("clearscheduled_channel_"):
@@ -844,8 +845,8 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         if not Database.user_has_channel(user.id, channel_id):
             logger.error(f"Security violation: User {user.id} attempted to clear scheduled posts for channel {channel_id} they don't own")
             await query.edit_message_text(
-                "❌ *Security Error*\n\nYou don't have access to this channel.",
-                parse_mode='Markdown'
+                "❌ <b>Security Error</b>\n\nYou don't have access to this channel.",
+                parse_mode='HTML'
             )
             return
         
@@ -870,11 +871,11 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         cleared_count = Database.clear_scheduled_posts(user.id, channel_id)
         
         await query.edit_message_text(
-            f"✅ *Channel Scheduled Posts Cleared*\n\n"
-            f"Successfully cleared *{cleared_count} scheduled posts* from channel:\n"
-            f"*{escape_markdown(channel['channel_name'])}* ({escape_markdown(channel_id)})\n\n"
+            f"✅ <b>Channel Scheduled Posts Cleared</b>\n\n"
+            f"Successfully cleared <b>{cleared_count} scheduled posts</b> from channel:\n"
+            f"<b>{html.escape(channel['channel_name'])}</b> ({html.escape(channel_id)})\n\n"
             f"Media files have been removed. Other channels' schedules remain intact.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
 
 async def calendar_view_handler(query, user):
@@ -900,10 +901,10 @@ async def show_calendar_month(query, user, year: int, month: int):
     
     # Add summary
     total_posts = sum(len(posts) for posts in posts_by_date.values())
-    calendar_text += f"\n📊 *Total posts this month:* {total_posts}\n"
+    calendar_text += f"\n📊 <b>Total posts this month:</b> {total_posts}\n"
     
     if total_posts > 0:
-        calendar_text += "\n*📅 Click on a date below to see detailed schedule:*\n"
+        calendar_text += "\n<b>📅 Click on a date below to see detailed schedule:</b>\n"
     
     # Create navigation and date selection buttons
     prev_month, next_month = get_calendar_navigation_dates(datetime(year, month, 1))
@@ -942,7 +943,7 @@ async def show_calendar_month(query, user, year: int, month: int):
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(calendar_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(calendar_text, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_calendar_callback(query, user, data):
     """Handle calendar-related callbacks"""
@@ -988,9 +989,9 @@ async def show_calendar_day(query, user, date_str: str):
             channel = post['channel_name']
             channel_counts[channel] = channel_counts.get(channel, 0) + 1
         
-        schedule_text += "\n*📊 Channels Summary:*\n"
+        schedule_text += "\n<b>📊 Channels Summary:</b>\n"
         for channel, count in channel_counts.items():
-            schedule_text += f"• {escape_markdown(channel)}: {count} posts\n"
+            schedule_text += f"• {html.escape(channel)}: {count} posts\n"
     
     # Navigation buttons
     keyboard = [
@@ -1000,7 +1001,7 @@ async def show_calendar_day(query, user, date_str: str):
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(schedule_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(schedule_text, reply_markup=reply_markup, parse_mode='HTML')
 
 async def show_calendar_week(query, user):
     """Show weekly overview of scheduled posts"""
@@ -1017,7 +1018,7 @@ async def show_calendar_week(query, user):
     posts_by_date = Database.get_posts_by_date_range(user.id, week_start, week_end)
     
     # Format week view
-    week_text = f"📅 *Week of {week_start.strftime('%B %d')} - {week_end.strftime('%B %d, %Y')}*\n\n"
+    week_text = f"📅 <b>Week of {week_start.strftime('%B %d')} - {week_end.strftime('%B %d, %Y')}</b>\n\n"
     
     total_posts = 0
     for i in range(7):
@@ -1028,21 +1029,21 @@ async def show_calendar_week(query, user):
         
         if day_posts:
             total_posts += len(day_posts)
-            week_text += f"📅 *{day_name} ({day.day})*: {len(day_posts)} posts\n"
+            week_text += f"📅 <b>{day_name} ({day.day})</b>: {len(day_posts)} posts\n"
             
             # Show first few posts
             for post in day_posts[:3]:
                 time_str = post['scheduled_time'].strftime('%H:%M')
                 icon = get_media_icon(post['media_type'])
-                week_text += f"  🕐 {time_str} {icon} → {escape_markdown(post['channel_name'][:20])}\n"
+                week_text += f"  🕐 {time_str} {icon} → {html.escape(post['channel_name'][:20])}\n"
             
             if len(day_posts) > 3:
                 week_text += f"  ... and {len(day_posts) - 3} more\n"
             week_text += "\n"
         else:
-            week_text += f"📅 *{day_name} ({day.day})*: No posts\n"
+            week_text += f"📅 <b>{day_name} ({day.day})</b>: No posts\n"
     
-    week_text += f"\n📊 *Total posts this week:* {total_posts}"
+    week_text += f"\n📊 <b>Total posts this week:</b> {total_posts}"
     
     # Navigation buttons
     keyboard = [
@@ -1052,7 +1053,7 @@ async def show_calendar_week(query, user):
     
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(week_text, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(week_text, reply_markup=reply_markup, parse_mode='HTML')
 
 # Bulk Edit Functionality
 
@@ -1065,10 +1066,10 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if not posts:
         await update.message.reply_text(
-            "❌ *No scheduled posts found!*\n\n"
+            "❌ <b>No scheduled posts found!</b>\n\n"
             "You need to have posts scheduled before you can bulk edit them.\n"
             "Upload and schedule posts using /mode1 or /mode2 first.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1077,9 +1078,9 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     
     if not channels:
         await update.message.reply_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1104,15 +1105,15 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             posts_by_mode["mode1"].append(post)  # Mode 1 typically has auto descriptions or short ones
     
     # Build info text with channel and mode breakdown
-    info_text = "*📋 Your scheduled posts:*\n\n"
+    info_text = "<b>📋 Your scheduled posts:</b>\n\n"
     
     # Channel breakdown
-    info_text += "*📺 By Channel:*\n"
+    info_text += "<b>📺 By Channel:</b>\n"
     for channel_id, channel_posts in posts_by_channel.items():
         info_text += f"• {_channel_label(channels, channel_id)}: {len(channel_posts)} posts\n"
     
     # Mode breakdown
-    info_text += "\n*📱 By Upload Mode:*\n"
+    info_text += "\n<b>📱 By Upload Mode:</b>\n"
     if posts_by_mode["mode1"]:
         info_text += f"• 📸 Bulk uploads: {len(posts_by_mode['mode1'])} posts\n"
     if posts_by_mode["mode2"]:
@@ -1138,19 +1139,19 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-🔄 *Bulk Edit - Redistribute Posts*
+🔄 <b>Bulk Edit - Redistribute Posts</b>
 
 {info_text}
 
-*⏰ What this does:*
+<b>⏰ What this does:</b>
 • Spreads posts evenly across time range
 • Maintains channel assignments
 • Preserves post content and descriptions
 
-*Choose selection method:*
+<b>Choose selection method:</b>
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_bulk_edit_callback(query, user, data):
     """Handle bulk edit callback queries"""
@@ -1207,9 +1208,9 @@ async def handle_bulk_edit_callback(query, user, data):
         
         if not posts:
             await query.edit_message_text(
-                "❌ *No scheduled posts found!*\n\n"
+                "❌ <b>No scheduled posts found!</b>\n\n"
                 "You need to have posts scheduled before you can bulk edit them.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -1234,12 +1235,12 @@ async def handle_bulk_edit_callback(query, user, data):
                 posts_by_mode["mode1"].append(post)
         
         # Build info text
-        info_text = "*📋 Your scheduled posts:*\n\n"
-        info_text += "*📺 By Channel:*\n"
+        info_text = "<b>📋 Your scheduled posts:</b>\n\n"
+        info_text += "<b>📺 By Channel:</b>\n"
         for channel_id, channel_posts in posts_by_channel.items():
             info_text += f"• {_channel_label(channels, channel_id)}: {len(channel_posts)} posts\n"
         
-        info_text += "\n*📱 By Upload Mode:*\n"
+        info_text += "\n<b>📱 By Upload Mode:</b>\n"
         if posts_by_mode["mode1"]:
             info_text += f"• 📸 Bulk uploads: {len(posts_by_mode['mode1'])} posts\n"
         if posts_by_mode["mode2"]:
@@ -1258,19 +1259,19 @@ async def handle_bulk_edit_callback(query, user, data):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         message = f"""
-🔄 *Bulk Edit - Redistribute Posts*
+🔄 <b>Bulk Edit - Redistribute Posts</b>
 
 {info_text}
 
-*⏰ What this does:*
+<b>⏰ What this does:</b>
 • Spreads posts evenly across time range
 • Maintains channel assignments
 • Preserves post content and descriptions
 
-*Choose selection method:*
+<b>Choose selection method:</b>
 """
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     """Prompt user for bulk edit time range settings"""
@@ -1280,7 +1281,7 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
             logger.error("BotStates.WAITING_BULK_EDIT_INPUT not available")
             await query.edit_message_text(
                 "❌ Configuration error. Please restart the bot.",
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
             return
         
@@ -1291,33 +1292,32 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     except Exception as e:
         logger.error(f"Error setting up bulk edit session: {e}")
         await query.edit_message_text(
-            f"❌ Error setting up bulk edit: {e}",
-            parse_mode='Markdown'
+            f"❌ Error setting up bulk edit: {html.escape(str(e))}",
+            parse_mode='HTML'
         )
         return
     
     # Get current scheduling config as default
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
     
-    # Legacy Markdown has no escapes inside bold, so the (escaped) name stays outside it
     message = f"""
-⏰ *Bulk Edit:* {escape_markdown(scope_name)}
+⏰ <b>Bulk Edit:</b> {html.escape(scope_name)}
 
-*📊 Posts to redistribute:* {len(posts)}
+<b>📊 Posts to redistribute:</b> {len(posts)}
 
-*Enter your schedule parameters:*
-`start_hour end_hour [interval] [YYYY-MM-DD]`
+<b>Enter your schedule parameters:</b>
+<code>start_hour end_hour [interval] [YYYY-MM-DD]</code>
 
-*Examples:*
-• `10 20` - 10 AM to 8 PM, auto intervals (starting tomorrow)
-• `10 20 2` - 10 AM to 8 PM, every 2 hours (starting tomorrow)
-• `10 20 2025-07-25` - 10 AM to 8 PM, auto intervals, July 25th
-• `10 20 2 2025-07-25` - 10 AM to 8 PM, every 2 hours, July 25th
-• `9 18 1` - 9 AM to 6 PM, every 1 hour (starting tomorrow)
+<b>Examples:</b>
+• <code>10 20</code> - 10 AM to 8 PM, auto intervals (starting tomorrow)
+• <code>10 20 2</code> - 10 AM to 8 PM, every 2 hours (starting tomorrow)
+• <code>10 20 2025-07-25</code> - 10 AM to 8 PM, auto intervals, July 25th
+• <code>10 20 2 2025-07-25</code> - 10 AM to 8 PM, every 2 hours, July 25th
+• <code>9 18 1</code> - 9 AM to 6 PM, every 1 hour (starting tomorrow)
 
-*Current default:* `{start_hour} {end_hour} {interval_hours}`
+<b>Current default:</b> <code>{start_hour} {end_hour} {interval_hours}</code>
 
-*⚡ How it works:*
+<b>⚡ How it works:</b>
 • Auto intervals: Posts spread evenly across time range
 • Fixed intervals: Posts every X hours within range
 • The last post of a day is before the end hour
@@ -1328,7 +1328,7 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")]]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_bulk_edit_input(update: Update, user, text: str, session_data: dict, context=None):
     """Handle bulk edit time range, interval, and date input"""
@@ -1344,13 +1344,13 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     # Enforce default schedule window constraints
     if start_hour < default_start or end_hour > default_end:
         await update.message.reply_text(
-            f"❌ *Schedule window violation!*\n\n"
+            f"❌ <b>Schedule window violation!</b>\n\n"
             f"Your request: {start_hour}:00 - {end_hour}:00\n"
             f"Your default window: {default_start}:00 - {default_end}:00\n\n"
-            f"*All schedules must respect your default window.*\n"
+            f"<b>All schedules must respect your default window.</b>\n"
             f"Please enter times within your configured range, or use /schedule to change your defaults.\n\n"
             f"Try again:",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1400,7 +1400,7 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
             logger.error("Shared scheduler unavailable in handle_bulk_edit_input - old jobs stay until restart")
     
     # Generate preview of new schedule
-    preview_text = "\n*📅 New Schedule Preview:*\n"
+    preview_text = "\n<b>📅 New Schedule Preview:</b>\n"
     for i, (post_id, new_time) in enumerate(post_schedule_updates[:5]):  # Show first 5
         time_str = new_time.strftime("%Y-%m-%d %H:%M")
         preview_text += f"• Post #{post_id}: {time_str}\n"
@@ -1413,17 +1413,17 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     interval_info = "auto intervals" if interval_hours == 0 or interval_hours is None else f"every {interval_hours} hour(s)"
     
     success_message = f"""
-✅ *Bulk Edit Complete!*
+✅ <b>Bulk Edit Complete!</b>
 
-*📊 Scope:* {escape_markdown(scope_name)}
-*⏰ Time Range:* {start_hour}:00 - {end_hour}:00 (Kyiv time)
-*⏱️ Interval:* {interval_info}
-*📅 Start Date:* {date_info.title()}
-*📝 Posts Updated:* {updated_count} of {len(posts_to_update)}
+<b>📊 Scope:</b> {html.escape(scope_name)}
+<b>⏰ Time Range:</b> {start_hour}:00 - {end_hour}:00 (Kyiv time)
+<b>⏱️ Interval:</b> {interval_info}
+<b>📅 Start Date:</b> {date_info.title()}
+<b>📝 Posts Updated:</b> {updated_count} of {len(posts_to_update)}
 
 {preview_text}
 
-*🎯 Result:* Posts are now distributed with {interval_info} across your time window, {date_info}.
+<b>🎯 Result:</b> Posts are now distributed with {interval_info} across your time window, {date_info}.
 """
     
     keyboard = [
@@ -1433,7 +1433,7 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    await update.message.reply_text(success_message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(success_message, reply_markup=reply_markup, parse_mode='HTML')
     
     # Reset user session
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -1452,10 +1452,10 @@ async def overdue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await update.message.reply_text(
-            "✅ *No Overdue Posts*\n\n"
+            "✅ <b>No Overdue Posts</b>\n\n"
             "All your scheduled posts are on time! There are no posts that have missed their scheduled time.",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1504,26 +1504,26 @@ async def overdue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for channel_id, channel_data in channels_with_overdue.items():
         channel_name = channel_data['channel_name']
         count = len(channel_data['posts'])
-        channel_summary.append(f"• *{escape_markdown(channel_name)}:* {count} posts")
+        channel_summary.append(f"• <b>{html.escape(channel_name)}:</b> {count} posts")
     
     message = f"""
-⏰ *Overdue Posts Found*
+⏰ <b>Overdue Posts Found</b>
 
-*Total overdue posts:* {total_overdue}
+<b>Total overdue posts:</b> {total_overdue}
 
-*Breakdown by channel:*
+<b>Breakdown by channel:</b>
 {chr(10).join(channel_summary)}
 
-*What would you like to do?*
+<b>What would you like to do?</b>
 
-• *Select a channel* to manage individual posts
-• *Reschedule All* to move all posts to next available slots
-• *Post All Now* to immediately post all overdue content
+• <b>Select a channel</b> to manage individual posts
+• <b>Reschedule All</b> to move all posts to next available slots
+• <b>Post All Now</b> to immediately post all overdue content
 
 Choose an option below:
 """
     
-    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_overdue_callback(query, user, data, context=None):
     """Handle overdue post management callbacks"""
@@ -1547,13 +1547,13 @@ async def handle_overdue_callback(query, user, data, context=None):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"✅ *Rescheduling Complete*\n\n"
-                f"*Posts rescheduled:* {updated_count}\n"
-                f"*Status:* All overdue posts moved to next available time slots\n"
-                f"*Queue:* Existing scheduled posts automatically shifted forward\n\n"
+                f"✅ <b>Rescheduling Complete</b>\n\n"
+                f"<b>Posts rescheduled:</b> {updated_count}\n"
+                f"<b>Status:</b> All overdue posts moved to next available time slots\n"
+                f"<b>Queue:</b> Existing scheduled posts automatically shifted forward\n\n"
                 f"Your posting schedule has been updated to accommodate the overdue content.",
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
         else:
             await query.edit_message_text("❌ Failed to reschedule posts. Please try again.")
@@ -1574,12 +1574,12 @@ async def handle_overdue_callback(query, user, data, context=None):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            f"⚠️ *Confirm Immediate Posting*\n\n"
-            f"*Posts to be posted:* {len(overdue_posts)}\n"
-            f"*Action:* All overdue posts will be posted immediately\n\n"
+            f"⚠️ <b>Confirm Immediate Posting</b>\n\n"
+            f"<b>Posts to be posted:</b> {len(overdue_posts)}\n"
+            f"<b>Action:</b> All overdue posts will be posted immediately\n\n"
             f"This action cannot be undone. Are you sure?",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     elif action == "confirm_post_all":
@@ -1610,17 +1610,17 @@ async def handle_overdue_callback(query, user, data, context=None):
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        status_message = "✅ *Immediate Posting Complete*\n\n"
+        status_message = "✅ <b>Immediate Posting Complete</b>\n\n"
         if posted_count > 0:
-            status_message += f"*Successfully processed:* {posted_count} posts\n"
+            status_message += f"<b>Successfully processed:</b> {posted_count} posts\n"
         if failed_count > 0:
-            status_message += f"*Failed to process:* {failed_count} posts\n"
+            status_message += f"<b>Failed to process:</b> {failed_count} posts\n"
         status_message += "\nAll overdue content has been processed."
         
         await query.edit_message_text(
             status_message,
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
     
     elif action.startswith("post_channel_"):
@@ -1651,12 +1651,12 @@ async def handle_overdue_callback(query, user, data, context=None):
             [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
-        status_message = "✅ *Channel Posting Complete*\n\n"
+        status_message = "✅ <b>Channel Posting Complete</b>\n\n"
         if posted_count > 0:
-            status_message += f"*Successfully processed:* {posted_count} posts\n"
+            status_message += f"<b>Successfully processed:</b> {posted_count} posts\n"
         if failed_count > 0:
-            status_message += f"*Failed:* {failed_count} posts\n"
-        await query.edit_message_text(status_message, reply_markup=reply_markup, parse_mode='Markdown')
+            status_message += f"<b>Failed:</b> {failed_count} posts\n"
+        await query.edit_message_text(status_message, reply_markup=reply_markup, parse_mode='HTML')
 
     elif action.startswith("post_") and not action == "post_all":
         # Post a specific overdue post immediately
@@ -1689,20 +1689,21 @@ async def handle_overdue_callback(query, user, data, context=None):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"✅ *Post Processed*\n\n"
-                f"*Post ID:* {post_id}\n"
-                f"*Status:* Marked as posted\n\n"
+                f"✅ <b>Post Processed</b>\n\n"
+                f"<b>Post ID:</b> {post_id}\n"
+                f"<b>Status:</b> Marked as posted\n\n"
                 f"The overdue post has been processed.",
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
         except Exception as e:
             logger.error(f"Failed to process overdue post {post_id}: {e}")
             await query.edit_message_text(
-                f"❌ *Failed to Process Post*\n\n"
-                f"*Post ID:* {post_id}\n"
-                f"*Error:* Could not process the post\n\n"
-                f"Please try again."
+                f"❌ <b>Failed to Process Post</b>\n\n"
+                f"<b>Post ID:</b> {post_id}\n"
+                f"<b>Error:</b> Could not process the post\n\n"
+                f"Please try again.",
+                parse_mode='HTML'
             )
     
     elif action.startswith("reschedule_channel_"):
@@ -1721,8 +1722,8 @@ async def handle_overdue_callback(query, user, data, context=None):
         reply_markup = InlineKeyboardMarkup(keyboard)
         if updated_count > 0:
             await query.edit_message_text(
-                f"✅ *Rescheduling Complete*\n\n*Posts rescheduled:* {updated_count}",
-                reply_markup=reply_markup, parse_mode='Markdown'
+                f"✅ <b>Rescheduling Complete</b>\n\n<b>Posts rescheduled:</b> {updated_count}",
+                reply_markup=reply_markup, parse_mode='HTML'
             )
         else:
             await query.edit_message_text("❌ Failed to reschedule posts. Please try again.")
@@ -1746,18 +1747,19 @@ async def handle_overdue_callback(query, user, data, context=None):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"✅ *Post Rescheduled*\n\n"
-                f"*Post ID:* {post_id}\n"
-                f"*Status:* Moved to next available time slot\n\n"
+                f"✅ <b>Post Rescheduled</b>\n\n"
+                f"<b>Post ID:</b> {post_id}\n"
+                f"<b>Status:</b> Moved to next available time slot\n\n"
                 f"The post will be published at its new scheduled time.",
                 reply_markup=reply_markup,
-                parse_mode='Markdown'
+                parse_mode='HTML'
             )
         else:
             await query.edit_message_text(
-                f"❌ *Failed to Reschedule*\n\n"
-                f"*Post ID:* {post_id}\n"
-                f"Could not reschedule the post. Please try again."
+                f"❌ <b>Failed to Reschedule</b>\n\n"
+                f"<b>Post ID:</b> {post_id}\n"
+                f"Could not reschedule the post. Please try again.",
+                parse_mode='HTML'
             )
     
     elif action in ("main", "refresh"):
@@ -1781,10 +1783,10 @@ async def handle_main_overdue_callback(query, user):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "✅ *No Overdue Posts*\n\n"
+            "✅ <b>No Overdue Posts</b>\n\n"
             "All your scheduled posts are on time! There are no posts that have missed their scheduled time.",
             reply_markup=reply_markup,
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -1826,26 +1828,26 @@ async def handle_main_overdue_callback(query, user):
     for channel_id, posts in channels_with_overdue.items():
         channel_name = channel_names.get(channel_id, channel_id)
         count = len(posts)
-        channel_summary.append(f"• *{escape_markdown(channel_name)}:* {count} posts")
+        channel_summary.append(f"• <b>{html.escape(channel_name)}:</b> {count} posts")
     
     message = f"""
-⏰ *Overdue Posts Found*
+⏰ <b>Overdue Posts Found</b>
 
-*Total overdue posts:* {total_overdue}
+<b>Total overdue posts:</b> {total_overdue}
 
-*Breakdown by channel:*
+<b>Breakdown by channel:</b>
 {chr(10).join(channel_summary)}
 
-*What would you like to do?*
+<b>What would you like to do?</b>
 
-• *Select a channel* to manage individual posts
-• *Reschedule All* to move all posts to next available slots
-• *Post All Now* to immediately post all overdue content
+• <b>Select a channel</b> to manage individual posts
+• <b>Reschedule All</b> to move all posts to next available slots
+• <b>Post All Now</b> to immediately post all overdue content
 
 Choose an option below:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
 # Reschedule handlers
@@ -1859,9 +1861,9 @@ async def handle_reschedule_callback(query, user):
     
     if not channels:
         await query.edit_message_text(
-            "❌ *No channels configured!*\n\n"
+            "❌ <b>No channels configured!</b>\n\n"
             "Please add a channel first using /channels command before rescheduling.",
-            parse_mode="Markdown"
+            parse_mode='HTML'
         )
         return
     
@@ -1875,11 +1877,11 @@ async def handle_reschedule_callback(query, user):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "📅 *No Pending Posts*\n\n"
+            "📅 <b>No Pending Posts</b>\n\n"
             "You dont have any pending posts to reschedule.\n\n"
             "Upload some posts first, then come back to reschedule them!",
             reply_markup=reply_markup,
-            parse_mode="Markdown"
+            parse_mode='HTML'
         )
         return
     
@@ -1893,22 +1895,22 @@ async def handle_reschedule_callback(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-🔁 *Reschedule All Posts*
+🔁 <b>Reschedule All Posts</b>
 
-*Current Status:*
-• *Pending Posts:* {len(pending_posts)}
-• *Channels:* {len(channels)}
+<b>Current Status:</b>
+• <b>Pending Posts:</b> {len(pending_posts)}
+• <b>Channels:</b> {len(channels)}
 
-*Reschedule Options:*
+<b>Reschedule Options:</b>
 
-🔁 **All Posts** - Reschedule all pending posts starting from today using default schedule (10 AM - 8 PM, 2 hour intervals)
+🔁 <b>All Posts</b> - Reschedule all pending posts starting from today using default schedule (10 AM - 8 PM, 2 hour intervals)
 
-⚙️ **Custom Hours** - Set custom start time, end time, and intervals for rescheduling
+⚙️ <b>Custom Hours</b> - Set custom start time, end time, and intervals for rescheduling
 
-*Note:* This will reschedule ALL pending posts starting from today with the new schedule. Current scheduled times will be replaced.
+<b>Note:</b> This will reschedule ALL pending posts starting from today with the new schedule. Current scheduled times will be replaced.
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode="Markdown")
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
 
@@ -1949,13 +1951,13 @@ async def handle_reschedule_action_callback(query, user, data, context):
                 reply_markup = InlineKeyboardMarkup(keyboard)
                 
                 message = f"""
-✅ *Rescheduling Complete!*
+✅ <b>Rescheduling Complete!</b>
 
-*Results:*
-• *Posts Rescheduled:* {rescheduled_count}
-• *New Schedule:* 10 AM - 8 PM (Kyiv time)
-• *Interval:* Every 2 hours
-• *Start Date:* Today or tomorrow
+<b>Results:</b>
+• <b>Posts Rescheduled:</b> {rescheduled_count}
+• <b>New Schedule:</b> 10 AM - 8 PM (Kyiv time)
+• <b>Interval:</b> Every 2 hours
+• <b>Start Date:</b> Today or tomorrow
 
 All your pending posts have been rescheduled with the new times starting from today!
 """
@@ -1966,12 +1968,12 @@ All your pending posts have been rescheduled with the new times starting from to
                 reply_markup = InlineKeyboardMarkup(keyboard)
                 
                 message = """
-❌ *No Posts to Reschedule*
+❌ <b>No Posts to Reschedule</b>
 
 No pending posts were found to reschedule.
 """
             
-            await query.edit_message_text(message, reply_markup=reply_markup, parse_mode="Markdown")
+            await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
             
         except Exception as e:
             logger.error(f"Error during reschedule: {e}")
@@ -1981,9 +1983,9 @@ No pending posts were found to reschedule.
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"❌ *Error during rescheduling:*\n\n{str(e)}",
+                f"❌ <b>Error during rescheduling:</b>\n\n{html.escape(str(e))}",
                 reply_markup=reply_markup,
-                parse_mode="Markdown"
+                parse_mode='HTML'
             )
             
     elif action == "custom":
@@ -1996,21 +1998,21 @@ No pending posts were found to reschedule.
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         message = """
-⚙️ *Custom Reschedule Settings*
+⚙️ <b>Custom Reschedule Settings</b>
 
 Please enter your custom schedule settings in this format:
 
-`start_hour end_hour interval_hours`
+<code>start_hour end_hour interval_hours</code>
 
-*Examples:*
-• `9 18 3` - 9 AM to 6 PM, every 3 hours
-• `8 22 1` - 8 AM to 10 PM, every hour  
-• `12 16 2` - 12 PM to 4 PM, every 2 hours
+<b>Examples:</b>
+• <code>9 18 3</code> - 9 AM to 6 PM, every 3 hours
+• <code>8 22 1</code> - 8 AM to 10 PM, every hour  
+• <code>12 16 2</code> - 12 PM to 4 PM, every 2 hours
 
-*Send your settings now:*
+<b>Send your settings now:</b>
 """
         
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode="Markdown")
+        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
 
@@ -2025,10 +2027,10 @@ async def handle_reschedule_settings_input(update, user, text, context):
         
         if len(parts) != 3:
             await update.message.reply_text(
-                "❌ *Invalid format!*\n\n"
-                "Please use format: `start_hour end_hour interval_hours`\n\n"
-                "*Example:* `9 18 3`",
-                parse_mode="Markdown"
+                "❌ <b>Invalid format!</b>\n\n"
+                "Please use format: <code>start_hour end_hour interval_hours</code>\n\n"
+                "<b>Example:</b> <code>9 18 3</code>",
+                parse_mode='HTML'
             )
             return
         
@@ -2090,31 +2092,31 @@ async def handle_reschedule_settings_input(update, user, text, context):
         
         if rescheduled_count > 0:
             message = f"""
-✅ *Custom Rescheduling Complete!*
+✅ <b>Custom Rescheduling Complete!</b>
 
-*Results:*
-• *Posts Rescheduled:* {rescheduled_count}
-• *New Schedule:* {start_hour}:00 - {end_hour}:00 (Kyiv time)
-• *Interval:* Every {interval_hours} hour(s)
-• *Start Date:* Today or tomorrow
+<b>Results:</b>
+• <b>Posts Rescheduled:</b> {rescheduled_count}
+• <b>New Schedule:</b> {start_hour}:00 - {end_hour}:00 (Kyiv time)
+• <b>Interval:</b> Every {interval_hours} hour(s)
+• <b>Start Date:</b> Today or tomorrow
 
 All your pending posts have been rescheduled with your custom settings!
 """
         else:
             message = """
-❌ *No Posts to Reschedule*
+❌ <b>No Posts to Reschedule</b>
 
 No pending posts were found to reschedule.
 """
         
-        await update.message.reply_text(message, reply_markup=reply_markup, parse_mode="Markdown")
+        await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
         
     except ValueError:
         await update.message.reply_text(
-            "❌ *Invalid numbers!*\n\n"
+            "❌ <b>Invalid numbers!</b>\n\n"
             "Please enter valid numbers for hours.\n\n"
-            "*Example:* `9 18 3`",
-            parse_mode="Markdown"
+            "<b>Example:</b> <code>9 18 3</code>",
+            parse_mode='HTML'
         )
     except Exception as e:
         # Clear user session
@@ -2126,9 +2128,9 @@ No pending posts were found to reschedule.
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await update.message.reply_text(
-            f"❌ *Error during rescheduling:*\n\n{str(e)}",
+            f"❌ <b>Error during rescheduling:</b>\n\n{html.escape(str(e))}",
             reply_markup=reply_markup,
-            parse_mode="Markdown"
+            parse_mode='HTML'
         )
 
 
@@ -2144,9 +2146,9 @@ async def handle_mode3_schedule(query, user):
     if not pending_posts:
         await query.answer("No posts to schedule.")
         await query.edit_message_text(
-            "❌ *No Posts to Schedule*\n\n"
+            "❌ <b>No Posts to Schedule</b>\n\n"
             "All posts may have already been scheduled.",
-            parse_mode='Markdown'
+            parse_mode='HTML'
         )
         return
     
@@ -2162,14 +2164,14 @@ async def handle_mode3_schedule(query, user):
     
     await query.answer()
     await query.edit_message_text(
-        f"📅 *Schedule {len(pending_posts)} Posts*\n\n"
+        f"📅 <b>Schedule {len(pending_posts)} Posts</b>\n\n"
         f"Choose scheduling option:\n\n"
-        f"• *Schedule All:* Use default settings\n"
-        f"• *Next Available Slot:* Start from next time slot\n"
-        f"• *Change Settings:* Adjust interval and hours\n"
-        f"• *Custom Date:* Pick a specific start date",
+        f"• <b>Schedule All:</b> Use default settings\n"
+        f"• <b>Next Available Slot:</b> Start from next time slot\n"
+        f"• <b>Change Settings:</b> Adjust interval and hours\n"
+        f"• <b>Custom Date:</b> Pick a specific start date",
         reply_markup=reply_markup,
-        parse_mode='Markdown'
+        parse_mode='HTML'
     )
 
 

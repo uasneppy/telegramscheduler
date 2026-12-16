@@ -222,7 +222,7 @@ def test_bulk_edit_heading_with_markdown_channel_name():
 
     text = query.last_text()
     assert "Bulk Edit" in text
-    assert "Cats\\*and\\_dogs" in text
+    assert "Cats*and_dogs" in text
     assert _mode(user) == BotStates.WAITING_BULK_EDIT_INPUT
 
 
