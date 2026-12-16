@@ -690,6 +690,9 @@ class PostScheduler:
                         logger.warning(f"Post {post_id}: Failed to parse caption_entities: {e}")
                         caption_entities = None
 
+                logger.info(f"Post {post_id}: caption {len(description or '')} chars, "
+                            f"entities={len(caption_entities) if caption_entities else 0}")
+
                 target_channel = channel_id
 
                 # Append the channel's caption signature (if configured).

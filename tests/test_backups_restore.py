@@ -11,6 +11,7 @@
 - Creating and restoring a backup run off the event loop.
 """
 
+from types import SimpleNamespace
 import json
 import os
 import threading
@@ -146,6 +147,8 @@ def test_restore_keeps_albums_and_caption_formatting(user):
         def __getattr__(self, name):
             async def call(*args, **kwargs):
                 self.calls.append((name, kwargs))
+                if name == 'get_chat_member':  # the owner is still a channel admin
+                    return SimpleNamespace(status='administrator', can_post_messages=True)
             return call
 
     bot = Bot()

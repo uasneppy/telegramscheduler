@@ -1,6 +1,8 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
 
+import asyncio
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
