@@ -20,6 +20,12 @@ def _parse_allowed_user_ids(raw):
                 ids.add(int(part))
             except ValueError:
                 raise ValueError(f"ALLOWED_USER_IDS contains a non-numeric entry: {part!r}")
+    if raw and not ids:
+        # Set, but to nothing usable (" , ", "   "): a typo must not open the bot to everyone
+        raise ValueError(
+            f"ALLOWED_USER_IDS is set to {raw!r} but lists no user ID. "
+            "Fix it, or remove the variable to run the bot open to everyone."
+        )
     return ids
 
 ALLOWED_USER_IDS = _parse_allowed_user_ids(os.getenv("ALLOWED_USER_IDS"))

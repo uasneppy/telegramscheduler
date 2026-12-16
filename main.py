@@ -7,6 +7,7 @@ Main entry point for the application
 import asyncio
 import logging
 import os
+import sys
 from telegram import Update, BotCommand
 from telegram.ext import (
     Application, CommandHandler, MessageHandler, filters, CallbackQueryHandler,
@@ -25,6 +26,7 @@ from bot.handlers import (
     edit_captions_handler, editposts_handler, status_handler
 )
 from bot.database import init_database
+from bot.instance_lock import InstanceLockError, acquire_instance_lock
 from bot.scheduler import PostScheduler
 from bot.update_processor import PerUserUpdateProcessor
 from bot.web.command import web_command
@@ -42,6 +44,9 @@ logging.basicConfig(
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
 logger = logging.getLogger(__name__)
+
+# The data folder's single-instance lock, kept for the life of the process
+_instance_lock = None
 
 async def auth_gate(update, context):
     """Reject updates from users outside ALLOWED_USER_IDS before any handler runs.
@@ -106,8 +111,11 @@ async def post_init(application):
     except Exception as e:
         logger.warning(f"Could not register command menu: {e}")
 
-async def post_shutdown(application):
-    """Shut the web board and the scheduler down cleanly when the application stops"""
+async def _stop_services(application):
+    """Stop the web board, then the scheduler; runs once, whichever hook gets here first."""
+    if application.bot_data.get('services_stopped'):
+        return
+    application.bot_data['services_stopped'] = True
     runner = application.bot_data.get('web_runner')
     if runner is not None:
         # A runner exists only if post_init imported the web server module.
@@ -115,7 +123,23 @@ async def post_shutdown(application):
         await stop_web(runner)
     scheduler = application.bot_data.get('scheduler')
     if scheduler:
-        scheduler.stop()
+        if hasattr(scheduler, 'stop_gracefully'):
+            # Posts waiting to be sent go back to 'pending'; an upload under way gets
+            # a few seconds to finish while the bot's HTTP client is still open
+            await scheduler.stop_gracefully()
+        else:
+            scheduler.stop()
+
+
+async def post_stop(application):
+    """Runs after the application stopped, before python-telegram-bot closes its HTTP client."""
+    await _stop_services(application)
+
+
+async def post_shutdown(application):
+    """Shut the web board and the scheduler down cleanly when the application stops"""
+    # Normally already done in post_stop; this covers a shutdown that skipped it
+    await _stop_services(application)
 
 async def error_handler(update, context):
     """Log unexpected errors and optionally forward them to the admin chat."""
@@ -134,7 +158,16 @@ async def error_handler(update, context):
 
 def main():
     """Main function to run the bot"""
-    
+    global _instance_lock
+
+    # One bot process per data folder: a second one would fail the first one's
+    # in-flight posts and send everything twice. Held until the process exits.
+    try:
+        _instance_lock = acquire_instance_lock(config.DATA_DIR)
+    except InstanceLockError as e:
+        logger.error(str(e))
+        sys.exit(1)
+
     # Create uploads directory if it doesn't exist
     os.makedirs(UPLOADS_DIR, exist_ok=True)
     
@@ -163,6 +196,7 @@ def main():
     
     # Set up lifecycle callbacks
     application.post_init = post_init
+    application.post_stop = post_stop
     application.post_shutdown = post_shutdown
 
     # SECURITY: user allowlist gate runs before every other handler
