@@ -458,6 +458,28 @@ def test_startup_fails_posts_left_in_sending_and_tells_the_user(sleeps):
     assert bot.attempts == 0
 
 
+# --- 11. the latest scheduled time compares instants, not strings -------------------------------
+
+def test_latest_scheduled_time_inside_the_autumn_dst_hour():
+    user = FakeUser()
+    Database.add_user_channel(user.id, CH, "One")
+    # 2027-10-31: Kyiv falls back 04:00 EEST -> 03:00 EET, so 03:15+02:00 is after 03:30+03:00
+    earlier = datetime.fromisoformat("2027-10-31T03:30:00+03:00")
+    later = datetime.fromisoformat("2027-10-31T03:15:00+02:00")
+    assert later > earlier
+    for when in (earlier, later):
+        pid = Database.add_post(user.id, _file(f"d{when.minute}.jpg"), mode=1, channel_id=CH)
+        conn = Database.get_connection()
+        conn.execute("UPDATE posts SET scheduled_time = ? WHERE id = ?", (when.isoformat(), pid))
+        conn.commit()
+        conn.close()
+
+    latest = Database.get_latest_scheduled_time(user.id, CH)
+
+    assert latest == later
+    assert latest.utcoffset() == timedelta(hours=2)
+
+
 # --- 13. the unreachable recur_* setup chain is gone --------------------------------------------
 
 def test_no_unreachable_recur_setup_chain():

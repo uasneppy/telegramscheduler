@@ -2920,17 +2920,19 @@ class Database:
         
         where_clause = " AND ".join(conditions)
         
+        # Compared as instants in Python: MAX() over the stored strings misorders
+        # times whose UTC offsets differ (inside the autumn DST hour, 03:30+03:00
+        # sorts after the later 03:15+02:00)
         cursor.execute(f'''
-            SELECT MAX(scheduled_time) FROM posts 
+            SELECT scheduled_time FROM posts 
             WHERE {where_clause}
         ''', params)
         
-        result = cursor.fetchone()[0]
+        times = [parse_dt(row[0]) for row in cursor.fetchall()]
         conn.close()
         
-        if result:
-            return datetime.fromisoformat(result)
-        return None
+        times = [t for t in times if t is not None]
+        return max(times) if times else None
 
     @staticmethod
     def bulk_update_post_schedules(post_schedules: List[tuple]) -> int:
