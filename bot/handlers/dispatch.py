@@ -60,7 +60,9 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
 
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
-    if data == "schedule_current":
+    if data in ("schedule_current", "schedule_select_channel"):
+        # schedule_select_channel: button on older "Schedule Updated" messages.
+        # Posts already carry their channel, so it confirms like schedule_current.
         await execute_scheduling(query, user, context)
     elif data == "schedule_next_slot":
         await execute_next_slot_scheduling(query, user, context)

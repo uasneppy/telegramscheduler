@@ -506,46 +506,7 @@ async def handle_channel_selection(query, user, data, context=None):
             await query.edit_message_text(f"✅ Channel {channel_id} removed successfully!")
         else:
             await query.edit_message_text(f"❌ Failed to remove channel {channel_id}.")
-            
 
-            
-    # Remove obsolete schedule_to_ handling - posts already have channels assigned
-
-async def prompt_channel_selection(update, user_id: int, pending_posts: list):
-    """Show channel selection for scheduling"""
-    channels = Database.get_user_channels(user_id)
-    
-    if not channels:
-        await update.reply_text(
-            "❌ *No channels configured!*\n\n"
-            "Please add a channel first using /channels command.",
-            parse_mode='Markdown'
-        )
-        return None
-        
-    if len(channels) == 1:
-        # Auto-select the only channel
-        return channels[0]['channel_id']
-        
-    # Show channel selection
-    keyboard = []
-    for channel in channels:
-        keyboard.append([InlineKeyboardButton(
-            f"📺 {channel['channel_name']}", 
-            callback_data=f"schedule_to_{channel['channel_id']}"
-        )])
-    
-    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")])
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    message = f"""
-📺 *Select Channel for Posting*
-
-Choose which channel to post your {len(pending_posts)} photos:
-"""
-    
-    await update.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
-    return "selecting"  # Indicates user needs to select
 
 async def channels_handler_inline(query, user):
     """Handle inline channels management"""

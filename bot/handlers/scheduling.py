@@ -690,19 +690,11 @@ async def handle_schedule_input(update: Update, user, text: str, session_data: d
     # Calculate and show preview
     schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts))
     
-    # Check channels for confirmation
-    channels = Database.get_user_channels(user.id)
-    
-    if len(channels) > 1:
-        keyboard = [
-            [InlineKeyboardButton("📺 Select Channel & Confirm", callback_data="schedule_select_channel")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
-        ]
-    else:
-        keyboard = [
-            [InlineKeyboardButton("✅ Confirm Schedule", callback_data="schedule_current")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
-        ]
+    # Posts already carry their channel, so one confirm button fits any number of channels
+    keyboard = [
+        [InlineKeyboardButton("✅ Confirm Schedule", callback_data="schedule_current")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
+    ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
