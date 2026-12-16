@@ -2668,7 +2668,15 @@ class Database:
 
     @staticmethod
     def get_posts_by_date_range(user_id: int, start_date: datetime, end_date: datetime) -> Dict[str, List[Dict]]:
-        """Get scheduled posts grouped by date for calendar view"""
+        """Get scheduled posts grouped by their Kyiv calendar date for the calendar view.
+
+        start_date/end_date are inclusive calendar days. SQLite's DATE() would
+        convert offset-bearing ISO strings to UTC and move night posts to the
+        previous day, so the day is decided in Python from the Kyiv time; the
+        SQL only pre-filters on the stored date text, padded by a day.
+        """
+        first_day = start_date.date()
+        last_day = end_date.date()
         conn = Database.get_connection()
         cursor = conn.cursor()
         
@@ -2678,13 +2686,18 @@ class Database:
             FROM posts p
             LEFT JOIN user_channels uc ON p.channel_id = uc.channel_id AND p.user_id = uc.user_id
             WHERE p.user_id = ? AND p.status = 'pending' AND p.scheduled_time IS NOT NULL
-            AND DATE(p.scheduled_time) BETWEEN DATE(?) AND DATE(?)
-            ORDER BY p.scheduled_time ASC
-        ''', (user_id, start_date.isoformat(), end_date.isoformat()))
+            AND substr(p.scheduled_time, 1, 10) BETWEEN ? AND ?
+        ''', (user_id, (first_day - timedelta(days=1)).isoformat(), (last_day + timedelta(days=1)).isoformat()))
         
-        posts_by_date = {}
+        rows = []
         for row in cursor.fetchall():
-            scheduled_time = datetime.fromisoformat(row[1])
+            scheduled_time = parse_dt(row[1])
+            if scheduled_time is not None and first_day <= scheduled_time.date() <= last_day:
+                rows.append((scheduled_time, row))
+        rows.sort(key=lambda item: item[0])
+
+        posts_by_date = {}
+        for scheduled_time, row in rows:
             date_key = scheduled_time.strftime('%Y-%m-%d')
             
             if date_key not in posts_by_date:
