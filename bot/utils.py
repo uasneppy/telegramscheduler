@@ -680,36 +680,31 @@ def get_media_icon(media_type: str) -> str:
     return icons.get(media_type, '📎')
 
 def generate_mini_calendar(year: int, month: int, posts_by_date: Dict[str, List[Dict]]) -> str:
-    """Generate a mini-calendar view with scheduled posts indicators (HTML)"""
+    """Month grid (HTML) with every day number; a day with posts gets a dot ("12•").
+
+    Each column is four characters wide so busy and free days line up under
+    their weekday.
+    """
     cal = calendar.monthcalendar(year, month)
     month_name = calendar.month_name[month]
-    
-    # Calendar header
+
     calendar_str = f"📅 <b>{month_name} {year}</b>\n\n"
     calendar_str += "<pre>"
-    calendar_str += "Mo Tu We Th Fr Sa Su\n"
-    
-    # Calendar grid
+    calendar_str += "Mo  Tu  We  Th  Fr  Sa  Su\n"
+
     for week in cal:
-        week_str = ""
+        cells = []
         for day in week:
             if day == 0:
-                week_str += "   "
+                cells.append("    ")
             else:
-                date_key = f"{year:04d}-{month:02d}-{day:02d}"
-                if date_key in posts_by_date:
-                    count = len(posts_by_date[date_key])
-                    if count > 9:
-                        week_str += "9+ "
-                    else:
-                        week_str += f"{count}● "
-                else:
-                    week_str += f"{day:2d} "
-        calendar_str += week_str + "\n"
-    
+                busy = f"{year:04d}-{month:02d}-{day:02d}" in posts_by_date
+                cells.append(f"{day:2d}{'•' if busy else ' '} ")
+        calendar_str += "".join(cells).rstrip() + "\n"
+
     calendar_str += "</pre>\n"
-    calendar_str += "\n<b>Legend:</b> Number = posts scheduled that day • ● = indicator\n"
-    
+    calendar_str += "\n<b>Legend:</b> • = posts scheduled that day\n"
+
     return calendar_str
 
 def escape_markdown(text: str) -> str:

@@ -1,18 +1,20 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import asyncio
 import html
+import random
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from ..database import Database
+from ..database import Database, parse_dt
 from ..utils import (
     calculate_custom_date_schedule, calculate_evenly_distributed_schedule,
     calculate_next_slot_times, format_daily_schedule, format_schedule_summary,
     generate_mini_calendar, get_calendar_navigation_dates, get_current_kyiv_time, get_kyiv_timezone,
     get_media_icon, parse_bulk_edit_input, parse_date_input, parse_schedule_input,
-    TOO_FAR_AHEAD_MESSAGE, is_too_far_ahead,
+    TOO_FAR_AHEAD_MESSAGE, is_too_far_ahead, validate_schedule_params,
 )
 from ..states import BotStates
 from .common import logger
@@ -61,7 +63,63 @@ async def store_and_arm_posts(context, post_ids, schedule_times):
             logger.warning(f"Scheduler registration failed: {e} - times stored, monitor will arm the jobs")
     else:
         logger.error("Shared scheduler unavailable - times stored, relying on the overdue monitor")
-    return Database.set_scheduled_times(list(times.items()))
+    return await asyncio.to_thread(Database.set_scheduled_times, list(times.items()))
+
+def plan_reschedule_all(user_id, start_hour, end_hour, interval_hours, channel_id=None):
+    """New times for the user's pending posts, recurring ones left out: [(post_id, time)].
+
+    Runs in a worker thread with its own connection. Posts keep their current
+    order (scheduled ones by time, then the queue by upload); at each slot every
+    channel gets its next post, so channels post side by side.
+    """
+    sql = ("SELECT id, channel_id, scheduled_time FROM posts "
+           "WHERE user_id = ? AND status = 'pending' AND COALESCE(is_recurring, 0) = 0")
+    params = [user_id]
+    if channel_id:
+        sql += " AND channel_id = ?"
+        params.append(channel_id)
+    conn = Database.get_connection()
+    try:
+        rows = conn.execute(sql + " ORDER BY created_at ASC, id ASC", params).fetchall()
+    finally:
+        conn.close()
+
+    def order(row):
+        when = parse_dt(row[2]) if row[2] else None
+        return (0, when.timestamp()) if when else (1, 0)
+
+    by_channel = {}
+    for post_id, post_channel, _ in sorted(rows, key=order):  # sorted() keeps upload order on ties
+        by_channel.setdefault(post_channel, []).append(post_id)
+    if not by_channel:
+        return []
+
+    slots = calculate_next_slot_times(start_hour, end_hour, interval_hours,
+                                      max(len(ids) for ids in by_channel.values()))
+    plan = [(post_id, slots[i]) for ids in by_channel.values() for i, post_id in enumerate(ids)]
+    return sorted(plan, key=lambda item: item[1])
+
+
+async def reschedule_all_posts(context, user_id, settings=None, channel_id=None):
+    """Move the user's pending non-recurring posts onto a fresh grid from now.
+
+    settings is (start_hour, end_hour, interval_hours); the user's own schedule
+    settings when None. Database work runs off the event loop. Returns the
+    number of posts moved.
+    """
+    if settings is None:
+        settings = await asyncio.to_thread(Database.get_scheduling_config, user_id)
+    plan = await asyncio.to_thread(plan_reschedule_all, user_id, *settings, channel_id)
+    if not plan:
+        return 0
+    post_ids = [post_id for post_id, _ in plan]
+    times = [when for _, when in plan]
+    return len(await store_and_arm_posts(context, post_ids, times))
+
+
+def _every(interval_hours):
+    return "Every hour" if interval_hours == 1 else f"Every {interval_hours} hours"
+
 
 def _posts_by_channel(posts):
     """{channel_id: [post, ...]} in the order the posts come."""
@@ -88,6 +146,38 @@ def _channel_label(channels, channel_id):
     channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
     return html.escape(channel['channel_name'] if channel else f"Unknown ({channel_id})")
 
+def plan_scheduled_shuffle(user_id):
+    """Randomly permuted times for the user's upcoming posts: [(post_id, new_time)].
+
+    Times are permuted within each channel, so every channel keeps its slots.
+    Recurring and overdue posts are left out. Runs in a worker thread.
+    """
+    conn = Database.get_connection()
+    try:
+        rows = conn.execute(
+            "SELECT id, channel_id, scheduled_time FROM posts "
+            "WHERE user_id = ? AND status = 'pending' AND scheduled_time IS NOT NULL "
+            "AND COALESCE(is_recurring, 0) = 0", (user_id,)).fetchall()
+    finally:
+        conn.close()
+
+    now = get_current_kyiv_time()
+    by_channel = {}
+    for post_id, channel_id, stored in rows:
+        when = parse_dt(stored)
+        if when is not None and when > now:
+            by_channel.setdefault(channel_id, []).append((post_id, when))
+
+    plan = []
+    for posts in by_channel.values():
+        if len(posts) < 2:
+            continue
+        times = [when for _, when in posts]
+        random.shuffle(times)
+        plan.extend((post_id, when) for (post_id, _), when in zip(posts, times))
+    return plan
+
+
 async def execute_scheduled_shuffle(query, user, context):
     """Randomly swap times among the user's already-scheduled future posts."""
     scheduler = get_shared_scheduler(context)
@@ -95,14 +185,12 @@ async def execute_scheduled_shuffle(query, user, context):
         await query.answer("⚠️ Scheduler unavailable, try again later", show_alert=True)
         return
 
-    reassigned = Database.shuffle_scheduled_posts(user.id)
+    plan = await asyncio.to_thread(plan_scheduled_shuffle, user.id)
+    reassigned = await store_and_arm_posts(context, [p for p, _ in plan], [t for _, t in plan])
     if not reassigned:
         await query.answer("Nothing to shuffle - need at least 2 upcoming posts in a channel",
                            show_alert=True)
         return
-
-    for post_id, new_time in reassigned:
-        scheduler._schedule_single_post(post_id, new_time)
 
     await query.answer(f"🔀 Shuffled {len(reassigned)} scheduled posts!")
     # Refresh the menu so the "Next post" summary reflects the new order
@@ -1422,6 +1510,103 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     # Reset user session
     Database.update_user_session(user.id, BotStates.IDLE)
 
+SKIP_OVERDUE_HOURS = 24
+
+
+def _old_overdue_posts(overdue_posts, hours=SKIP_OVERDUE_HOURS):
+    """Non-recurring overdue posts whose time is more than `hours` ago."""
+    cutoff = get_current_kyiv_time() - timedelta(hours=hours)
+    return [post for post in overdue_posts
+            if not post.get('is_recurring') and post['scheduled_time'] is not None
+            and post['scheduled_time'] < cutoff]
+
+
+def build_overdue_summary(user, overdue_posts):
+    """Overdue screen (HTML text, keyboard) shared by /overdue and the menu button."""
+    channels_with_overdue = {}
+    for post in overdue_posts:
+        channels_with_overdue.setdefault(post['channel_id'], []).append(post)
+
+    channel_names = {channel['channel_id']: channel['channel_name']
+                     for channel in Database.get_user_channels(user.id)}
+
+    keyboard = []
+    for channel_id, posts in channels_with_overdue.items():
+        keyboard.append([
+            InlineKeyboardButton(
+                f"📺 {channel_names.get(channel_id, channel_id)} ({len(posts)} overdue)",
+                callback_data=f"overdue_channel_{channel_id}"
+            )
+        ])
+
+    old_posts = _old_overdue_posts(overdue_posts)
+    skip_line = ""
+    if old_posts:
+        keyboard.append([InlineKeyboardButton(
+            f"⏭ Skip posts older than {SKIP_OVERDUE_HOURS} h ({len(old_posts)})",
+            callback_data=f"overdue_skip_older_{SKIP_OVERDUE_HOURS}")])
+        skip_line = (f"• <b>Skip posts older than {SKIP_OVERDUE_HOURS} h</b> to put them back in the queue "
+                     f"instead of sending them late\n")
+
+    keyboard.extend([
+        [InlineKeyboardButton("🔄 Reschedule All", callback_data="overdue_reschedule_all")],
+        [InlineKeyboardButton("📬 Post All Now", callback_data="overdue_post_all")],
+        [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
+    ])
+
+    channel_summary = [
+        f"• <b>{html.escape(channel_names.get(channel_id, channel_id))}:</b> {len(posts)} posts"
+        for channel_id, posts in channels_with_overdue.items()
+    ]
+
+    message = f"""
+⏰ <b>Overdue Posts Found</b>
+
+<b>Total overdue posts:</b> {len(overdue_posts)}
+
+<b>Breakdown by channel:</b>
+{chr(10).join(channel_summary)}
+
+<b>What would you like to do?</b>
+
+• <b>Select a channel</b> to manage individual posts
+• <b>Reschedule All</b> to move all posts to next available slots
+• <b>Post All Now</b> to immediately post all overdue content
+{skip_line}
+Choose an option below:
+"""
+    return message, InlineKeyboardMarkup(keyboard)
+
+
+def unschedule_old_overdue_posts(user_id, post_ids, hours=SKIP_OVERDUE_HOURS):
+    """Put the listed posts back in the queue if they are still overdue by more than `hours`.
+
+    Runs in a worker thread with its own connection. Recurring posts and posts
+    moved, sent or deleted meanwhile are left alone. Returns the ids unscheduled.
+    """
+    if not post_ids:
+        return []
+    cutoff = (get_current_kyiv_time() - timedelta(hours=hours)).isoformat()
+    conn = Database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('BEGIN IMMEDIATE')
+        done = []
+        for post_id in post_ids:
+            cursor.execute(
+                "UPDATE posts SET scheduled_time = NULL "
+                "WHERE id = ? AND user_id = ? AND status = 'pending' AND COALESCE(is_recurring, 0) = 0 "
+                "AND scheduled_time IS NOT NULL "
+                "AND CAST(strftime('%s', scheduled_time) AS INTEGER) < CAST(strftime('%s', ?) AS INTEGER)",
+                (post_id, user_id, cutoff))
+            if cursor.rowcount:
+                done.append(post_id)
+        conn.commit()
+        return done
+    finally:
+        conn.close()
+
+
 async def overdue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /overdue command - show and manage overdue posts"""
     user = update.effective_user
@@ -1443,77 +1628,17 @@ async def overdue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     
-    # Group overdue posts by channel
-    channels_with_overdue = {}
-    for post in overdue_posts:
-        channel_id = post['channel_id']
-        if channel_id not in channels_with_overdue:
-            channels_with_overdue[channel_id] = {
-                'posts': [],
-                'channel_name': channel_id  # Will be updated below
-            }
-        channels_with_overdue[channel_id]['posts'].append(post)
-    
-    # Get channel names
-    user_channels = Database.get_user_channels(user.id)
-    channel_names = {channel['channel_id']: channel['channel_name'] for channel in user_channels}
-    
-    for channel_id in channels_with_overdue:
-        if channel_id in channel_names:
-            channels_with_overdue[channel_id]['channel_name'] = channel_names[channel_id]
-    
-    # Create inline keyboard for channel selection
-    keyboard = []
-    
-    for channel_id, channel_data in channels_with_overdue.items():
-        channel_name = channel_data['channel_name']
-        post_count = len(channel_data['posts'])
-        keyboard.append([
-            InlineKeyboardButton(
-                f"📺 {channel_name} ({post_count} overdue)",
-                callback_data=f"overdue_channel_{channel_id}"
-            )
-        ])
-    
-    keyboard.extend([
-        [InlineKeyboardButton("🔄 Reschedule All", callback_data="overdue_reschedule_all")],
-        [InlineKeyboardButton("📬 Post All Now", callback_data="overdue_post_all")],
-        [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
-    ])
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    total_overdue = len(overdue_posts)
-    channel_summary = []
-    for channel_id, channel_data in channels_with_overdue.items():
-        channel_name = channel_data['channel_name']
-        count = len(channel_data['posts'])
-        channel_summary.append(f"• <b>{html.escape(channel_name)}:</b> {count} posts")
-    
-    message = f"""
-⏰ <b>Overdue Posts Found</b>
-
-<b>Total overdue posts:</b> {total_overdue}
-
-<b>Breakdown by channel:</b>
-{chr(10).join(channel_summary)}
-
-<b>What would you like to do?</b>
-
-• <b>Select a channel</b> to manage individual posts
-• <b>Reschedule All</b> to move all posts to next available slots
-• <b>Post All Now</b> to immediately post all overdue content
-
-Choose an option below:
-"""
-    
+    message, reply_markup = build_overdue_summary(user, overdue_posts)
     await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 async def handle_overdue_callback(query, user, data, context=None):
     """Handle overdue post management callbacks"""
     action = data.replace("overdue_", "")
     
-    if action == "reschedule_all":
+    if action.startswith("skip_older_"):
+        await skip_old_overdue_posts(query, user, action, context)
+
+    elif action == "reschedule_all":
         # Reschedule all overdue posts
         overdue_posts = Database.get_overdue_posts(user.id)
         if not overdue_posts:
@@ -1755,6 +1880,46 @@ async def handle_overdue_callback(query, user, data, context=None):
         channel_id = action.replace("channel_", "")
         await show_channel_overdue_posts(query, user, channel_id)
 
+async def skip_old_overdue_posts(query, user, action, context=None):
+    """Put the user's posts overdue for more than N hours back in the queue."""
+    try:
+        hours = int(action.replace("skip_older_", ""))
+    except ValueError:
+        await query.edit_message_text("❌ Invalid action. Please try again.")
+        return
+
+    overdue_posts = await asyncio.to_thread(Database.get_overdue_posts, user.id)
+    candidates = [post['id'] for post in _old_overdue_posts(overdue_posts, hours)]
+    skipped = await asyncio.to_thread(unschedule_old_overdue_posts, user.id, candidates, hours)
+
+    scheduler = get_shared_scheduler(context)
+    if scheduler:
+        for post_id in skipped:
+            try:
+                await scheduler.cancel_post_job(post_id)
+            except Exception as e:
+                # The job sends nothing for a post that has no time any more
+                logger.warning(f"Could not cancel job of skipped post {post_id}: {e}")
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Refresh Overdue", callback_data="overdue_refresh")],
+        [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
+    ])
+    if not skipped:
+        await query.edit_message_text(
+            f"✅ No posts are overdue by more than {hours} hours.", reply_markup=keyboard)
+        return
+
+    count = f"{len(skipped)} post" + ("s" if len(skipped) != 1 else "")
+    await query.edit_message_text(
+        f"⏭ <b>Skipped {count}</b>\n\n"
+        f"Posts overdue by more than {hours} hours are back in the queue with their files. "
+        f"Schedule them again whenever you like.",
+        reply_markup=keyboard,
+        parse_mode='HTML'
+    )
+
+
 async def handle_main_overdue_callback(query, user):
     """Handle main menu overdue callback"""
     # Check for overdue posts
@@ -1774,63 +1939,7 @@ async def handle_main_overdue_callback(query, user):
         )
         return
     
-    # Show overdue posts summary with management options
-    channels_with_overdue = {}
-    for post in overdue_posts:
-        channel_id = post['channel_id']
-        if channel_id not in channels_with_overdue:
-            channels_with_overdue[channel_id] = []
-        channels_with_overdue[channel_id].append(post)
-    
-    # Get channel names
-    user_channels = Database.get_user_channels(user.id)
-    channel_names = {channel['channel_id']: channel['channel_name'] for channel in user_channels}
-    
-    # Create inline keyboard for channel selection
-    keyboard = []
-    
-    for channel_id, posts in channels_with_overdue.items():
-        channel_name = channel_names.get(channel_id, channel_id)
-        post_count = len(posts)
-        keyboard.append([
-            InlineKeyboardButton(
-                f"📺 {channel_name} ({post_count} overdue)",
-                callback_data=f"overdue_channel_{channel_id}"
-            )
-        ])
-    
-    keyboard.extend([
-        [InlineKeyboardButton("🔄 Reschedule All", callback_data="overdue_reschedule_all")],
-        [InlineKeyboardButton("📬 Post All Now", callback_data="overdue_post_all")],
-        [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
-    ])
-    
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    total_overdue = len(overdue_posts)
-    channel_summary = []
-    for channel_id, posts in channels_with_overdue.items():
-        channel_name = channel_names.get(channel_id, channel_id)
-        count = len(posts)
-        channel_summary.append(f"• <b>{html.escape(channel_name)}:</b> {count} posts")
-    
-    message = f"""
-⏰ <b>Overdue Posts Found</b>
-
-<b>Total overdue posts:</b> {total_overdue}
-
-<b>Breakdown by channel:</b>
-{chr(10).join(channel_summary)}
-
-<b>What would you like to do?</b>
-
-• <b>Select a channel</b> to manage individual posts
-• <b>Reschedule All</b> to move all posts to next available slots
-• <b>Post All Now</b> to immediately post all overdue content
-
-Choose an option below:
-"""
-    
+    message, reply_markup = build_overdue_summary(user, overdue_posts)
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
 
@@ -1869,6 +1978,8 @@ async def handle_reschedule_callback(query, user):
         )
         return
     
+    start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
+
     # Show reschedule options
     keyboard = [
         [InlineKeyboardButton("🔁 All Posts", callback_data="reschedule_all")],
@@ -1887,11 +1998,11 @@ async def handle_reschedule_callback(query, user):
 
 <b>Reschedule Options:</b>
 
-🔁 <b>All Posts</b> - Reschedule all pending posts starting from today using default schedule (10 AM - 8 PM, 2 hour intervals)
+🔁 <b>All Posts</b> - Reschedule all pending posts starting from today using your schedule ({start_hour}:00 - {end_hour}:00, {_every(interval_hours).lower()})
 
 ⚙️ <b>Custom Hours</b> - Set custom start time, end time, and intervals for rescheduling
 
-<b>Note:</b> This will reschedule ALL pending posts starting from today with the new schedule. Current scheduled times will be replaced.
+<b>Note:</b> This will reschedule ALL pending posts starting from today with the new schedule. Current scheduled times will be replaced; recurring posts keep their times.
 """
     
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
@@ -1907,26 +2018,23 @@ async def handle_reschedule_action_callback(query, user, data, context):
     if action == "all":
         # Reschedule all posts with default settings
         try:
-            scheduler = context.bot_data.get('scheduler')
+            settings = await asyncio.to_thread(Database.get_scheduling_config, user.id)
+            start_hour, end_hour, interval_hours = settings
+            valid, problem = validate_schedule_params(start_hour, end_hour, interval_hours)
+            if not valid:
+                await query.edit_message_text(
+                    f"❌ Your schedule settings can't be used: {html.escape(problem)}.\n\n"
+                    f"Use Custom Hours instead.",
+                    reply_markup=InlineKeyboardMarkup([
+                        [InlineKeyboardButton("⚙️ Custom Hours", callback_data="reschedule_custom")],
+                        [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]),
+                )
+                return
 
-            if scheduler:
-                rescheduled_count = await scheduler.reschedule_all_posts_from_today(
-                    user.id,
-                    start_hour=10,
-                    end_hour=20,
-                    interval_hours=2
-                )
-            else:
-                logger.warning("Scheduler not available in bot_data during reschedule_all action; falling back to database-only update")
-                rescheduled_count = Database.reschedule_all_posts_from_today(
-                    user.id,
-                    start_hour=10,
-                    end_hour=20,
-                    interval_hours=2
-                )
+            rescheduled_count = await reschedule_all_posts(context, user.id, settings)
 
             if rescheduled_count > 0:
-                logger.info(f"Rescheduled {rescheduled_count} posts for user {user.id} with default settings")
+                logger.info(f"Rescheduled {rescheduled_count} posts for user {user.id} with their settings")
                 
                 keyboard = [
                     [InlineKeyboardButton("📊 View Stats", callback_data="main_stats")],
@@ -1939,8 +2047,8 @@ async def handle_reschedule_action_callback(query, user, data, context):
 
 <b>Results:</b>
 • <b>Posts Rescheduled:</b> {rescheduled_count}
-• <b>New Schedule:</b> 10 AM - 8 PM (Kyiv time)
-• <b>Interval:</b> Every 2 hours
+• <b>New Schedule:</b> {start_hour}:00 - {end_hour}:00 (Kyiv time)
+• <b>Interval:</b> {_every(interval_hours)}
 • <b>Start Date:</b> Today or tomorrow
 
 All your pending posts have been rescheduled with the new times starting from today!
@@ -2047,23 +2155,8 @@ async def handle_reschedule_settings_input(update, user, text, context):
         # Clear user session
         Database.update_user_session(user.id, BotStates.IDLE, {})
         
-        scheduler = context.bot_data.get('scheduler')
-
-        if scheduler:
-            rescheduled_count = await scheduler.reschedule_all_posts_from_today(
-                user.id,
-                start_hour=start_hour,
-                end_hour=end_hour,
-                interval_hours=interval_hours
-            )
-        else:
-            logger.warning("Scheduler not available in bot_data during custom reschedule; falling back to database-only update")
-            rescheduled_count = Database.reschedule_all_posts_from_today(
-                user.id,
-                start_hour=start_hour,
-                end_hour=end_hour,
-                interval_hours=interval_hours
-            )
+        rescheduled_count = await reschedule_all_posts(
+            context, user.id, (start_hour, end_hour, interval_hours))
 
         if rescheduled_count > 0:
             logger.info(f"Rescheduled {rescheduled_count} posts for user {user.id} with custom settings {start_hour}-{end_hour}/{interval_hours}h")
