@@ -348,6 +348,35 @@ def test_cleanup_of_old_published_media_keeps_a_file_a_pending_post_uses():
     assert not os.path.exists(own)
 
 
+@pytest.mark.parametrize("other_copy_ends", ["published", "deleted and purged"])
+def test_a_kept_shared_file_is_cleaned_once_no_other_post_needs_it(other_copy_ends):
+    from bot.utils import cleanup_old_media_files
+    user = FakeUser()
+    shared, a, b = _shared_pair(user, scheduled_b=_later())
+    old = serialize_dt(get_current_kyiv_time() - timedelta(days=10))
+    conn = Database.get_connection()
+    conn.execute("UPDATE posts SET status = 'posted', posted_at = ? WHERE id = ?", (old, a))
+    conn.commit()
+    conn.close()
+
+    cleanup_old_media_files()
+    assert os.path.exists(shared)  # the pending copy still needs it
+
+    conn = Database.get_connection()
+    if other_copy_ends == "published":
+        conn.execute("UPDATE posts SET status = 'posted', posted_at = ? WHERE id = ?",
+                     (serialize_dt(get_current_kyiv_time()), b))
+    else:
+        conn.execute("UPDATE posts SET status = 'deleted' WHERE id = ?", (b,))
+    conn.commit()
+    conn.close()
+    Database.purge_deleted_posts()
+
+    cleanup_old_media_files()
+
+    assert not os.path.exists(shared)
+
+
 # --- 9. albums follow the singles' retry policy -------------------------------------------------
 
 def _album_post(scheduled=None, **cols):

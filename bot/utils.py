@@ -92,8 +92,12 @@ def cleanup_old_media_files():
 
             # Delete the file; a missing file also counts as handled
             if Database._media_path_key(file_path) in still_needed:
+                # Leave cleanup_date unset so a later run removes the file once
+                # the other post no longer needs it (purge keeps it while this
+                # row still points at it)
                 logger.info(f"Kept media file {actual_path}: another post still uses it")
-            elif os.path.exists(actual_path):
+                continue
+            if os.path.exists(actual_path):
                 os.remove(actual_path)
                 logger.info(f"Cleaned up media file: {actual_path}")
                 cleaned_count += 1
