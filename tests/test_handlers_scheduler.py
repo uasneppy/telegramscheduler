@@ -1,4 +1,4 @@
-"""The publisher: PostScheduler._post_to_channel and its jobs.
+"""The publisher (PostScheduler._post_to_channel and its jobs) and the per-user update processor.
 
 - A send whose outcome is unknown (the request may have reached Telegram) is never repeated:
   the post is marked failed with a reason that says to check the channel first.
@@ -8,23 +8,27 @@
   the post in the meantime wins.
 - Moving a post to a past time drops its old job.
 - Recurring posts keep their Kyiv wall-clock time across DST changes.
+- Updates run concurrently across users and strictly in order per user.
 """
 
 import asyncio
 import os
 import sqlite3
+import sys
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import pytz
+import telegram
 from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 
 import config
 from bot import scheduler as scheduler_module
 from bot.database import Database, serialize_dt
 from bot.scheduler import PostScheduler
+from bot.update_processor import PerUserUpdateProcessor
 from bot.utils import get_current_kyiv_time
 from handler_helpers import check_legacy_markdown
 
@@ -399,3 +403,87 @@ def test_late_recurring_post_moves_to_the_next_slot_on_its_grid(monkeypatch, sle
     asyncio.run(_publisher()._post_to_channel(post_id))
 
     assert _row(post_id)["scheduled_time"].isoformat() == "2027-05-10T13:00:00+03:00"
+
+
+# --- finding 5: per-user update processor ----------------------------------------------------
+
+
+def _update(user_id):
+    return SimpleNamespace(effective_user=SimpleNamespace(id=user_id), effective_chat=None)
+
+
+def test_updates_of_different_users_run_concurrently():
+    async def scenario():
+        processor = PerUserUpdateProcessor(8)
+        other_user_ran = asyncio.Event()
+
+        async def slow_download():
+            # Finishes only once the other user's update has run alongside it
+            await asyncio.wait_for(other_user_ran.wait(), timeout=2)
+
+        async def button_press():
+            other_user_ran.set()
+
+        await asyncio.gather(
+            processor.process_update(_update(1), slow_download()),
+            processor.process_update(_update(2), button_press()),
+        )
+        return processor
+
+    processor = asyncio.run(scenario())
+    assert processor._locks == {}
+
+
+def test_updates_of_one_user_run_in_arrival_order():
+    async def scenario():
+        processor = PerUserUpdateProcessor(8)
+        log = []
+
+        async def step(name, delay):
+            log.append(f"{name} start")
+            await asyncio.sleep(delay)
+            log.append(f"{name} end")
+
+        tasks = [
+            asyncio.create_task(processor.process_update(_update(1), step("first", 0.05))),
+            asyncio.create_task(processor.process_update(_update(1), step("second", 0))),
+            asyncio.create_task(processor.process_update(_update(1), step("third", 0))),
+        ]
+        await asyncio.gather(*tasks)
+        return processor, log
+
+    processor, log = asyncio.run(scenario())
+    assert log == ["first start", "first end", "second start", "second end", "third start", "third end"]
+    assert processor._locks == {}
+
+
+def test_lock_is_released_when_a_handler_fails():
+    async def scenario():
+        processor = PerUserUpdateProcessor(8)
+
+        async def boom():
+            raise RuntimeError("handler bug")
+
+        async def fine():
+            return None
+
+        with pytest.raises(RuntimeError):
+            await processor.process_update(_update(1), boom())
+        await asyncio.wait_for(processor.process_update(_update(1), fine()), timeout=1)
+        return processor
+
+    assert asyncio.run(scenario())._locks == {}
+
+
+@pytest.mark.skipif(
+    telegram.__version__.startswith("20.") and sys.version_info >= (3, 13),
+    reason="python-telegram-bot 20.x cannot build an Application on Python 3.13",
+)
+def test_application_accepts_the_processor():
+    from telegram.ext import Application
+
+    processor = PerUserUpdateProcessor(8)
+    # No Updater: PTB 20.8 cannot build one on Python 3.13; the processor does not need it
+    app = Application.builder().token("123:abc").updater(None).concurrent_updates(processor).build()
+
+    assert app.update_processor is processor
