@@ -515,7 +515,9 @@ def test_backup_names_are_escaped():
     Database.update_user_session(user.id, "waiting_backup_name")
     msg = run(send_text(user, "my_backup", FakeContext()))
     assert "Backup Created" in msg.texts()[-1]
-    query = run(press(user, "backup_view_my_backup", FakeContext()))
+    # Buttons carry the backup's id, not its name (names could be mis-parsed and overflow 64 bytes)
+    backup_id = Database.get_user_backups(user.id)[0]['id']
+    query = run(press(user, f"backup_open_{backup_id}", FakeContext()))
     assert "my\\_backup" in query.last_text()
 
 

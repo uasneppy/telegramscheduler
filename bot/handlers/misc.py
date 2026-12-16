@@ -836,6 +836,41 @@ async def handle_mode_all_selection(query, user, mode):
     
     await prompt_bulk_edit_settings(query, user, filtered_posts, mode_name)
 
+# --- Backups (/backup, /restore) ---------------------------------------------------------
+# Buttons name a backup by its id, never by its name: any name works, no prefix can be
+# mis-parsed, and callback data stays far below Telegram's 64-byte limit. Buttons from
+# before (which carried the name) are answered as out of date.
+
+BACKUP_OUTDATED_TEXT = "⌛ This button is out of date. Use /restore or /backup to see your backups."
+BACKUP_NOT_FOUND_TEXT = "❌ Backup not found. It may have been deleted."
+
+# restore_run_<mode>_<id>: mode -> (replace current posts, include posts with missing files)
+RESTORE_MODES = {
+    'add': (False, False),
+    'addm': (False, True),
+    'rep': (True, False),
+    'repm': (True, True),
+}
+
+
+def _backup_id_from(data: str, prefix: str):
+    """The backup id after `prefix` in callback data, or None (an old name-based button)."""
+    rest = data[len(prefix):]
+    return int(rest) if rest.isascii() and rest.isdigit() else None
+
+
+def _short_backup_name(name: str, limit: int) -> str:
+    return name if len(name) <= limit else name[:limit - 3] + "..."
+
+
+def _backup_menu_markup():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📦 Create New Backup", callback_data="backup_create")],
+        [InlineKeyboardButton("📋 View Existing Backups", callback_data="backup_list")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")]
+    ])
+
+
 async def backup_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /backup command - create backup of scheduled posts"""
     user = update.effective_user
@@ -851,19 +886,11 @@ async def backup_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     
-    # Show backup creation menu
-    keyboard = [
-        [InlineKeyboardButton("📦 Create New Backup", callback_data="backup_create")],
-        [InlineKeyboardButton("📋 View Existing Backups", callback_data="backup_list")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
     await update.message.reply_text(
         f"📦 *Backup Manager*\n\n"
         f"*Current Schedule:* {len(posts)} posts\n\n"
         f"Choose an option:",
-        reply_markup=reply_markup,
+        reply_markup=_backup_menu_markup(),
         parse_mode='Markdown'
     )
 
@@ -885,14 +912,9 @@ async def restore_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Show backup list for restoration
     keyboard = []
     for backup in backups:
-        callback_data = f"restore_select_{backup['name']}"
-        display_name = backup['name']
-        if len(display_name) > 25:
-            display_name = display_name[:22] + "..."
-        
         keyboard.append([InlineKeyboardButton(
-            f"📦 {display_name} ({backup['post_count']} posts)", 
-            callback_data=callback_data
+            f"📦 {_short_backup_name(backup['name'], 25)} ({backup['post_count']} posts)",
+            callback_data=f"restore_pick_{backup['id']}"
         )])
     
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")])
@@ -941,15 +963,10 @@ async def handle_backup_callback(query, user, data):
         
         keyboard = []
         for backup in backups:
-            created_date = backup['created_at'][:10]  # YYYY-MM-DD format
-            callback_data = f"backup_view_{backup['name']}"
-            display_name = backup['name']
-            if len(display_name) > 20:
-                display_name = display_name[:17] + "..."
-                
             keyboard.append([InlineKeyboardButton(
-                f"📦 {display_name} - {backup['post_count']} posts ({created_date})", 
-                callback_data=callback_data
+                f"📦 {_short_backup_name(backup['name'], 20)} - {backup['post_count']} posts "
+                f"({backup['created_at'][:10]})",
+                callback_data=f"backup_open_{backup['id']}"
             )])
         
         keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="backup_menu")])
@@ -964,15 +981,17 @@ async def handle_backup_callback(query, user, data):
             parse_mode='Markdown'
         )
     
-    elif data.startswith("backup_view_"):
-        backup_name = data.replace("backup_view_", "")
-        backups = Database.get_user_backups(user.id)
-        backup = next((b for b in backups if b['name'] == backup_name), None)
+    elif data.startswith("backup_open_"):
+        backup_id = _backup_id_from(data, "backup_open_")
+        if backup_id is None:
+            await query.edit_message_text(BACKUP_OUTDATED_TEXT)
+            return
+        backup = Database.get_backup(user.id, backup_id)
         
         if backup:
             keyboard = [
-                [InlineKeyboardButton("🔄 Restore This Backup", callback_data=f"restore_select_{backup_name}")],
-                [InlineKeyboardButton("🗑️ Delete Backup", callback_data=f"backup_delete_{backup_name}")],
+                [InlineKeyboardButton("🔄 Restore This Backup", callback_data=f"restore_pick_{backup_id}")],
+                [InlineKeyboardButton("🗑️ Delete Backup", callback_data=f"backup_rm_{backup_id}")],
                 [InlineKeyboardButton("🔙 Back to List", callback_data="backup_list")],
                 [InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")]
             ]
@@ -981,90 +1000,127 @@ async def handle_backup_callback(query, user, data):
             await query.edit_message_text(
                 f"📦 *Backup Details*\n\n"
                 f"*Name:* {escape_markdown(backup['name'])}\n"
-                f"*Created:* {backup['created_at'][:16]}\n"
+                f"*Created:* {backup['created_at']}\n"
                 f"*Posts:* {backup['post_count']}\n\n"
                 f"What would you like to do?",
                 reply_markup=reply_markup,
                 parse_mode='Markdown'
             )
         else:
-            await query.edit_message_text("❌ Backup not found.")
+            await query.edit_message_text(BACKUP_NOT_FOUND_TEXT)
     
-    elif data.startswith("backup_delete_"):
-        backup_name = data.replace("backup_delete_", "")
+    elif data.startswith("backup_rm_"):
+        backup_id = _backup_id_from(data, "backup_rm_")
+        backup = Database.get_backup(user.id, backup_id) if backup_id is not None else None
+        if backup is None:
+            await query.edit_message_text(BACKUP_OUTDATED_TEXT if backup_id is None else BACKUP_NOT_FOUND_TEXT)
+            return
         
         # Show confirmation
         keyboard = [
-            [InlineKeyboardButton("✅ Yes, Delete", callback_data=f"backup_confirm_delete_{backup_name}")],
-            [InlineKeyboardButton("❌ No, Cancel", callback_data=f"backup_view_{backup_name}")]
+            [InlineKeyboardButton("✅ Yes, Delete", callback_data=f"backup_rmok_{backup_id}")],
+            [InlineKeyboardButton("❌ No, Cancel", callback_data=f"backup_open_{backup_id}")]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
             f"🗑️ *Delete Backup*\n\n"
-            f"Are you sure you want to delete backup '{escape_markdown(backup_name)}'?\n\n"
+            f"Are you sure you want to delete backup '{escape_markdown(backup['name'])}'?\n\n"
             f"⚠️ *This action cannot be undone!*",
             reply_markup=reply_markup,
             parse_mode='Markdown'
         )
     
-    elif data.startswith("backup_confirm_delete_"):
-        backup_name = data.replace("backup_confirm_delete_", "")
-        success = Database.delete_backup(user.id, backup_name)
+    elif data.startswith("backup_rmok_"):
+        backup_id = _backup_id_from(data, "backup_rmok_")
+        if backup_id is None:
+            await query.edit_message_text(BACKUP_OUTDATED_TEXT)
+            return
+        backup = Database.get_backup(user.id, backup_id)
+        success = backup is not None and Database.delete_backup(user.id, backup_id=backup_id)
         
         if success:
             await query.edit_message_text(
                 f"✅ *Backup Deleted*\n\n"
-                f"Backup '{escape_markdown(backup_name)}' has been successfully deleted.",
+                f"Backup '{escape_markdown(backup['name'])}' has been successfully deleted.",
                 parse_mode='Markdown'
             )
         else:
-            await query.edit_message_text(
-                f"❌ *Error*\n\n"
-                f"Failed to delete backup '{escape_markdown(backup_name)}'.",
-                parse_mode='Markdown'
-            )
+            await query.edit_message_text(BACKUP_NOT_FOUND_TEXT)
     
     elif data == "backup_menu":
         # Return to main backup menu
         posts = Database.get_scheduled_posts_for_channel(user.id)
         
-        keyboard = [
-            [InlineKeyboardButton("📦 Create New Backup", callback_data="backup_create")],
-            [InlineKeyboardButton("📋 View Existing Backups", callback_data="backup_list")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
         await query.edit_message_text(
             f"📦 *Backup Manager*\n\n"
             f"*Current Schedule:* {len(posts)} posts\n\n"
             f"Choose an option:",
-            reply_markup=reply_markup,
+            reply_markup=_backup_menu_markup(),
             parse_mode='Markdown'
         )
 
-async def handle_restore_callback(query, user, data):
+    else:
+        # backup_view_<name>, backup_delete_<name>, ... from before buttons carried ids
+        await query.edit_message_text(BACKUP_OUTDATED_TEXT)
+
+
+def _run_restore(user_id: int, backup_id: int, replace_existing: bool, restore_missing_files: bool):
+    """Restore in a worker thread; returns (result, [(post_id, time) of restored posts to arm])."""
+    result = Database.restore_backup_detailed(
+        user_id, backup_id=backup_id,
+        replace_existing=replace_existing, restore_missing_files=restore_missing_files)
+    to_arm = []
+    for post_id in result['restored_ids']:
+        post = Database.get_post_by_id(post_id)
+        if post and post['status'] == 'pending' and post['scheduled_time']:
+            to_arm.append((post_id, post['scheduled_time']))
+    return result, to_arm
+
+
+async def _update_jobs_after_restore(context, result, to_arm):
+    """Drop the jobs of replaced posts and arm the restored ones that are still ahead."""
+    scheduler = context.application.bot_data.get('scheduler') if context and context.application else None
+    if scheduler is None:
+        return  # the scheduler's monitor arms them within minutes
+    try:
+        for post_id in result['removed_ids']:
+            await scheduler.cancel_post_job(post_id)
+        now = get_current_kyiv_time()
+        for post_id, when in to_arm:
+            if when > now:  # an overdue one is picked up by the overdue check
+                await scheduler.schedule_single_post(post_id, when)
+    except Exception as e:
+        logger.error(f"Could not update jobs after a restore: {e}")
+
+
+async def handle_restore_callback(query, user, data, context=None):
     """Handle restore-related callback queries"""
     try:
         await query.answer()
     except Exception:
         pass
     
-    if data.startswith("restore_select_"):
-        backup_name = data.replace("restore_select_", "")
+    if data.startswith("restore_pick_"):
+        backup_id = _backup_id_from(data, "restore_pick_")
+        backup = Database.get_backup(user.id, backup_id) if backup_id is not None else None
+        if backup is None:
+            await query.edit_message_text(BACKUP_OUTDATED_TEXT if backup_id is None else BACKUP_NOT_FOUND_TEXT)
+            return
         
         # Check current scheduled posts
         current_posts = Database.get_scheduled_posts_for_channel(user.id)
         
         keyboard = [
-            [InlineKeyboardButton("🔄 Add to Current Schedule", callback_data=f"restore_add_{backup_name}")],
-            [InlineKeyboardButton("🔄 Add + Include Missing Files", callback_data=f"restore_add_missing_{backup_name}")],
+            [InlineKeyboardButton("🔄 Add to Current Schedule", callback_data=f"restore_run_add_{backup_id}")],
+            [InlineKeyboardButton("🔄 Add + Include Missing Files", callback_data=f"restore_run_addm_{backup_id}")],
         ]
         
         if current_posts:
-            keyboard.insert(0, [InlineKeyboardButton("🔄 Replace Current Schedule", callback_data=f"restore_replace_{backup_name}")])
-            keyboard.insert(1, [InlineKeyboardButton("🔄 Replace + Include Missing Files", callback_data=f"restore_replace_missing_{backup_name}")])
+            keyboard.insert(0, [InlineKeyboardButton(
+                "🔄 Replace Current Schedule", callback_data=f"restore_run_rep_{backup_id}")])
+            keyboard.insert(1, [InlineKeyboardButton(
+                "🔄 Replace + Include Missing Files", callback_data=f"restore_run_repm_{backup_id}")])
         
         keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="back_to_main")])
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -1072,32 +1128,30 @@ async def handle_restore_callback(query, user, data):
         current_info = f"{len(current_posts)} posts" if current_posts else "No posts"
         
         await query.edit_message_text(
-            f"🔄 *Restore Backup:* {escape_markdown(backup_name)}\n\n"
+            f"🔄 *Restore Backup:* {escape_markdown(backup['name'])}\n\n"
             f"*Current Schedule:* {current_info}\n\n"
             f"How would you like to restore?\n\n"
-            f"• *Replace:* Delete current posts and restore backup\n"
-            f"• *Add:* Keep current posts and add backup posts\n"
+            f"• *Replace:* Delete current posts (and their media files) and restore the backup\n"
+            f"• *Add:* Keep current posts and add backup posts; posts already in your schedule are skipped\n"
             f"• *Include Missing Files:* Restore posts even if media files are missing (marked as failed)\n\n"
             f"Choose restoration mode:",
             reply_markup=reply_markup,
             parse_mode='Markdown'
         )
     
-    elif data.startswith("restore_replace_") or data.startswith("restore_add_"):
-        replace_mode = data.startswith("restore_replace_")
-        include_missing = "_missing_" in data
+    elif data.startswith("restore_run_"):
+        mode, _, rest = data[len("restore_run_"):].partition("_")
+        backup_id = _backup_id_from(rest, "")
+        if mode not in RESTORE_MODES or backup_id is None:
+            await query.edit_message_text(BACKUP_OUTDATED_TEXT)
+            return
+        replace_mode, include_missing = RESTORE_MODES[mode]
         
-        # Extract backup name by removing all possible prefixes
-        backup_name = data
-        for prefix in ["restore_replace_missing_", "restore_replace_", "restore_add_missing_", "restore_add_"]:
-            if backup_name.startswith(prefix):
-                backup_name = backup_name[len(prefix):]
-                break
+        # The database and file work runs in a worker thread, so the bot keeps answering
+        result, to_arm = await asyncio.to_thread(_run_restore, user.id, backup_id, replace_mode, include_missing)
         
-        # Perform restore
-        success, restored_count, message = Database.restore_backup(user.id, backup_name, replace_mode, include_missing)
-        
-        if success:
+        if result['ok']:
+            await _update_jobs_after_restore(context, result, to_arm)
             mode_text = "replaced" if replace_mode else "added to"
             
             keyboard = [
@@ -1109,20 +1163,26 @@ async def handle_restore_callback(query, user, data):
             
             await query.edit_message_text(
                 f"✅ *Backup Restored Successfully!*\n\n"
-                f"*Backup:* {escape_markdown(backup_name)}\n"
-                f"*Result:* {escape_markdown(message)}\n"
+                f"*Backup:* {escape_markdown(result['backup_name'])}\n"
+                f"*Result:* {escape_markdown(result['message'])}\n"
                 f"*Mode:* Posts {mode_text} your schedule\n\n"
-                f"Your posts have been restored and will be posted according to their original schedule.",
+                f"Restored posts go out at their saved times.",
                 reply_markup=reply_markup,
                 parse_mode='Markdown'
             )
+        elif result['backup_name'] is None:
+            await query.edit_message_text(BACKUP_NOT_FOUND_TEXT)
         else:
             await query.edit_message_text(
                 f"❌ *Restore Failed*\n\n"
-                f"*Error:* {escape_markdown(message)}\n\n"
-                f"Please try again or contact support if the issue persists.",
+                f"*Error:* {escape_markdown(result['message'])}\n\n"
+                f"Nothing was changed. Please try again.",
                 parse_mode='Markdown'
             )
+
+    else:
+        # restore_select_<name>, restore_add_<name>, ... from before buttons carried ids
+        await query.edit_message_text(BACKUP_OUTDATED_TEXT)
 
 async def handle_backup_name_input(update: Update, user, text: str):
     """Handle backup name input"""
@@ -1140,13 +1200,13 @@ async def handle_backup_name_input(update: Update, user, text: str):
         )
         return
     
-    # Create backup
-    success = Database.create_backup(user.id, backup_name)
+    # Create backup (in a worker thread, so the bot keeps answering)
+    saved = await asyncio.to_thread(Database.save_backup, user.id, backup_name)
     
     # Reset user session before replying, so a failed reply cannot leave the state behind
     Database.update_user_session(user.id, BotStates.IDLE)
     
-    if success:
+    if saved:
         keyboard = [
             [InlineKeyboardButton("📋 View Backups", callback_data="backup_list")],
             [InlineKeyboardButton("📦 Create Another", callback_data="backup_create")],
@@ -1157,7 +1217,7 @@ async def handle_backup_name_input(update: Update, user, text: str):
         await update.message.reply_text(
             f"✅ *Backup Created Successfully!*\n\n"
             f"*Name:* {escape_markdown(backup_name)}\n"
-            f"*Posts Backed Up:* {len(Database.get_scheduled_posts_for_channel(user.id))}\n\n"
+            f"*Posts Backed Up:* {saved['post_count']}\n\n"
             f"Your scheduled posts are now safely backed up and can be restored anytime.",
             reply_markup=reply_markup,
             parse_mode='Markdown'
@@ -1165,10 +1225,8 @@ async def handle_backup_name_input(update: Update, user, text: str):
     else:
         await update.message.reply_text(
             f"❌ *Backup Failed*\n\n"
-            f"Could not create backup '{escape_markdown(backup_name)}'. This might be due to:\n"
-            f"• Backup name already exists\n"
-            f"• Database error\n\n"
-            f"Use /backup to try again with a different name.",
+            f"Could not create backup '{escape_markdown(backup_name)}' because of a database error.\n\n"
+            f"Use /backup to try again.",
             parse_mode='Markdown'
         )
 
