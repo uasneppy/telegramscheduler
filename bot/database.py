@@ -604,6 +604,32 @@ class Database:
         return stuck
 
     @staticmethod
+    def set_scheduled_times(post_times: List[Tuple[int, datetime]]) -> List[int]:
+        """Give each listed post its time while it is still pending; returns the ids changed.
+
+        One short write transaction for the whole list (the scheduler awaits
+        nothing inside it), so other writers wait milliseconds, not seconds.
+        """
+        if not post_times:
+            return []
+        conn = Database.get_connection()
+        try:
+            cursor = conn.cursor()
+            cursor.execute('BEGIN IMMEDIATE')
+            changed = []
+            for post_id, scheduled_time in post_times:
+                cursor.execute(
+                    "UPDATE posts SET scheduled_time = ? WHERE id = ? AND status = 'pending'",
+                    (serialize_dt(scheduled_time), post_id)
+                )
+                if cursor.rowcount > 0:
+                    changed.append(post_id)
+            conn.commit()
+            return changed
+        finally:
+            conn.close()
+
+    @staticmethod
     def reschedule_recurring_post(post_id: int, next_time: datetime):
         """Set the next occurrence for a recurring post and return it to 'pending'."""
         conn = Database.get_connection()

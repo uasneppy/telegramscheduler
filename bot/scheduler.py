@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 # 1 second, which silently discards any job that fires late)
 MISFIRE_GRACE_SECONDS = 3600
 
+# A post whose time has passed by the moment its job is armed goes out this soon
+DUE_NOW_DELAY_SECONDS = 5
+
 
 def _failure_keyboard(post_id: int) -> InlineKeyboardMarkup:
     """Action buttons attached to failure notifications - the message that
@@ -253,42 +256,35 @@ class PostScheduler:
 
                 self._schedule_single_post(post['id'], scheduled_time)
     
-    async def schedule_posts(self, post_ids: list, scheduled_times: list):
-        """Schedule multiple posts with delays to prevent connection pool exhaustion"""
+    async def schedule_posts(self, post_ids: list, scheduled_times: list) -> list:
+        """Store the times of several posts, then arm their jobs. Returns the ids scheduled.
+
+        All times are written in one short transaction that never spans an await,
+        so the web board and the posts' own jobs can write meanwhile. Only posts
+        still pending get a time and a job (one deleted meanwhile is skipped). A
+        time that has passed by the moment its job is armed (it came due while the
+        batch was being scheduled) is armed to go out right away.
+        """
         logger.info(f"schedule_posts called with {len(post_ids)} posts")
-        
+
         if len(post_ids) != len(scheduled_times):
             raise ValueError("Number of posts and scheduled times must match")
-        
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        scheduled_count = 0
-        for i, (post_id, scheduled_time) in enumerate(zip(post_ids, scheduled_times)):
-            logger.info(f"Scheduling post {post_id} for {scheduled_time}")
-            self._schedule_single_post(post_id, scheduled_time)
-            
-            # Verify job was created
-            job_id = f"post_{post_id}"
-            if self.scheduler.get_job(job_id):
-                scheduled_count += 1
-                logger.info(f"Job {job_id} confirmed in scheduler")
-            else:
-                logger.warning(f"Job {job_id} NOT found in scheduler after scheduling")
-            
-            # Update the database with the scheduled time
-            cursor.execute(
-                'UPDATE posts SET scheduled_time = ? WHERE id = ?',
-                (scheduled_time.isoformat(), post_id)
-            )
-            
-            # Add a small delay between scheduling operations to prevent overwhelming the connection pool
-            if i < len(post_ids) - 1:  # Don't wait after the last one
-                await asyncio.sleep(0.1)  # 100ms delay between scheduling operations
-        
-        conn.commit()
-        conn.close()
-        logger.info(f"Scheduled {len(post_ids)} posts")
+
+        times = dict(zip(post_ids, scheduled_times))
+        stored = await asyncio.to_thread(Database.set_scheduled_times, list(times.items()))
+
+        for i, post_id in enumerate(stored):
+            scheduled_time = times[post_id]
+            if scheduled_time.tzinfo is None:
+                scheduled_time = get_kyiv_timezone().localize(scheduled_time)
+            due_by = get_current_kyiv_time() + timedelta(seconds=DUE_NOW_DELAY_SECONDS)
+            self._arm_job(post_id, max(scheduled_time, due_by))
+            if i % 50 == 49:
+                await asyncio.sleep(0)  # let other tasks run during a big batch
+
+        skipped = len(times) - len(stored)
+        logger.info(f"Scheduled {len(stored)} posts" + (f" ({skipped} no longer pending, skipped)" if skipped else ""))
+        return stored
     
     def _arm_job(self, post_id: int, scheduled_time: datetime):
         """Add (or replace) the post's job. The job carries the time it was armed
