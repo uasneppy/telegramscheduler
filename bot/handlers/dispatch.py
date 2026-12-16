@@ -1,6 +1,8 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
 
+import asyncio
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -99,7 +101,7 @@ async def _dispatch_callback(query, user, data, context):
         await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     elif data == "queue_shuffle":
         # Randomize which queued post lands in which time slot
-        count = Database.shuffle_queued_posts(user.id)
+        count = await asyncio.to_thread(Database.shuffle_queued_posts, user.id)
         if count == 0:
             await query.answer("Nothing to shuffle - the queue is empty", show_alert=True)
         else:

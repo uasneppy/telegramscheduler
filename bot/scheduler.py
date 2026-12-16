@@ -1178,10 +1178,10 @@ class PostScheduler:
             logger.info("Starting daily media cleanup...")
 
             # Clean up old media files
-            cleaned_files = cleanup_old_media_files()
+            cleaned_files = await asyncio.to_thread(cleanup_old_media_files)
 
             # Hard-delete soft-deleted posts and their media
-            purged = Database.purge_deleted_posts()
+            purged = await asyncio.to_thread(Database.purge_deleted_posts)
 
             # Clean up empty directories
             cleaned_dirs = await cleanup_empty_directories()
@@ -1374,7 +1374,7 @@ class PostScheduler:
         An unclear answer (network trouble) reports nothing.
         """
         try:
-            channels = Database.get_channels_with_pending_posts()
+            channels = await asyncio.to_thread(Database.get_channels_with_pending_posts)
         except Exception as e:
             logger.error(f"Daily channel check could not read channels: {e}")
             return
@@ -1437,7 +1437,7 @@ class PostScheduler:
     async def _send_daily_digests(self):
         """Send the daily summary to users on 'digest' notification mode."""
         try:
-            digests = Database.get_digest_data(hours=24)
+            digests = await asyncio.to_thread(Database.get_digest_data, hours=24)
             for user_id, counts in digests.items():
                 if not _user_allowed(user_id):
                     continue
@@ -1515,7 +1515,7 @@ class PostScheduler:
             logger.info("Checking for users who need post reminders...")
             
             # Get users who need reminders
-            users_to_remind = Database.get_users_for_reminders()
+            users_to_remind = await asyncio.to_thread(Database.get_users_for_reminders)
             
             for user_id, post_count in users_to_remind:
                 if not _user_allowed(user_id):
@@ -1523,7 +1523,7 @@ class PostScheduler:
                     continue
                 try:
                     # Get reminder settings for context
-                    enabled, threshold, _ = Database.get_reminder_settings(user_id)
+                    enabled, threshold, _ = await asyncio.to_thread(Database.get_reminder_settings, user_id)
                     
                     # Send reminder message
                     message = (
@@ -1542,7 +1542,7 @@ class PostScheduler:
                     )
                     
                     # Update last reminder sent
-                    Database.update_last_reminder_sent(user_id)
+                    await asyncio.to_thread(Database.update_last_reminder_sent, user_id)
                     logger.info(f"Sent reminder to user {user_id} (posts: {post_count})")
                     
                 except Exception as e:

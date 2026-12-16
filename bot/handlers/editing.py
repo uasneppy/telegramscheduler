@@ -860,7 +860,7 @@ async def handle_delete_captions_callback(query, user, data):
     if data == "delete_captions_confirm":
         # Perform the deletion
         from ..database import Database
-        deleted_count = Database.delete_all_captions(user.id)
+        deleted_count = await asyncio.to_thread(Database.delete_all_captions, user.id)
         
         if deleted_count > 0:
             message = f"""
