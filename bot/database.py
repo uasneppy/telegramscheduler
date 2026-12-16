@@ -360,6 +360,10 @@ def _migrate_datetime_formats(cursor):
     logger.info(f"Normalized {rewritten} legacy timestamp values to Kyiv ISO format")
 
 class Database:
+    # A job may still claim a post whose stored time is this close (or past) even when
+    # it was armed for another time: the post is due anyway.
+    CLAIM_DUE_TOLERANCE = timedelta(seconds=5)
+
     @staticmethod
     def get_connection():
         """Get database connection (WAL, busy timeout, enforced foreign keys)"""
@@ -523,21 +527,44 @@ class Database:
         return posts
     
     @staticmethod
-    def claim_post_for_sending(post_id: int) -> bool:
+    def claim_post_for_sending(post_id: int, scheduled_for: Optional[datetime] = None) -> bool:
         """Atomically move a post from 'pending' to 'sending'.
 
         Returns False if the post was already claimed/processed - this is what
         prevents the monitor job and a slow in-flight upload from publishing
         the same post twice.
+
+        scheduled_for is the time the firing job was armed for. A post the board
+        or a Telegram edit has moved since (to another time, or unscheduled) is
+        not claimed: its new job sends it. A post whose stored time is due anyway
+        (within CLAIM_DUE_TOLERANCE of now) is still claimed.
         """
         conn = Database.get_connection()
         cursor = conn.cursor()
 
-        cursor.execute('''
+        condition = "id = ? AND status = 'pending'"
+        params = [post_id]
+        if scheduled_for is not None:
+            cursor.execute("SELECT status, scheduled_time FROM posts WHERE id = ?", (post_id,))
+            row = cursor.fetchone()
+            stored = parse_dt(row[1]) if row and row[1] else None
+            if row is None or row[0] != 'pending' or stored is None:
+                conn.close()
+                return False
+            due_by = datetime.now(get_kyiv_timezone()) + Database.CLAIM_DUE_TOLERANCE
+            if stored != parse_dt(scheduled_for) and stored > due_by:
+                conn.close()
+                logger.info(f"Post {post_id} was moved to {stored} after its job for {scheduled_for} was armed")
+                return False
+            # Claim only the row as read: a change committed in between wins
+            condition += " AND scheduled_time = ?"
+            params.append(row[1])
+
+        cursor.execute(f'''
             UPDATE posts
             SET status = 'sending', last_retry_at = ?
-            WHERE id = ? AND status = 'pending'
-        ''', (kyiv_now_iso(), post_id))
+            WHERE {condition}
+        ''', (kyiv_now_iso(), *params))
 
         conn.commit()
         claimed = cursor.rowcount > 0
