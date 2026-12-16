@@ -89,8 +89,8 @@ async def _dispatch_callback(query, user, data, context):
             "❌ Scheduling cancelled.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]])
         )
-    elif data.startswith("cfg_s_") or data.startswith("cfg_e_") or data.startswith("cfg_i_"):
-        # Tap-based schedule configuration picker
+    elif data.startswith("cfg_"):
+        # Tap-based schedule configuration picker and random spread
         await handle_schedule_config_callback(query, user, data)
     elif data in ("upload_done", "mode3_schedule"):
         # "Schedule now" on the upload status message, and "Schedule Posts" at the end of

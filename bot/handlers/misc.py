@@ -141,16 +141,17 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
             )
             return
         
-        # Enforce default schedule window constraints
-        default_start, default_end, default_interval = Database.get_scheduling_config(user.id)
-        scheduled_hour = scheduled_dt.hour
-        
-        if scheduled_hour < default_start or scheduled_hour >= default_end:
+        # The time must follow the posting rules of the post's channel
+        post = Database.get_post_by_id(post_id)
+        rules = Database.get_slot_rules(user.id, post['channel_id'] if post else None)
+        problem = rules.explain_outside(scheduled_dt)
+        if problem:
+            days = "" if rules.weekdays == frozenset(range(7)) else f", {rules.describe_days()}"
             await update.message.reply_text(
                 f"❌ <b>Schedule window violation!</b>\n\n"
-                f"Your time: {scheduled_dt.strftime('%H:%M')}\n"
-                f"Your default window: {default_start}:00 - {default_end}:00\n\n"
-                f"<b>All schedules must respect your default window.</b>\n"
+                f"{html.escape(problem)}.\n"
+                f"Posting window: {rules.describe_window()}{days}\n\n"
+                f"<b>All schedules must respect your posting rules.</b>\n"
                 f"Please use a time within your configured range, or use /schedule to change your defaults.",
                 parse_mode='HTML'
             )
