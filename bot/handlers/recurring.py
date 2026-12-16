@@ -671,13 +671,7 @@ async def show_recurring_start_time_options(query, user, config: dict):
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
     
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "daily"
-    elif interval_hours == 48:
-        interval_text = "every 2 days"
-    elif interval_hours == 168:
-        interval_text = "weekly"
+    interval_text = _interval_label(interval_hours)
     
     end_type = config.get('end_type', 'never')
     if end_type == 'never':
@@ -730,13 +724,7 @@ async def show_recurring_start_time_options_from_message(update: Update, user, c
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
     
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "daily"
-    elif interval_hours == 48:
-        interval_text = "every 2 days"
-    elif interval_hours == 168:
-        interval_text = "weekly"
+    interval_text = _interval_label(interval_hours)
     
     end_type = config.get('end_type', 'never')
     if end_type == 'never':
