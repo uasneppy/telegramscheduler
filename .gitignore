@@ -4,6 +4,8 @@ bot_data.db
 *.sqlite3
 uploads/
 data/
+# ...but keep test fixtures
+!tests/data/
 
 # Python
 __pycache__/
