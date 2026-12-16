@@ -31,7 +31,7 @@ ITEM_KEYS = {
 }
 DETAIL_KEYS = {
     "caption_tagged", "caption_html", "media", "signature", "signature_fits", "batch_id", "mode",
-    "created_at", "can",
+    "created_at", "can", "reuse",
 }
 RAW_KEYS = {
     "id", "user_id", "file_path", "media_type", "description", "scheduled_time", "mode", "channel_id",

@@ -28,9 +28,10 @@ from . import misc
 from . import content
 from . import chanopts
 from . import channel_schedule
+from . import evergreen
 
 _modules = [common, dispatch, recurring, batches, channels, editing, scheduling, uploads, menu, misc, content, chanopts,
-            channel_schedule]
+            channel_schedule, evergreen]
 
 # Re-export everything at package level (from bot.handlers import X). Only the
 # package gets these names; the submodules import what they need themselves.

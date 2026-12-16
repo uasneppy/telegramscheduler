@@ -25,6 +25,7 @@ import os
 from datetime import datetime, timedelta
 from typing import Protocol
 
+from bot import evergreen
 from bot.database import Database, serialize_dt
 from bot.utils import delete_media_file, get_current_kyiv_time
 from bot.web.captions import entities_to_json, limit_for, parse_entities_json, tagged_to_caption
@@ -312,6 +313,19 @@ async def post_now(user_id: int, post_id: int, scheduler: SchedulerLike, now: da
     await asyncio.to_thread(_store, user_id, post_id, {"scheduled_time": when}, "pending", "post now")
     await _sync_job(post_id, scheduler.schedule_single_post, when)
     _log(user_id, "post now", post_id)
+    return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
+
+
+async def set_reuse(user_id: int, post_id: int, on, now: datetime | None = None) -> dict:
+    """Mark or unmark a post for reuse when its channel's queue runs low; returns the detail."""
+    if not isinstance(on, bool):
+        raise invalid_request("on must be true or false.")
+    row = await asyncio.to_thread(get_owned_post, user_id, post_id)
+    if row["is_recurring"]:
+        raise conflict("A recurring post repeats on its own, so it can't be marked for reuse.")
+    if await asyncio.to_thread(evergreen.set_post_reuse, user_id, post_id, on) is None:
+        raise await asyncio.to_thread(_changed, user_id, post_id, "reuse")
+    _log(user_id, "reuse on" if on else "reuse off", post_id)
     return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
 
 

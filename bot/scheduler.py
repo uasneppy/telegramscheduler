@@ -25,6 +25,7 @@ from .content import (TEXT_MEDIA_TYPE, album_item_source, file_id_rejected, loca
                       post_send_markup, text_limit)
 from .channel_options import (add_deletion, album_item_kwargs, album_kwargs, finish_deletion, get_deletion,
                               pending_deletions, postpone_deletion, publish_options, send_kwargs)
+from . import evergreen
 from .database import Database
 from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
                     cleanup_empty_directories, message_link)
@@ -249,6 +250,20 @@ def _as_chat_ref(channel_id):
     """A stored channel id as the Bot API takes it: numeric ids as int, @usernames as is."""
     text = str(channel_id)
     return int(text) if text.lstrip('-').isdigit() else text
+
+
+async def _reuse_toggle(user_id, post_id, post_data, is_recurring) -> dict:
+    """reply_markup for the "published" notice: a reuse toggle when the channel has reuse on."""
+    try:
+        marked = await asyncio.to_thread(evergreen.notice_toggle, user_id, post_id,
+                                         post_data.get('channel_id'), is_recurring)
+        if marked is not None:
+            label = evergreen.REUSE_BUTTON_ON if marked else evergreen.REUSE_BUTTON_OFF
+            button = InlineKeyboardButton(label, callback_data=f"evg_post_{post_id}")
+            return {'reply_markup': InlineKeyboardMarkup([[button]])}
+    except Exception as e:
+        logger.warning(f"Post {post_id}: could not check the reuse setting: {e}")
+    return {}
 
 
 def _user_allowed(user_id) -> bool:
@@ -972,11 +987,14 @@ class PostScheduler:
                     text += f"\n🔗 {link}"
                 for note in option_notes:
                     text += f"\n{note}"
-                extra = {}
+                rows = []
                 if messages and not is_recurring:
                     # The published post's caption can still be changed from here
-                    extra['reply_markup'] = InlineKeyboardMarkup(
-                        [[InlineKeyboardButton("✏️ Edit caption", callback_data=f"pubedit_{post_id}")]])
+                    rows.append([InlineKeyboardButton("✏️ Edit caption", callback_data=f"pubedit_{post_id}")])
+                reuse = await _reuse_toggle(user_id, post_id, post_data, is_recurring)
+                if reuse:
+                    rows.extend(reuse['reply_markup'].inline_keyboard)
+                extra = {'reply_markup': InlineKeyboardMarkup(rows)} if rows else {}
                 await self.bot.send_message(chat_id=user_id, text=text, **extra)
         except Exception as e:
             logger.warning(f"Could not notify user {user_id}: {e}")
@@ -1412,10 +1430,10 @@ class PostScheduler:
             logger.info("Starting daily media cleanup...")
 
             # Clean up old media files
-            cleaned_files = cleanup_old_media_files()
+            cleaned_files = await asyncio.to_thread(cleanup_old_media_files)
 
             # Hard-delete soft-deleted posts and their media
-            purged = Database.purge_deleted_posts()
+            purged = await asyncio.to_thread(Database.purge_deleted_posts)
 
             # Clean up empty directories
             cleaned_dirs = await cleanup_empty_directories()
@@ -1608,7 +1626,7 @@ class PostScheduler:
         An unclear answer (network trouble) reports nothing.
         """
         try:
-            channels = Database.get_channels_with_pending_posts()
+            channels = await asyncio.to_thread(Database.get_channels_with_pending_posts)
         except Exception as e:
             logger.error(f"Daily channel check could not read channels: {e}")
             return
@@ -1671,7 +1689,7 @@ class PostScheduler:
     async def _send_daily_digests(self):
         """Send the daily summary to users on 'digest' notification mode."""
         try:
-            digests = Database.get_digest_data(hours=24)
+            digests = await asyncio.to_thread(Database.get_digest_data, hours=24)
             for user_id, counts in digests.items():
                 if not _user_allowed(user_id):
                     continue
@@ -1699,13 +1717,57 @@ class PostScheduler:
         except Exception as e:
             logger.error(f"Error sending daily digests: {e}")
 
+    async def _refill_evergreen_queues(self):
+        """Put published posts marked for reuse back into channels whose queue runs low.
+
+        Runs at the start of the hourly reminder check, so a refilled channel does not
+        also get a low-queue reminder. Tells the owner what went back; never raises.
+        """
+        try:
+            channels = await asyncio.to_thread(evergreen.enabled_channels)
+        except Exception as e:
+            logger.error(f"Evergreen: could not read the channels: {e}")
+            return
+        for channel in channels:
+            user_id, channel_id = channel['user_id'], channel['channel_id']
+            if not _user_allowed(user_id):
+                continue
+            try:
+                result = await asyncio.to_thread(evergreen.refill_queue, user_id, channel_id)
+            except Exception as e:
+                logger.error(f"Evergreen: refill failed for channel {channel_id}: {e}")
+                continue
+            post_ids = result['post_ids']
+            if not post_ids:
+                continue
+            count = len(post_ids)
+            posts_word = "older post" if count == 1 else "older posts"
+            left = result['upcoming']
+            text = (
+                f"♻️ <b>Queue refilled: {html.escape(str(result['channel_name']))}</b>\n\n"
+                f"Only {left} {'post was' if left == 1 else 'posts were'} left to go, so I put "
+                f"{count} {posts_word} back in the queue: "
+                f"{', '.join(f'#{post_id}' for post_id in post_ids)}.\n"
+                f"They wait in the queue until you schedule them."
+            )
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📅 Schedule now", callback_data="upload_done")],
+                [InlineKeyboardButton("♻️ Reuse settings", callback_data=f"evg_ch_{channel_id}")],
+            ])
+            try:
+                await self.bot.send_message(chat_id=user_id, text=text, parse_mode='HTML',
+                                            reply_markup=keyboard)
+            except Exception as e:
+                logger.warning(f"Evergreen: could not tell user {user_id}: {e}")
+
     async def _check_and_send_reminders(self):
         """Check for users with low post counts and send reminders"""
+        await self._refill_evergreen_queues()
         try:
             logger.info("Checking for users who need post reminders...")
             
             # Get users who need reminders
-            users_to_remind = Database.get_users_for_reminders()
+            users_to_remind = await asyncio.to_thread(Database.get_users_for_reminders)
             
             for user_id, post_count in users_to_remind:
                 if not _user_allowed(user_id):
@@ -1713,7 +1775,7 @@ class PostScheduler:
                     continue
                 try:
                     # Get reminder settings for context
-                    enabled, threshold, _ = Database.get_reminder_settings(user_id)
+                    enabled, threshold, _ = await asyncio.to_thread(Database.get_reminder_settings, user_id)
                     
                     # Send reminder message
                     message = (
@@ -1732,7 +1794,7 @@ class PostScheduler:
                     )
                     
                     # Update last reminder sent
-                    Database.update_last_reminder_sent(user_id)
+                    await asyncio.to_thread(Database.update_last_reminder_sent, user_id)
                     logger.info(f"Sent reminder to user {user_id} (posts: {post_count})")
                     
                 except Exception as e:

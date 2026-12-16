@@ -1,5 +1,6 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
+import asyncio
 import html
 import os
 from datetime import datetime
@@ -118,7 +119,7 @@ async def status_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     my_usage_mb = get_user_disk_usage(user.id) / (1024 * 1024)
     quota_str = f"{my_usage_mb:.0f} MB" + (f" of {MAX_USER_STORAGE_MB} MB" if MAX_USER_STORAGE_MB else " (no quota)")
 
-    stats = Database.get_dashboard_stats(user.id)
+    stats = await asyncio.to_thread(Database.get_dashboard_stats, user.id)
 
     await update.message.reply_text(
         f"🩺 <b>Bot Status</b>\n\n"
@@ -215,7 +216,7 @@ Choose a topic for detailed help:
 async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /stats command - show user statistics (same as View Statistics button)"""
     user = update.effective_user
-    stats = Database.get_user_stats(user.id)
+    stats = await asyncio.to_thread(Database.get_user_stats, user.id)
     
     # Get user channels for channel-specific buttons
     channels = Database.get_user_channels(user.id)
@@ -417,7 +418,7 @@ async def handle_main_menu_callback(query, user, data):
 
 async def stats_handler_inline(query, user):
     """Handle inline statistics display"""
-    stats = Database.get_user_stats(user.id)
+    stats = await asyncio.to_thread(Database.get_user_stats, user.id)
     
     # Get user channels for channel-specific buttons
     channels = Database.get_user_channels(user.id)

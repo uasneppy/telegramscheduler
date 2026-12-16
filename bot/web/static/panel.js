@@ -46,7 +46,7 @@ function newPanel(id, opener, openerKind) {
   return {
     id,
     opener,              // the element that opened the panel; focus goes back to it
-    openerKind,          // 'edit' (the row's open button) or 'row' (Enter on the row)
+    openerKind,          // 'edit' (the row's open button), 'row' (Enter on the row) or 'calendar' (a calendar post)
     detail: null,        // the post as the server last returned it
     baseline: null,      // {caption, channel, time}: the field values of the stored post
     loadSeq: 0,          // the newest detail load; older answers are dropped
@@ -63,7 +63,7 @@ function newPanel(id, opener, openerKind) {
   };
 }
 
-function openPanel(postId, opener, openerKind) {
+export function openPanel(postId, opener, openerKind) {
   if (state.panel || state.signedOut) return;
   const panel = newPanel(postId, opener, openerKind);
   state.panel = panel;
@@ -169,6 +169,7 @@ function applyDetail(panel, detail, edits = null) {
   renderNotices(detail);
   if (detail.status === 'posted') loadPublished(panel);
   renderMedia(panel);
+  renderReuse(detail);
   setPreviewHtml(detail.caption_html || '');
   el.preview.classList.remove('is-stale');
   el.panelLoading.hidden = true;
@@ -270,6 +271,45 @@ function renderNotices(detail) {
     notices.push(notice('info', 'refresh', `Repeats${every}. Changes apply to the whole series; deleting it ends the series.`));
   }
   el.panelNotices.replaceChildren(...notices);
+}
+
+// --- panel: reuse when the channel's queue runs low (evergreen)
+
+// The line under the Reuse checkbox: what marking does, or why a marked post won't go back.
+export function reuseNote(reuse, status) {
+  if (!reuse || !reuse.on) return 'A marked post keeps its files after it is published.';
+  if (!reuse.channel_on) return 'Reuse is off for this channel. Turn it on in the bot: /channels, then Reuse old posts.';
+  if (!reuse.media_ok) return "This post's media files are gone, so it can't be reused.";
+  if (status === 'posted') return 'It goes back in the queue when the channel runs low.';
+  return 'Once published, it keeps its files and can go back in the queue later.';
+}
+
+function renderReuse(detail) {
+  const reuse = detail.reuse;
+  el.reuseSection.hidden = !(reuse && reuse.allowed);
+  if (el.reuseSection.hidden) return;
+  el.reuseInput.checked = reuse.on;
+  el.reuseInput.disabled = false;
+  el.reuseNote.textContent = reuseNote(reuse, detail.status);
+}
+
+async function onReuseChange() {
+  const panel = state.panel;
+  if (!panel || !panel.detail) return;
+  const on = el.reuseInput.checked;
+  el.reuseInput.disabled = true;
+  try {
+    const detail = await sendJson(`/api/posts/${panel.id}/reuse`, 'POST', { on });
+    if (state.panel !== panel) return;
+    // Only the reuse state is taken over, so unsaved edits in the panel stay as they are.
+    panel.detail.reuse = detail.reuse;
+    renderReuse(panel.detail);
+    showToast(detail.reuse.on ? 'Marked for reuse.' : 'No longer marked for reuse.');
+  } catch (error) {
+    if (state.panel !== panel) return;
+    renderReuse(panel.detail); // back to the stored state
+    if (error.status !== 401) showToast(error instanceof ApiError ? error.message : 'Could not change reuse. Try again.');
+  }
 }
 
 // --- panel: media
@@ -984,6 +1024,7 @@ function returnFocus(panel) {
   if (!target) {
     const rowNode = findRow(panel.id); // the row was drawn again meanwhile
     if (rowNode) target = panel.openerKind === 'row' ? rowNode : rowNode.querySelector('.row-edit');
+    else target = document.querySelector(`.cal-post[data-id="${Number(panel.id)}"]`);
   }
   (target || selectedTab()).focus();
 }
@@ -1040,6 +1081,7 @@ export function bindPanel() {
   el.channelSelect.addEventListener('change', onChannelChange);
   el.timeInput.addEventListener('input', onTimeInput);
   el.timeInput.addEventListener('change', onTimeInput);
+  el.reuseInput.addEventListener('change', onReuseChange);
   el.unschedule.addEventListener('click', unschedule);
   el.mediaInput.addEventListener('change', onFileChosen);
   el.mediaUnstage.addEventListener('click', unstageFile);

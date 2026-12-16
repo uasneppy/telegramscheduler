@@ -1,6 +1,8 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
 
+import asyncio
+
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
@@ -102,7 +104,7 @@ async def _dispatch_callback(query, user, data, context):
         await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
     elif data == "queue_shuffle":
         # Randomize which queued post lands in which time slot
-        count = Database.shuffle_queued_posts(user.id)
+        count = await asyncio.to_thread(Database.shuffle_queued_posts, user.id)
         if count == 0:
             await query.answer("Nothing to shuffle - the queue is empty", show_alert=True)
         else:
@@ -130,6 +132,9 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("chs_"):
         # Per-channel posting schedule
         await handle_channel_schedule_callback(query, user, data, context)
+    elif data.startswith("evg_"):
+        # Reuse old posts when a channel's queue runs low
+        await handle_evergreen_callback(query, user, data)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -355,6 +360,7 @@ from .channels import (
     handle_mode_channel_selection, handle_preview_channel_selection,
     handle_preview_navigation_for_channel, stats_channel_details_handler, stats_channels_handler,
 )
+from .evergreen import handle_evergreen_callback
 from .editing import (
     edit_mode2_posts_handler, edit_post_description_handler, edit_post_handler,
     edit_post_schedule_handler, handle_delete_captions_callback, handle_edit_caption_callback,

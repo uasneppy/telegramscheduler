@@ -329,7 +329,7 @@ async def handle_reset_callback(query, user):
         # We'll clear database posts and let scheduler handle cleanup
         
         # Clear all user data
-        Database.clear_all_user_data(user.id)
+        await asyncio.to_thread(Database.clear_all_user_data, user.id)
         
         await query.edit_message_text(
             "✅ <b>All your data has been cleared!</b>\n\n"
@@ -351,7 +351,7 @@ async def handle_clearqueue_callback(query, user, data):
 
     if action == "confirm":
         # Clear all queued posts
-        cleared_count = Database.clear_queued_posts(user.id)
+        cleared_count = await asyncio.to_thread(Database.clear_queued_posts, user.id)
 
         if cleared_count > 0:
             await query.edit_message_text(
