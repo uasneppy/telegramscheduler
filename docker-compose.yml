@@ -1,6 +1,9 @@
 services:
   bot:
     build: .
+    # Or run the published image instead of building: replace "build: ." with
+    #   image: ghcr.io/uasneppy/telegramscheduler:latest
+    # (pin a release with :1.2.3 in place of :latest), then `docker compose pull`.
     container_name: telegram-scheduler
     restart: unless-stopped
     environment:
@@ -19,3 +22,9 @@ services:
       WEB_PORT: ${WEB_PORT:-8080}
     volumes:
       - ./data:/data
+    # Keep at most 3 x 10 MB of logs (Docker's default json-file log grows forever)
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
