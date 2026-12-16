@@ -4,7 +4,6 @@ Telegram Bot for Scheduling Channel Posts
 Main entry point for the application
 """
 
-import asyncio
 import logging
 import os
 from telegram import Update, BotCommand
@@ -29,7 +28,7 @@ from bot.scheduler import PostScheduler
 from bot.update_processor import PerUserUpdateProcessor
 from bot.web.command import web_command
 import config
-from config import BOT_TOKEN, DATABASE_PATH, UPLOADS_DIR, ALLOWED_USER_IDS, ADMIN_CHAT_ID
+from config import BOT_TOKEN, UPLOADS_DIR, ALLOWED_USER_IDS, ADMIN_CHAT_ID
 
 # Configure logging
 logging.basicConfig(

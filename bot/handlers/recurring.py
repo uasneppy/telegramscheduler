@@ -862,7 +862,7 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
         await finalize_recurring_post_from_message(update, user, session_data, start_time, context)
         return True
         
-    except ValueError as e:
+    except ValueError:
         await update.message.reply_text(
             f"❌ Invalid date format.\n\n"
             f"Please use: `YYYY-MM-DD HH:MM`\n"
@@ -914,7 +914,6 @@ def _arm_recurring_job(context, post_id, first_post_time):
 
 async def finalize_recurring_post(query, user, session_data: dict, recurring_config: dict, first_post_time, context=None):
     """Finalize and create the recurring post"""
-    from datetime import datetime
     
     post_id = recurring_config.get('post_id')
     interval_hours = recurring_config.get('interval_hours')
@@ -967,8 +966,8 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
         except Exception as e:
             logger.error(f"Failed to set up recurring post {post_id}: {e}", exc_info=True)
             await query.edit_message_text(
-                f"❌ *Error Setting Up Recurring Post*\n\n"
-                f"Failed to configure the recurring schedule. Please try again.",
+                "❌ *Error Setting Up Recurring Post*\n\n"
+                "Failed to configure the recurring schedule. Please try again.",
                 parse_mode='Markdown'
             )
             return
@@ -981,7 +980,6 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
 async def finalize_recurring_post_from_message(update: Update, user, session_data: dict, first_post_time,
                                                context=None):
     """Finalize recurring post creation from text message (custom start time)"""
-    from datetime import datetime
     
     # Extract recurring config from session_data
     recurring_config = session_data.get('recurring_config', {})
@@ -1036,8 +1034,8 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
         except Exception as e:
             logger.error(f"Failed to set up recurring post {post_id}: {e}", exc_info=True)
             await update.message.reply_text(
-                f"❌ *Error Setting Up Recurring Post*\n\n"
-                f"Failed to configure the recurring schedule. Please try again.",
+                "❌ *Error Setting Up Recurring Post*\n\n"
+                "Failed to configure the recurring schedule. Please try again.",
                 parse_mode='Markdown'
             )
             return

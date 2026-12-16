@@ -18,6 +18,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt pytest
 
+      - name: Lint
+        run: |
+          pip install ruff==0.16.9
+          ruff check .
+
       - name: Compile check
         run: python -m compileall -q main.py config.py bot/
 

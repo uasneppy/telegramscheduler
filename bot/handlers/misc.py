@@ -289,15 +289,13 @@ async def clearqueue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 async def reset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /reset command - clear all user data"""
-    user = update.effective_user
-    
     keyboard = [
         [InlineKeyboardButton("⚠️ Yes, Clear Everything", callback_data="reset_confirm")],
         [InlineKeyboardButton("❌ Cancel", callback_data="reset_cancel")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    message = f"""
+    message = """
 ⚠️ *Reset All Data*
 
 This will permanently delete:

@@ -13,7 +13,7 @@ from datetime import timedelta
 import pytest
 
 from handler_helpers import (
-    FakeChat, FakeContext, FakeMessage, FakeUpdate, FakeUser, RecordingScheduler,
+    FakeContext, FakeMessage, FakeUpdate, FakeUser, RecordingScheduler,
     press, run, run_command, send_text,
 )
 
@@ -507,7 +507,6 @@ def test_channel_list_with_markdown_channel_name():
 
 
 def test_backup_names_are_escaped():
-    from bot.handlers import handle_backup_name_input
     user = FakeUser()
     _channel(user)
     Database.add_post(user.id, _file(), mode=1, channel_id=CHANNEL,

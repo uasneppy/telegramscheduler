@@ -671,7 +671,7 @@ async def stats_channel_details_handler(query, user, channel_id):
     
     # Build message
     message = f"📺 {escape_markdown(channel['channel_name'])}\n\n"
-    message += f"*📊 Summary:*\n"
+    message += "*📊 Summary:*\n"
     message += f"• Queued: {len(queued_posts)}\n"
     message += f"• Scheduled: {len(scheduled_posts)}\n" 
     message += f"• Posted: {len(posted_posts)}\n"
@@ -691,7 +691,7 @@ async def stats_channel_details_handler(query, user, channel_id):
                 desc = escape_markdown((post['description'] or "No description")[:60])
 
                 message += f"{i+1}. {time_str} {media_icon} - {desc}\n"
-            except (ValueError, TypeError, AttributeError) as e:
+            except (ValueError, TypeError, AttributeError):
                 message += f"{i+1}. {post['scheduled_time']} - {post['media_type']}\n"
         if len(scheduled_posts) > 10:
             message += f"_... and {len(scheduled_posts) - 10} more_\n"
@@ -808,7 +808,7 @@ async def start_caption_editing_for_channel(query, user, channel_id):
     if not scheduled_posts:
         await query.edit_message_text(
             "📭 *No Scheduled Posts*\n\n"
-            f"No scheduled posts found for this channel.\n\n"
+            "No scheduled posts found for this channel.\n\n"
             "Use /schedule to schedule some posts first.",
             parse_mode='Markdown'
         )
@@ -1108,12 +1108,8 @@ async def show_channel_overdue_posts(query, user, channel_id: str):
     # Create keyboard with individual post controls
     keyboard = []
     
-    from ..utils import get_media_icon
     for i, post in enumerate(overdue_posts[:10]):  # Limit to 10 posts to avoid message size issues
         post_id = post['id']
-        media_icon = get_media_icon(post['media_type'])
-        scheduled_time = post['scheduled_time']
-        time_str = scheduled_time.strftime("%m/%d %H:%M") if scheduled_time else "Unknown"
         
         # Add buttons for each post
         keyboard.append([

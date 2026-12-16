@@ -7,7 +7,6 @@ database layer or the publisher, with the fakes from handler_helpers.
 import asyncio
 import json
 import os
-import re
 import shutil
 from datetime import datetime, timedelta
 

@@ -925,7 +925,7 @@ class Database:
     @staticmethod
     def reschedule_all_posts_from_today(user_id: int, start_hour: int, end_hour: int, interval_hours: int, channel_id: Optional[str] = None) -> int:
         """Reschedule all pending posts starting from today with custom hours, interleaving channels"""
-        from .utils import get_kyiv_timezone, calculate_schedule_times
+        from .utils import get_kyiv_timezone
         from collections import defaultdict
         
         # Validate input parameters

@@ -127,7 +127,7 @@ def build_schedule_options(user):
         posts_by_channel[channel_id].append(post)
     
     # Build channel info text showing posts per channel
-    channel_info = f"\n*Posts by Channel:*\n"
+    channel_info = "\n*Posts by Channel:*\n"
     for channel_id, posts in posts_by_channel.items():
         channel_info += f"• {_channel_label(channels, channel_id)}: {len(posts)} posts\n"
     
@@ -1610,12 +1610,12 @@ async def handle_overdue_callback(query, user, data, context=None):
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
         
-        status_message = f"✅ *Immediate Posting Complete*\n\n"
+        status_message = "✅ *Immediate Posting Complete*\n\n"
         if posted_count > 0:
             status_message += f"*Successfully processed:* {posted_count} posts\n"
         if failed_count > 0:
             status_message += f"*Failed to process:* {failed_count} posts\n"
-        status_message += f"\nAll overdue content has been processed."
+        status_message += "\nAll overdue content has been processed."
         
         await query.edit_message_text(
             status_message,
@@ -1651,7 +1651,7 @@ async def handle_overdue_callback(query, user, data, context=None):
             [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
         ]
         reply_markup = InlineKeyboardMarkup(keyboard)
-        status_message = f"✅ *Channel Posting Complete*\n\n"
+        status_message = "✅ *Channel Posting Complete*\n\n"
         if posted_count > 0:
             status_message += f"*Successfully processed:* {posted_count} posts\n"
         if failed_count > 0:
@@ -2136,7 +2136,6 @@ async def handle_mode3_schedule(query, user):
     """Handle Mode 3 scheduling - use same scheduling logic as Mode 2"""
     mode, session_data = Database.get_user_session(user.id)
     
-    media_items = session_data.get('media_items', [])
     selected_channel_id = session_data.get('selected_channel_id')
     
     # Get pending posts for this channel (unscheduled only)

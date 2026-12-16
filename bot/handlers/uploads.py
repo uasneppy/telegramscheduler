@@ -539,7 +539,7 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         progress_text += f"• {icon} {count} {_display_type(media_type_key)}{'s' if count > 1 else ''}\n"
     
     progress_text += _queued_total_note(user.id, selected_channel_id, len(media_items))
-    progress_text += f"\n📤 Send more media or use /schedule when ready."
+    progress_text += "\n📤 Send more media or use /schedule when ready."
     
     await update.message.reply_text(
         progress_text,

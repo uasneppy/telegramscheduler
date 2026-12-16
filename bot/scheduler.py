@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 from typing import Optional
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.date import DateTrigger
-import pytz
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
@@ -1234,7 +1233,7 @@ You can use /retry to attempt posting again.
 The system has attempted automatic recovery but was unsuccessful.
 """
             
-            message += f"""
+            message += """
 **🔧 Troubleshooting Steps:**
 1. Check if the bot is still admin in your channel
 2. Verify channel ID is correct

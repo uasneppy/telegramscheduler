@@ -444,7 +444,7 @@ async def edit_mode2_posts_handler(query, user, channel_id):
         
         # Build post list with edit buttons
         message = f"*✏️ Edit Captioned Posts* - {escape_markdown(channel['channel_name'])}\n\n"
-        message += f"Select a post to edit its schedule:\n\n"
+        message += "Select a post to edit its schedule:\n\n"
         
         keyboard = []
         for i, post in enumerate(mode2_posts[:20]):  # Limit to 20 posts

@@ -148,8 +148,6 @@ async def start_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /help command"""
-    user = update.effective_user
-    
     # Create inline keyboard with options
     keyboard = [
         [InlineKeyboardButton("📸 Bulk Upload Help", callback_data="help_mode1"),
@@ -273,12 +271,12 @@ async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
                 channel_display = channel_name if channel_name != 'Unknown Channel' else channel_id
                 next_posts_text += f"• {time_str} - {media_icon} {channel_display}\n"
-            except (ValueError, TypeError, AttributeError) as e:
+            except (ValueError, TypeError, AttributeError):
                 next_posts_text += f"• {scheduled_time} - {media_type} {channel_name or channel_id}\n"
     
     # Build message without any markdown formatting to avoid parsing errors
-    message = f"📊 Statistics Summary\n\n"
-    message += f"📈 Posts Overview:\n"
+    message = "📊 Statistics Summary\n\n"
+    message += "📈 Posts Overview:\n"
     message += f"• Queued: {queued} | Scheduled: {scheduled}\n"
     message += f"• Posted: {posted} | Failed: {failed}\n"
     
@@ -475,12 +473,12 @@ async def stats_handler_inline(query, user):
                 media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
                 channel_display = channel_name if channel_name != 'Unknown Channel' else channel_id
                 next_posts_text += f"• {time_str} - {media_icon} {channel_display}\n"
-            except (ValueError, TypeError, AttributeError) as e:
+            except (ValueError, TypeError, AttributeError):
                 next_posts_text += f"• {scheduled_time} - {media_type} {channel_name or channel_id}\n"
     
     # Build message without any markdown formatting to avoid parsing errors
-    message = f"📊 Statistics Summary\n\n"
-    message += f"📈 Posts Overview:\n"
+    message = "📊 Statistics Summary\n\n"
+    message += "📈 Posts Overview:\n"
     message += f"• Queued: {queued} | Scheduled: {scheduled}\n"
     message += f"• Posted: {posted} | Failed: {failed}\n"
     message += f"• Total: {stats['total_posts']}\n"
