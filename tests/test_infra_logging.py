@@ -11,13 +11,13 @@ import os
 import shutil
 
 import pytest
+from handler_helpers import FakeContext, FakeMessage, FakeUpdate, FakeUser, press, run
 
 import config
 from bot.database import Database, serialize_dt
 from bot.scheduler import PostScheduler
 from bot.utils import get_current_kyiv_time
 from config import UPLOADS_DIR
-from handler_helpers import FakeContext, FakeMessage, FakeUpdate, FakeUser, press, run
 
 USER = 1
 CHANNEL = "-1001"

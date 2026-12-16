@@ -150,7 +150,7 @@ def test_starting_twice_keeps_one_job(data_dir):
 def _check(data_dir, *args):
     env = {**os.environ, "DATA_DIR": data_dir}
     return subprocess.run([sys.executable, "-I", SCRIPT, *args], env=env,
-                          capture_output=True, text=True, timeout=30)
+                          capture_output=True, text=True, timeout=30, check=False)
 
 
 def test_healthcheck_command_passes_on_a_fresh_heartbeat(data_dir):
