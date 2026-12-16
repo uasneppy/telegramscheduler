@@ -70,6 +70,9 @@ class BotStates:
     # Content (round 3): link buttons for one post, picking several channels for an upload
     WAITING_POST_BUTTONS = "waiting_post_buttons"
     PICKING_UPLOAD_CHANNELS = "picking_upload_channels"
+    # Channel options: a custom auto-delete delay; a new caption for a published post
+    WAITING_AUTODELETE_CUSTOM = "waiting_autodelete_custom"
+    EDIT_PUBLISHED_CAPTION = "edit_published_caption"
 
 
 class RecurringSetup:

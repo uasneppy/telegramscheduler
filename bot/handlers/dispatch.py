@@ -331,6 +331,12 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("recur_back_"):
         post_id = int(data.replace("recur_back_", ""))
         await handle_recurring_back_to_post(query, user, post_id)
+    elif data.startswith("chopt_"):
+        await handle_chopt_callback(query, user, data)
+    elif data.startswith("postopt_"):
+        await handle_postopt_callback(query, user, data)
+    elif data.startswith(("publist_", "pubview_", "pubedit_")):
+        await handle_published_callback(query, user, data)
     else:
         logger.warning(f"Unhandled callback data: {data} from user {user.id}")
 
@@ -339,6 +345,7 @@ async def _dispatch_callback(query, user, data, context):
 # handler modules come last: when they run, everything above is defined.
 from .content import CALLBACK_PREFIXES as CONTENT_CALLBACK_PREFIXES, handle_content_callback
 from .batches import handle_batch_callback, handle_batch_mode_callback
+from .chanopts import handle_chopt_callback, handle_postopt_callback, handle_published_callback
 from .channels import (
     handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,
     handle_mode_channel_selection, handle_preview_channel_selection,

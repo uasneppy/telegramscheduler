@@ -26,8 +26,9 @@ from . import uploads
 from . import menu
 from . import misc
 from . import content
+from . import chanopts
 
-_modules = [common, dispatch, recurring, batches, channels, editing, scheduling, uploads, menu, misc, content]
+_modules = [common, dispatch, recurring, batches, channels, editing, scheduling, uploads, menu, misc, content, chanopts]
 
 # Re-export everything at package level (from bot.handlers import X). Only the
 # package gets these names; the submodules import what they need themselves.
