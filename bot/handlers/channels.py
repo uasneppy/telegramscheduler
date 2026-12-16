@@ -174,10 +174,89 @@ async def handle_preview_navigation_for_channel(query, user, channel_selection, 
     # Show the requested post
     await show_post_preview_for_channel(query, user.id, post_index, pending_posts, channel_name, channel_selection)
 
+def _move_channel_rows(user_id, old_id, new_id):
+    """Point everything of the user's that names channel old_id (a @username) at new_id (its numeric id).
+
+    If the user already has a row for new_id it is kept (taking the old row's signature
+    and default flag where it has none) and the old row is removed; otherwise the old
+    row itself is renamed. Posts, batches and the current session follow.
+    """
+    conn = Database.get_connection()
+    try:
+        old = conn.execute('SELECT signature, is_default FROM user_channels WHERE user_id = ? AND channel_id = ?',
+                           (user_id, old_id)).fetchone()
+        if old is None:
+            return
+        has_new = conn.execute('SELECT 1 FROM user_channels WHERE user_id = ? AND channel_id = ?',
+                               (user_id, new_id)).fetchone()
+        if has_new:
+            conn.execute('UPDATE user_channels SET signature = COALESCE(signature, ?), '
+                         'is_default = (is_default OR ?) WHERE user_id = ? AND channel_id = ?',
+                         (old[0], old[1], user_id, new_id))
+            conn.execute('DELETE FROM user_channels WHERE user_id = ? AND channel_id = ?', (user_id, old_id))
+        else:
+            conn.execute('UPDATE user_channels SET channel_id = ? WHERE user_id = ? AND channel_id = ?',
+                         (new_id, user_id, old_id))
+        conn.execute('UPDATE posts SET channel_id = ? WHERE user_id = ? AND channel_id = ?', (new_id, user_id, old_id))
+        conn.execute('UPDATE post_batches SET channel_id = ? WHERE user_id = ? AND channel_id = ?',
+                     (new_id, user_id, old_id))
+        conn.commit()
+    finally:
+        conn.close()
+    mode, session_data = Database.get_user_session(user_id)
+    if session_data and old_id in session_data.values():
+        Database.update_user_session(user_id, mode, {k: new_id if v == old_id else v for k, v in session_data.items()})
+    logger.info(f"Moved channel {old_id} to {new_id} for user {user_id}")
+
+
+def _move_username_rows_to(user_id, username, new_id):
+    """Move the user's rows saved as @username (any letter case) to the channel's numeric id."""
+    if not username:
+        return
+    for channel in Database.get_user_channels(user_id):
+        if channel['channel_id'].lower() == f"@{username}".lower():
+            _move_channel_rows(user_id, channel['channel_id'], new_id)
+
+
+async def migrate_username_channels(bot, user_id):
+    """Store channels that older versions saved as @username by their numeric id.
+
+    Returns the @usernames Telegram no longer knows (renamed or deleted channels);
+    those rows are left as they are, and posting to them fails as before.
+    """
+    lost = []
+    if bot is None:
+        return lost
+    for channel in Database.get_user_channels(user_id):
+        old_id = channel['channel_id']
+        if not old_id.startswith('@'):
+            continue
+        try:
+            chat = await bot.get_chat(chat_id=old_id)
+        except Exception as e:
+            logger.warning(f"Could not resolve channel {old_id} of user {user_id}: {e}")
+            lost.append(old_id)
+            continue
+        _move_channel_rows(user_id, old_id, str(chat.id))
+    return lost
+
+
+def _lost_channels_note(lost):
+    """HTML lines for @username channels that could not be found, or ""."""
+    if not lost:
+        return ""
+    names = ", ".join(html.escape(name) for name in lost)
+    return (f"\n⚠️ {names} could not be found - the channel may have been renamed. "
+            "Remove it and add the channel again (forwarding a post from it is easiest).\n")
+
+
 async def channels_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle /channels command - manage user channels"""
     user = update.effective_user
-    
+
+    # Channels saved as @username by older versions move to their numeric id
+    lost = await migrate_username_channels(getattr(context, 'bot', None), user.id)
+
     # Get user's channels
     channels = Database.get_user_channels(user.id)
     
@@ -208,6 +287,7 @@ You have {len(channels)} channel(s) configured.
         
         if len(channels) > 5:
             message += f"... and {len(channels) - 5} more\n"
+        message += _lost_channels_note(lost)
             
         message += "\nChoose an action:"
     else:
@@ -314,9 +394,11 @@ async def handle_forwarded_channel(update: Update, user, forwarded_chat, session
     """Register a channel identified by a forwarded post from it."""
     channel_id = str(forwarded_chat.id)
     channel_name = forwarded_chat.title or channel_id
-    await verify_and_register_channel(update, user, channel_id, channel_name)
+    await verify_and_register_channel(update, user, channel_id, channel_name,
+                                      known_username=getattr(forwarded_chat, 'username', None))
 
-async def verify_and_register_channel(update: Update, user, channel_id: str, channel_name: str):
+async def verify_and_register_channel(update: Update, user, channel_id: str, channel_name: str,
+                                      known_username=None):
     """Verify admin rights, send a self-deleting test post, then register.
 
     Shared by the typed-ID path and the forwarded-post path. Verifying and
@@ -325,6 +407,31 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
     """
     bot = update.get_bot()
     chat_ref = int(channel_id) if channel_id.lstrip('-').isdigit() else channel_id
+
+    # Store the channel by its numeric id, which never changes: a @username can be
+    # renamed, and the same channel must not be added twice under two names
+    username = known_username
+    try:
+        chat = await bot.get_chat(chat_id=chat_ref)
+        channel_id, chat_ref = str(chat.id), chat.id
+        username = getattr(chat, 'username', None) or username
+    except Exception as e:
+        if isinstance(chat_ref, str):
+            # A @username Telegram doesn't know: nothing to register
+            logger.warning(f"Could not resolve channel {channel_id} for user {user.id}: {e}")
+            await update.message.reply_text(
+                "❌ <b>Could not verify the channel.</b>\n\n"
+                "Make sure:\n"
+                "1. The channel ID is correct\n"
+                "2. This bot is added to the channel as an <b>admin</b>\n"
+                "3. You are an <b>admin</b> of the channel\n\n"
+                "Then try again with /channels.",
+                parse_mode='HTML'
+            )
+            Database.update_user_session(user.id, BotStates.IDLE)
+            return
+        # A numeric id is usable as it is; the admin check below still verifies it
+        logger.info(f"get_chat failed for channel {channel_id}: {e}")
 
     # SECURITY: verify the requesting user actually administers this channel
     # before registering it - otherwise any user could post through the bot
@@ -369,8 +476,10 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
         posting_ok = False
         logger.warning(f"Test post to channel {channel_id} failed: {e}")
 
-    # Add the channel
+    # Add the channel; a row older versions saved by its @username joins this one
     success = Database.add_user_channel(user.id, channel_id, channel_name, False)
+    if success:
+        _move_username_rows_to(user.id, username, channel_id)
 
     # Reset session before replying, so a failed reply cannot leave the state behind
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -405,9 +514,13 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
             "❌ Failed to add channel. It might already exist or there was an error."
         )
 
-async def handle_channel_callback(query, user, data):
+async def handle_channel_callback(query, user, data, context=None):
     """Handle channel management callbacks"""
     action = data.replace("channels_", "")
+    lost = []
+    if action in ("list", "remove", "signatures"):
+        # Channels saved as @username by older versions move to their numeric id
+        lost = await migrate_username_channels(getattr(context, 'bot', None), user.id)
     
     if action == "add":
         Database.update_user_session(user.id, BotStates.WAITING_CHANNEL_ID)
@@ -475,6 +588,7 @@ async def handle_channel_callback(query, user, data):
             message += f"{i}. 📺 Active\n"
             message += f"   <b>Name:</b> {html.escape(channel['channel_name'])}\n"
             message += f"   <b>ID:</b> {html.escape(channel['channel_id'])}\n\n"
+        message += _lost_channels_note(lost)
             
         await query.edit_message_text(message, parse_mode='HTML')
         

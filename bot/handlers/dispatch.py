@@ -123,7 +123,7 @@ async def _dispatch_callback(query, user, data, context):
         await show_main_menu(query, user)
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
-        await handle_channel_callback(query, user, data)
+        await handle_channel_callback(query, user, data, context)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
