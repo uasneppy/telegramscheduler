@@ -1,7 +1,14 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+from datetime import datetime
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import escape_markdown, get_media_icon
+from .common import discard_session_uploads, logger
 
 
 async def show_preview_channel_selection(query, user, channels):
@@ -1187,3 +1194,9 @@ async def handle_editposts_channel_selection(query, user, channel_id):
     except Exception as e:
         logger.error(f"Error in handle_editposts_channel_selection: {e}", exc_info=True)
         await query.edit_message_text(f"❌ Error loading posts: {e}")
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .editing import show_edit_post_details, show_post_for_caption_editing
+from .scheduling import prompt_bulk_edit_settings

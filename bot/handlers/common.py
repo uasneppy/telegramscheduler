@@ -1,29 +1,12 @@
-"""Shared imports and module-level state for all handler modules."""
+"""Shared helpers, constants and module-level state for the handler modules."""
 
-"""
-Telegram bot handlers for different commands and interactions
-"""
-
-import os
 import json
 import logging
-from datetime import datetime, timedelta
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity
-from telegram.ext import ContextTypes
+from datetime import datetime
 
+from config import BotStates
 from ..database import Database
-from ..scheduler import PostScheduler
-from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
-from ..utils import (
-    generate_unique_filename, save_media, calculate_schedule_times,
-    format_schedule_summary, parse_schedule_input, get_current_kyiv_time,
-    parse_date_input, calculate_custom_date_schedule, generate_mini_calendar,
-    format_daily_schedule, get_calendar_navigation_dates, get_media_icon,
-    calculate_evenly_distributed_schedule, parse_bulk_edit_input,
-    get_kyiv_timezone, escape_markdown, delete_media_file
-)
-import asyncio
-from config import BotStates, CHANNEL_ID
+from ..utils import delete_media_file
 
 logger = logging.getLogger(__name__)
 

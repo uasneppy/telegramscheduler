@@ -1,8 +1,14 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+from datetime import datetime
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import escape_markdown
+from .common import caption_length_error, is_storage_quota_error, logger
 
 
 # New Multi-Channel Batch Management Handlers
@@ -740,3 +746,8 @@ async def delete_batch_confirm(query, user, batch_id):
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .scheduling import get_shared_scheduler, schedule_all_times

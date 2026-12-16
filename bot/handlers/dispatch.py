@@ -1,7 +1,12 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from .common import discard_session_uploads, logger
 
 
 class _AnswerOnce:
@@ -326,3 +331,44 @@ async def _dispatch_callback(query, user, data, context):
         await handle_recurring_back_to_post(query, user, post_id)
     else:
         logger.warning(f"Unhandled callback data: {data} from user {user.id}")
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .batches import handle_batch_callback, handle_batch_mode_callback
+from .channels import (
+    handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,
+    handle_mode_channel_selection, handle_preview_channel_selection,
+    handle_preview_navigation_for_channel, stats_channel_details_handler, stats_channels_handler,
+)
+from .editing import (
+    edit_mode2_posts_handler, edit_post_description_handler, edit_post_handler,
+    edit_post_schedule_handler, handle_delete_captions_callback, handle_edit_caption_callback,
+    handle_edit_captions_callback, handle_editposts_cancel, handle_editposts_caption,
+    handle_editposts_confirm_delete, handle_editposts_delete, handle_editposts_media,
+    handle_editposts_navigation, handle_editposts_post_next, handle_editposts_preview,
+    handle_editposts_schedule, handle_editposts_schedule_custom, handle_editposts_schedule_quick,
+    handle_mode3_skip_caption, handle_preview_navigation, send_post_preview_to_user,
+    show_editposts_menu,
+)
+from .menu import handle_help_callback, handle_main_menu_callback, show_main_menu
+from .misc import (
+    handle_backup_callback, handle_clearqueue_callback, handle_delete_post_callback,
+    handle_reset_callback, handle_restore_callback, handle_retry_callback, handle_settings_callback,
+)
+from .recurring import (
+    BULK_RECURRING_CHANNEL_RE, handle_recurring_back_to_post, handle_recurring_callback,
+    handle_recurring_channel_posts, handle_recurring_channel_selection,
+    handle_recurring_confirm_delete, handle_recurring_delete, handle_recurring_edit_caption,
+    handle_recurring_edit_end, handle_recurring_edit_interval, handle_recurring_navigation,
+    handle_recurring_preview, handle_recurring_set_end, handle_recurring_set_interval,
+    prompt_recurring_schedule, show_recurring_posts_menu,
+)
+from .scheduling import (
+    build_schedule_options, execute_next_slot_scheduling, execute_scheduled_shuffle,
+    execute_scheduling, handle_bulk_edit_callback, handle_calendar_callback,
+    handle_clearscheduled_callback, handle_mode3_schedule, handle_overdue_callback,
+    handle_reschedule_action_callback, handle_schedule_config_callback, prompt_custom_date_schedule,
+    prompt_custom_schedule,
+)
+from .uploads import handle_mode3_cancel, handle_mode3_done_uploading

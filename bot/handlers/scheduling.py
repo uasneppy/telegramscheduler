@@ -1,8 +1,19 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
-from ..utils import calculate_next_slot_times, get_kyiv_timezone
+from datetime import datetime, timedelta
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import (
+    calculate_custom_date_schedule, calculate_evenly_distributed_schedule,
+    calculate_next_slot_times, escape_markdown, format_daily_schedule, format_schedule_summary,
+    generate_mini_calendar, get_calendar_navigation_dates, get_current_kyiv_time, get_kyiv_timezone,
+    get_media_icon, parse_bulk_edit_input, parse_date_input, parse_schedule_input,
+)
+from .common import logger
 
 
 # Scheduler will be accessed from application context
@@ -2161,3 +2172,16 @@ async def handle_mode3_schedule(query, user):
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .channels import (
+    handle_bulk_edit_mode_channel_selection, show_channel_overdue_posts,
+    show_channel_selection_menu,
+)
+from .menu import build_main_menu
+from .misc import (
+    handle_individual_post_edit, handle_mode_all_selection, handle_mode_selection,
+    show_mode_selection_menu,
+)

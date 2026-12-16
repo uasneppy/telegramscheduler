@@ -1,7 +1,13 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import escape_markdown, get_current_kyiv_time
+from .common import caption_length_error, discard_session_uploads, logger, NOTIFY_MODE_LABELS
 
 
 async def handle_delete_post_callback(query, user, post_id: int):
@@ -1271,3 +1277,24 @@ async def handle_settings_callback(query, user, data):
         # "message is not modified" is harmless; anything else should log
         if 'not modified' not in str(e).lower():
             raise
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .batches import handle_batch_mode2_description, handle_batch_name_input
+from .channels import handle_channel_input, handle_channel_signature_input
+from .editing import (
+    delete_post_from_preview, handle_album_caption_input, handle_caption_edit_input,
+    handle_early_album_caption, handle_editposts_input, handle_mode3_caption_input,
+    handle_new_caption_input,
+)
+from .recurring import (
+    handle_recurring_caption_input, handle_recurring_count_input, handle_recurring_date_input,
+    handle_recurring_description, handle_recurring_end_date_input, handle_recurring_hours_input,
+    handle_recurring_start_time_input,
+)
+from .scheduling import (
+    handle_bulk_edit_input, handle_date_input, handle_reschedule_settings_input,
+    handle_schedule_input, prompt_bulk_edit_settings,
+)
+from .uploads import album_upload_in_progress

@@ -1,9 +1,15 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+import os
 import re
-from ..database import serialize_dt
+from datetime import datetime, timedelta
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
+
+from config import BotStates
+from ..database import Database, serialize_dt
+from ..utils import escape_markdown, get_current_kyiv_time, get_kyiv_timezone
+from .common import caption_length_error, logger
 
 
 async def recurring_mode_handler(query, user):
@@ -1872,3 +1878,8 @@ async def handle_recurring_end_date_input(update: Update, user, text: str, sessi
         await update.message.reply_text("❌ Failed to update end date. Please try again.")
     
     return True
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .scheduling import get_shared_scheduler

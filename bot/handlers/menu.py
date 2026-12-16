@@ -1,8 +1,15 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+import os
+from datetime import datetime
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import escape_markdown, get_kyiv_timezone, get_media_icon
+from .common import BOT_STARTED_AT, logger
 
 
 def build_main_menu(user):
@@ -956,3 +963,18 @@ Advanced multi-channel posting system for complex campaigns
 """
     
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .batches import show_multibatch_menu
+from .channels import (
+    channels_handler_inline, help_channel_posts_handler, prompt_channel_selection_for_mode_inline,
+)
+from .editing import main_preview_handler, show_editposts_menu
+from .misc import build_retry_menu, build_settings_view
+from .recurring import recurring_mode_handler
+from .scheduling import (
+    calendar_view_handler, get_shared_scheduler, handle_main_overdue_callback,
+    handle_reschedule_callback, help_scheduled_posts_handler,
+)

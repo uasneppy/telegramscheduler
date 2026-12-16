@@ -1,7 +1,20 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+import asyncio
+import json
+import os
+from datetime import datetime
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..database import Database
+from ..utils import escape_markdown, generate_unique_filename, save_media
+from .common import (
+    caption_length_error, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
+    is_storage_quota_error, logger,
+)
 
 
 async def extract_and_save_media(update: Update, user_id: int, media_type: str) -> str:
@@ -964,3 +977,12 @@ async def handle_mode3_cancel(query, user):
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .batches import batch_finish_handler, handle_batch_media_upload_wrapper
+from .channels import handle_forwarded_channel, prompt_channel_selection_for_mode
+from .editing import handle_editposts_media_input, show_mode3_caption_prompt
+from .misc import handle_text_message
+from .recurring import handle_recurring_media

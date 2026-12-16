@@ -1,7 +1,18 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
-from .common import *  # noqa: F401,F403
-from .common import logger  # noqa: F401
+import asyncio
+import json
+import os
+from datetime import datetime, timedelta
+
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import ContextTypes
+
+from config import BotStates
+from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
+from ..database import Database
+from ..utils import escape_markdown, get_current_kyiv_time, get_kyiv_timezone, get_media_icon
+from .common import caption_length_error, discard_unused_upload, entities_to_json, logger
 
 
 def _typed_caption_entities(message, text):
@@ -2193,3 +2204,9 @@ async def handle_editposts_media_input(update: Update, user, file_path: str, med
         await update.message.reply_text("❌ Failed to replace media. Please try again.")
     
     return True
+
+
+# The handler modules call one another in cycles, so imports from sibling
+# handler modules come last: when they run, everything above is defined.
+from .channels import show_preview_channel_selection, start_caption_editing_for_channel
+from .scheduling import get_shared_scheduler
