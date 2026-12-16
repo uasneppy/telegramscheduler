@@ -12,6 +12,7 @@ from ..utils import (
     calculate_next_slot_times, format_daily_schedule, format_schedule_summary,
     generate_mini_calendar, get_calendar_navigation_dates, get_current_kyiv_time, get_kyiv_timezone,
     get_media_icon, parse_bulk_edit_input, parse_date_input, parse_schedule_input,
+    TOO_FAR_AHEAD_MESSAGE, is_too_far_ahead,
 )
 from ..states import BotStates
 from .common import logger
@@ -566,8 +567,21 @@ async def handle_date_input(update: Update, user, text: str, session_data: dict,
     
     # Calculate schedule times starting from the custom date
     # Later posts follow the same daily window rule as the first one
-    schedule_times = calculate_custom_date_schedule(start_datetime, interval_hours, len(pending_posts),
-                                                    default_start, default_end)
+    try:
+        schedule_times = calculate_custom_date_schedule(start_datetime, interval_hours, len(pending_posts),
+                                                        default_start, default_end)
+    except OverflowError:
+        schedule_times = None
+    if not schedule_times or is_too_far_ahead(schedule_times[-1]):
+        last = ""
+        if schedule_times:
+            last = (f" The last of your {len(pending_posts)} posts would go out on "
+                    f"{schedule_times[-1].strftime('%Y-%m-%d')}.")
+        await update.message.reply_text(
+            f"❌ {TOO_FAR_AHEAD_MESSAGE}{last}\n\n"
+            f"Use a shorter interval or an earlier date. Please try again:"
+        )
+        return
     
     # Execute the scheduling with custom dates
     await execute_custom_date_scheduling(update, user, pending_posts, schedule_times, context)

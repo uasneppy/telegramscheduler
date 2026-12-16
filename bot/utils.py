@@ -4,6 +4,7 @@ Utility functions for the bot
 
 import html
 import os
+import re
 import uuid
 import logging
 from datetime import datetime, timedelta
@@ -381,6 +382,40 @@ def format_schedule_summary(schedule_times: List[datetime], max_days: int = 7) -
 
     return "\n".join(lines)
 
+# Bug 15: limits for dates and intervals typed by the user
+MAX_DAYS_AHEAD = 730          # about two years
+MAX_INTERVAL_HOURS = 168      # one week
+TOO_FAR_AHEAD_MESSAGE = "That's too far ahead. Pick a date within 2 years from now."
+TOO_LONG_INTERVAL_MESSAGE = (f"That's too far ahead. The interval can be at most "
+                             f"{MAX_INTERVAL_HOURS} hours (one week).")
+_DATE_SHAPE = re.compile(r'^(\d+)-(\d{1,2})-(\d{1,2})$')
+
+
+def is_too_far_ahead(when: datetime, now: Optional[datetime] = None) -> bool:
+    """True when a Kyiv time lies more than MAX_DAYS_AHEAD days after now."""
+    now = now or get_current_kyiv_time()
+    return when > now + timedelta(days=MAX_DAYS_AHEAD)
+
+
+def explain_bad_date(date_str: str, fallback: str) -> str:
+    """Plain reason a typed YYYY-MM-DD date was refused.
+
+    A year past the limit is "too far ahead"; a well-shaped date that does not
+    exist (2027-02-29, 2027-13-01) is "not a real date"; anything else gets
+    the fallback text.
+    """
+    match = _DATE_SHAPE.match(date_str.strip())
+    if not match:
+        return fallback
+    if int(match.group(1)) > get_current_kyiv_time().year + MAX_DAYS_AHEAD // 365:
+        return TOO_FAR_AHEAD_MESSAGE
+    try:
+        datetime(*(int(g) for g in match.groups()))
+    except (ValueError, OverflowError):
+        return f"{date_str.strip()} is not a real date"
+    return fallback
+
+
 def parse_date_input(text: str) -> Tuple[bool, Optional[datetime], int, str]:
     """Parse custom date input string"""
     try:
@@ -398,6 +433,9 @@ def parse_date_input(text: str) -> Tuple[bool, Optional[datetime], int, str]:
             year, month, day = map(int, date_parts)
         except ValueError:
             return False, None, 0, "Invalid date format. Use YYYY-MM-DD"
+        bad_date = explain_bad_date(date_str, "")
+        if bad_date:
+            return False, None, 0, bad_date
         
         # Parse time
         try:
@@ -415,6 +453,8 @@ def parse_date_input(text: str) -> Tuple[bool, Optional[datetime], int, str]:
             interval_hours = int(interval_str)
             if interval_hours <= 0:
                 return False, None, 0, "Interval must be a positive number"
+            if interval_hours > MAX_INTERVAL_HOURS:
+                return False, None, 0, TOO_LONG_INTERVAL_MESSAGE
         except ValueError:
             return False, None, 0, "Interval must be a number"
         
@@ -426,11 +466,14 @@ def parse_date_input(text: str) -> Tuple[bool, Optional[datetime], int, str]:
         current_time = get_current_kyiv_time()
         if start_datetime <= current_time:
             return False, None, 0, "Start time must be in the future"
+        if is_too_far_ahead(start_datetime, current_time):
+            return False, None, 0, TOO_FAR_AHEAD_MESSAGE
         
         return True, start_datetime, interval_hours, "Valid"
         
     except Exception as e:
-        return False, None, 0, f"Error parsing input: {str(e)}"
+        logger.info(f"Unreadable custom date input {text!r}: {e}")
+        return False, None, 0, "Please provide date, time and interval (e.g., '2025-07-25 10:00 2')"
 
 def calculate_custom_date_schedule(start_datetime: datetime, interval_hours: int, num_posts: int,
                                    start_hour: Optional[int] = None,
@@ -534,10 +577,13 @@ def parse_bulk_edit_input(text: str) -> Tuple[bool, int, int, int, Optional[date
         try:
             start_date = datetime.strptime(date_str, '%Y-%m-%d')
         except ValueError:
-            return None, bad_format_message
-        today = get_current_kyiv_time().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+            return None, explain_bad_date(date_str, bad_format_message)
+        now = get_current_kyiv_time()
+        today = now.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         if start_date < today:
             return None, "Start date cannot be in the past"
+        if is_too_far_ahead(get_kyiv_timezone().localize(start_date), now):
+            return None, TOO_FAR_AHEAD_MESSAGE
         return get_kyiv_timezone().localize(start_date), ""
 
     try:
@@ -576,7 +622,8 @@ def parse_bulk_edit_input(text: str) -> Tuple[bool, int, int, int, Optional[date
     except ValueError:
         return False, 0, 0, 0, None, "Invalid format. Use numbers for hours/interval and YYYY-MM-DD for date.\nExample: 10 20 2 2025-07-25"
     except Exception as e:
-        return False, 0, 0, 0, None, f"Error parsing input: {str(e)}"
+        logger.info(f"Unreadable bulk edit input {text!r}: {e}")
+        return False, 0, 0, 0, None, usage
 
 def validate_schedule_params(start_hour: int, end_hour: int, interval_hours: int) -> Tuple[bool, str]:
     """Validate scheduling parameters"""

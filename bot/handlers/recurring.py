@@ -8,7 +8,9 @@ from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
 
 from ..database import Database, serialize_dt
-from ..utils import get_current_kyiv_time, get_kyiv_timezone
+from ..utils import (
+    TOO_FAR_AHEAD_MESSAGE, explain_bad_date, get_current_kyiv_time, get_kyiv_timezone, is_too_far_ahead,
+)
 from ..states import BotStates, RecurringSetup
 from .common import caption_length_error, logger
 
@@ -848,6 +850,10 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
         
         # Make it timezone-aware
         start_time = kyiv_tz.localize(start_time)
+
+        if is_too_far_ahead(start_time, current_time):
+            await update.message.reply_text(f"❌ {TOO_FAR_AHEAD_MESSAGE}\n\nTry again:")
+            return True
         
         # Validate it's in the future
         if start_time <= current_time:
@@ -864,6 +870,10 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
         return True
         
     except ValueError:
+        bad_date = explain_bad_date(text.split(' ')[0], "")
+        if bad_date:
+            await update.message.reply_text(f"❌ {bad_date}\n\nTry again:")
+            return True
         await update.message.reply_text(
             f"❌ Invalid date format.\n\n"
             f"Please use: <code>YYYY-MM-DD HH:MM</code>\n"
