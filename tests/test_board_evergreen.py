@@ -63,16 +63,29 @@ def test_settings_default_off_and_only_the_owner_changes_them():
     assert evergreen.enabled_channels() == [{"user_id": USER, "channel_id": CHANNEL, "channel_name": "Alpha"}]
 
 
-def test_old_databases_get_the_columns():
+def _columns(table):
     conn = Database.get_connection()
     try:
-        posts = {row[1] for row in conn.execute("PRAGMA table_info(posts)")}
-        channels = {row[1] for row in conn.execute("PRAGMA table_info(user_channels)")}
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
     finally:
         conn.close()
-    assert "evergreen" in posts
-    assert {"evergreen_enabled", "evergreen_threshold", "evergreen_min_days"} <= channels
+
+
+def test_old_databases_get_the_columns():
+    conn = Database.get_connection()
+    for table, column in (("posts", "evergreen"), ("user_channels", "evergreen_enabled"),
+                          ("user_channels", "evergreen_threshold"), ("user_channels", "evergreen_min_days")):
+        conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")  # as a database from before this feature
+    conn.commit()
+    conn.close()
+    assert "evergreen" not in _columns("posts")
+
+    init_database()
+
+    assert "evergreen" in _columns("posts")
+    assert {"evergreen_enabled", "evergreen_threshold", "evergreen_min_days"} <= _columns("user_channels")
     init_database()  # running the migration again is harmless
+    assert "evergreen" in Database.BACKUP_POST_FIELDS  # the mark survives a backup and restore
     assert "evergreen" in Database.BACKUP_POST_FIELDS
 
 
