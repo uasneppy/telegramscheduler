@@ -38,8 +38,8 @@ async def show_preview_channel_selection(query, user, channels):
 Select which channel's posts you want to preview:
 
 *Options:*
-• **All Channels** - See posts from all your channels
-• **Specific Channel** - See posts from one channel only
+• *All Channels* - See posts from all your channels
+• *Specific Channel* - See posts from one channel only
 
 Choose a channel below:
 """
@@ -63,7 +63,7 @@ async def handle_preview_channel_selection(query, user, channel_selection):
     
     if not pending_posts:
         await query.edit_message_text(
-            f"📭 *No posts found for {channel_name}.*\n\n"
+            f"📭 *No posts found for* {escape_markdown(channel_name)}.\n\n"
             "Upload some media for this channel first using bulk upload (/mode1) or upload with captions (/mode2).\n\n"
             "Click the button below to go back to channel selection.",
             reply_markup=InlineKeyboardMarkup([
@@ -91,7 +91,7 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
     
     # Format post details
     media_icon = get_media_icon(post['media_type'])
-    description_text = f'"{post["description"]}"' if post.get('description') else "_No caption_"
+    description_text = f'"{escape_markdown(post["description"])}"' if post.get('description') else "_No caption_"
     
     # Format scheduled time
     if post.get('scheduled_time'):
@@ -101,7 +101,7 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
     
     preview_text = f"""
 👁️ *Post Preview* ({post_index + 1}/{len(posts_list)})
-🔍 *Viewing:* {channel_name}
+🔍 *Viewing:* {escape_markdown(channel_name)}
 
 {media_icon} *Media:* {post['media_type'].title()}
 📝 *Caption:* {description_text}
@@ -153,7 +153,7 @@ async def handle_preview_navigation_for_channel(query, user, channel_selection, 
     
     if not pending_posts:
         await query.edit_message_text(
-            f"📭 *No posts found for {channel_name}.*\n\n"
+            f"📭 *No posts found for* {escape_markdown(channel_name)}.\n\n"
             "Upload some media for this channel first using bulk upload (/mode1) or upload with captions (/mode2).",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 Choose Another Channel", callback_data="main_preview")],
@@ -196,7 +196,7 @@ You have {len(channels)} channel(s) configured.
 *Channels:*
 """
         for i, channel in enumerate(channels[:5], 1):  # Show max 5 channels
-            message += f"{i}. 📺 {channel['channel_name']} ({channel['channel_id']})\n"
+            message += f"{i}. 📺 {escape_markdown(channel['channel_name'])} ({escape_markdown(channel['channel_id'])})\n"
         
         if len(channels) > 5:
             message += f"... and {len(channels) - 5} more\n"
@@ -354,6 +354,9 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
     # Add the channel
     success = Database.add_user_channel(user.id, channel_id, channel_name, False)
 
+    # Reset session before replying, so a failed reply cannot leave the state behind
+    Database.update_user_session(user.id, BotStates.IDLE)
+
     nav = InlineKeyboardMarkup([
         [InlineKeyboardButton("📤 Start uploading", callback_data="main_mode1"),
          InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
@@ -383,9 +386,6 @@ async def verify_and_register_channel(update: Update, user, channel_id: str, cha
         await update.message.reply_text(
             "❌ Failed to add channel. It might already exist or there was an error."
         )
-
-    # Reset session
-    Database.update_user_session(user.id, BotStates.IDLE)
 
 async def handle_channel_callback(query, user, data):
     """Handle channel management callbacks"""
@@ -455,8 +455,8 @@ async def handle_channel_callback(query, user, data):
         message = "📺 *Your Channels:*\n\n"
         for i, channel in enumerate(channels, 1):
             message += f"{i}. 📺 Active\n"
-            message += f"   *Name:* {channel['channel_name']}\n"
-            message += f"   *ID:* {channel['channel_id']}\n\n"
+            message += f"   *Name:* {escape_markdown(channel['channel_name'])}\n"
+            message += f"   *ID:* {escape_markdown(channel['channel_id'])}\n\n"
             
         await query.edit_message_text(message, parse_mode='Markdown')
         
@@ -486,10 +486,26 @@ async def handle_channel_callback(query, user, data):
         Database.update_user_session(user.id, BotStates.IDLE)
         await query.edit_message_text("❌ Channel management cancelled.")
 
+async def _cancel_post_jobs(context, post_ids):
+    """Remove the scheduler jobs of these posts (the scheduler skips deleted posts anyway)."""
+    scheduler = context.application.bot_data.get('scheduler') if context and context.application else None
+    if not scheduler:
+        return
+    for post_id in post_ids:
+        try:
+            if hasattr(scheduler, 'cancel_post_job'):
+                await scheduler.cancel_post_job(post_id)
+            elif scheduler.scheduler.get_job(f"post_{post_id}"):
+                scheduler.scheduler.remove_job(f"post_{post_id}")
+        except Exception as e:
+            logger.error(f"Could not cancel job for post {post_id}: {e}")
+
+
 async def handle_channel_selection(query, user, data, context=None):
-    """Handle channel selection for posting"""
+    """Handle channel removal: ask for confirmation, then remove the channel and its pending posts"""
     if data.startswith("remove_channel_"):
-        channel_id = data.replace("remove_channel_", "")
+        confirmed = data.startswith("remove_channel_confirm_")
+        channel_id = data[len("remove_channel_confirm_"):] if confirmed else data[len("remove_channel_"):]
         
         # SECURITY CHECK: Verify user owns the channel before removal
         if not Database.user_has_channel(user.id, channel_id):
@@ -500,12 +516,44 @@ async def handle_channel_selection(query, user, data, context=None):
             )
             return
         
+        channel = next((ch for ch in Database.get_user_channels(user.id) if ch['channel_id'] == channel_id), None)
+        label = escape_markdown(channel['channel_name'] if channel else channel_id)
+        
+        if not confirmed:
+            counts = Database.count_channel_pending_posts(user.id, channel_id)
+            if counts['scheduled'] or counts['queued']:
+                recurring = f" ({counts['recurring']} of them recurring)" if counts['recurring'] else ""
+                posts_text = (f"This channel has *{counts['scheduled']} scheduled* and *{counts['queued']} queued* "
+                              f"post{'s' if counts['scheduled'] + counts['queued'] != 1 else ''}{recurring}. "
+                              "They will be deleted and never published.")
+            else:
+                posts_text = "This channel has no scheduled or queued posts."
+            await query.edit_message_text(
+                f"🗑️ *Remove this channel?*\n{label}\n\n{posts_text}",
+                reply_markup=InlineKeyboardMarkup([
+                    [InlineKeyboardButton("✅ Yes, remove", callback_data=f"remove_channel_confirm_{channel_id}"),
+                     InlineKeyboardButton("❌ Keep it", callback_data="channels_cancel")]
+                ]),
+                parse_mode='Markdown'
+            )
+            return
+        
+        # Delete the posts first, so a job that fires meanwhile finds nothing to publish
+        deleted_ids = Database.delete_channel_pending_posts(user.id, channel_id)
+        await _cancel_post_jobs(context, deleted_ids)
         success = Database.remove_user_channel(user.id, channel_id)
         
+        # An upload step aimed at this channel cannot continue
+        _, session_data = Database.get_user_session(user.id)
+        if session_data and channel_id in (session_data.get('selected_channel_id'), session_data.get('channel_id')):
+            Database.update_user_session(user.id, BotStates.IDLE)
+        
         if success:
-            await query.edit_message_text(f"✅ Channel {channel_id} removed successfully!")
+            deleted_text = (f"\n{len(deleted_ids)} scheduled/queued post{'s' if len(deleted_ids) != 1 else ''} "
+                            f"for it {'were' if len(deleted_ids) != 1 else 'was'} deleted.") if deleted_ids else ""
+            await query.edit_message_text(f"✅ Channel {label} removed.{deleted_text}", parse_mode='Markdown')
         else:
-            await query.edit_message_text(f"❌ Failed to remove channel {channel_id}.")
+            await query.edit_message_text(f"❌ Failed to remove channel {label}.", parse_mode='Markdown')
 
 
 async def channels_handler_inline(query, user):
@@ -531,7 +579,7 @@ async def channels_handler_inline(query, user):
                  f"*Your Channels:*\n"
         
         for i, channel in enumerate(channels[:5], 1):
-            message += f"{i}. 📺 {channel['channel_name']} ({channel['channel_id']})\n"
+            message += f"{i}. 📺 {escape_markdown(channel['channel_name'])} ({escape_markdown(channel['channel_id'])})\n"
         
         if len(channels) > 5:
             message += f"... and {len(channels) - 5} more\n"
@@ -601,7 +649,7 @@ async def stats_channel_details_handler(query, user, channel_id):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            f"*📺 {channel['channel_name']}*\n\n"
+            f"📺 {escape_markdown(channel['channel_name'])}\n\n"
             "No posts found for this channel.",
             reply_markup=reply_markup,
             parse_mode='Markdown'
@@ -615,7 +663,7 @@ async def stats_channel_details_handler(query, user, channel_id):
     failed_posts = [p for p in posts if p['status'] == 'failed']
     
     # Build message
-    message = f"*📺 {channel['channel_name']}*\n\n"
+    message = f"📺 {escape_markdown(channel['channel_name'])}\n\n"
     message += f"*📊 Summary:*\n"
     message += f"• Queued: {len(queued_posts)}\n"
     message += f"• Scheduled: {len(scheduled_posts)}\n" 
@@ -681,7 +729,7 @@ async def help_channel_posts_handler(query, user, channel_id):
     
     if not scheduled_posts:
         message = f"""
-📅 *Scheduled Posts for {channel['channel_name']}*
+📅 *Scheduled Posts for* {escape_markdown(channel['channel_name'])}
 
 ❌ No scheduled posts for this channel.
 
@@ -691,7 +739,7 @@ Use /mode1 or /mode2 to upload and schedule content.
         return
     
     message = f"""
-📅 *Scheduled Posts for {channel['channel_name']}*
+📅 *Scheduled Posts for* {escape_markdown(channel['channel_name'])}
 
 *Total scheduled:* {len(scheduled_posts)} posts
 
@@ -778,7 +826,7 @@ async def prompt_channel_selection_for_mode(update, user_id: int, channels: list
     mode_name = mode_names.get(mode, "Upload")
     message = f"📺 *Select Channel for Mode {mode} ({mode_name}):*\n\n"
     for i, channel in enumerate(channels, 1):
-        message += f"{i}. {channel['channel_name']}\n   ID: `{channel['channel_id']}`\n\n"
+        message += f"{i}. {escape_markdown(channel['channel_name'])}\n   ID: `{channel['channel_id']}`\n\n"
     
     await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
@@ -798,7 +846,7 @@ async def prompt_channel_selection_for_mode_inline(query, user_id: int, channels
     mode_name = mode_names.get(mode, "Upload")
     message = f"📺 *Select Channel for Mode {mode} ({mode_name}):*\n\n"
     for i, channel in enumerate(channels, 1):
-        message += f"{i}. {channel['channel_name']}\n   ID: `{channel['channel_id']}`\n\n"
+        message += f"{i}. {escape_markdown(channel['channel_name'])}\n   ID: `{channel['channel_id']}`\n\n"
     
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
@@ -825,8 +873,17 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
             await query.edit_message_text("❌ Channel not found.")
             return
         
-        # Clear any existing pending posts for this user, mode, and channel to ensure complete separation
-        Database.clear_user_posts(user.id, mode=mode, channel_id=channel_id)
+        # Entering a mode never deletes the queue: posts already queued for this
+        # channel stay and new uploads are added to them. Only uploads an earlier
+        # step left unsaved (e.g. an abandoned Guided upload) are discarded.
+        _, previous_session = Database.get_user_session(user.id)
+        discard_session_uploads(previous_session)
+        queued_count = len(Database.get_pending_posts(user.id, channel_id=channel_id, unscheduled_only=True))
+        queued_note = ""
+        if queued_count:
+            queued_note = (f"\n📦 This channel already has {queued_count} queued post{'s' if queued_count != 1 else ''} - "
+                           f"new uploads are added to them and scheduled together.\n")
+        channel_label = f"{escape_markdown(selected_channel['channel_name'])} ({escape_markdown(selected_channel['channel_id'])})"
         
         # Set up the mode with the selected channel
         if mode == 1:
@@ -838,8 +895,8 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
             
             message = f"""📸 *Bulk Upload*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 Please send me all the photos you want to schedule. You can:
 • Send photos one by one
 • Send multiple photos as an album
@@ -860,8 +917,8 @@ Use /cancel to abort this mode.
             
             message = f"""📝 *Upload with Captions*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 Upload photos one by one with custom descriptions:
 
 1. Send a photo
@@ -886,8 +943,8 @@ Use /cancel to abort this mode.
             
             message = f"""🎯 *Mode 3: Guided Captioning*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 *Step 1: Upload all your media*
 
 Send me all the photos/videos you want to schedule. When you're done, tap "Done Uploading" and I'll guide you through adding captions one by one with previews.
@@ -977,6 +1034,7 @@ async def handle_bulk_edit_mode_channel_selection(query, user, mode, channel_id)
     
     # Get channel name
     channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
+    # Not escaped: prompt_bulk_edit_settings shows it inside a bold heading, where escapes are not allowed
     channel_name = channel['channel_name'] if channel else f"Channel {channel_id}"
     
     if mode == "mode1":
@@ -1068,7 +1126,7 @@ async def show_channel_overdue_posts(query, user, channel_id: str):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-📺 *{channel_name} - Overdue Posts*
+📺 {escape_markdown(channel_name)} - *Overdue Posts*
 
 *Total overdue:* {len(overdue_posts)}
 
@@ -1107,7 +1165,7 @@ async def handle_editposts_channel_selection(query, user, channel_id):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"✏️ *Edit Posts - {channel_name}*\n\n"
+                f"✏️ *Edit Posts* - {escape_markdown(channel_name)}\n\n"
                 "No scheduled Mode 2 posts found for editing.",
                 reply_markup=reply_markup,
                 parse_mode='Markdown'

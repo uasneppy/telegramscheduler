@@ -1354,6 +1354,46 @@ class Database:
         return count
 
     @staticmethod
+    def media_file_in_use(file_path: str) -> bool:
+        """True if any post row (any status) uses this file, directly or in an album bundle.
+
+        Used before deleting an upload that may be shared, so a file is only
+        removed once nothing refers to it.
+        """
+        if not file_path:
+            return False
+        from config import DATA_DIR
+
+        def _real(path):
+            return os.path.realpath(path if os.path.isabs(path) else os.path.join(DATA_DIR, path))
+
+        target = _real(file_path)
+        # Upload names are unique, so rows that can match contain the file's name;
+        # bundles are JSON, where the name appears JSON-escaped
+        name = os.path.basename(target)
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute('SELECT file_path FROM posts WHERE file_path = ? OR file_path LIKE ?',
+                           (file_path, f"%{name}"))
+            if any(row[0] and _real(row[0]) == target for row in cursor.fetchall()):
+                return True
+            cursor.execute('SELECT media_bundle_json FROM posts WHERE media_bundle_json LIKE ?',
+                           (f"%{json.dumps(name)[1:-1]}%",))
+            for (bundle_json,) in cursor.fetchall():
+                try:
+                    items = json.loads(bundle_json)
+                except (ValueError, TypeError):
+                    continue
+                for item in items if isinstance(items, list) else []:
+                    path = item.get('file_path') if isinstance(item, dict) else None
+                    if path and _real(path) == target:
+                        return True
+            return False
+        finally:
+            conn.close()
+
+    @staticmethod
     def clear_user_posts(user_id: int, mode: Optional[int] = None, channel_id: Optional[str] = None):
         """Clear a user's unscheduled pending posts (scheduled posts are preserved)."""
         return Database._clear_pending_posts(user_id, scheduled=False, mode=mode, channel_id=channel_id)
@@ -1877,6 +1917,52 @@ class Database:
             conn.close()
             return False
     
+    @staticmethod
+    def count_channel_pending_posts(user_id: int, channel_id: str) -> Dict[str, int]:
+        """Counts of a user's pending posts for one channel: scheduled, queued and recurring.
+
+        recurring is a subset of scheduled + queued. Shown before the channel is removed.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT
+                COALESCE(SUM(CASE WHEN scheduled_time IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN scheduled_time IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_recurring THEN 1 ELSE 0 END), 0)
+            FROM posts
+            WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        scheduled, queued, recurring = cursor.fetchone()
+        conn.close()
+        return {'scheduled': scheduled, 'queued': queued, 'recurring': recurring}
+
+    @staticmethod
+    def delete_channel_pending_posts(user_id: int, channel_id: str) -> List[int]:
+        """Soft-delete a user's pending (scheduled and queued) posts for one channel.
+
+        Used when the channel is removed, so its posts are not published (and
+        do not fail) later; like the bot's other deletes they cannot be restored
+        from the web board, since the channel is gone. Returns the ids of the deleted posts so their jobs
+        can be cancelled; purge_deleted_posts removes rows and files later.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT id FROM posts WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        post_ids = [row[0] for row in cursor.fetchall()]
+        if post_ids:
+            placeholders = ','.join('?' * len(post_ids))
+            cursor.execute(f'''
+                UPDATE posts SET status = 'deleted', deleted_from_status = NULL
+                WHERE user_id = ? AND status = 'pending' AND id IN ({placeholders})
+            ''', [user_id] + post_ids)
+            conn.commit()
+        conn.close()
+        logger.info(f"Deleted {len(post_ids)} pending posts of channel {channel_id} for user {user_id}")
+        return post_ids
+
     @staticmethod
     def remove_user_channel(user_id: int, channel_id: str) -> bool:
         """Remove a channel for a user"""

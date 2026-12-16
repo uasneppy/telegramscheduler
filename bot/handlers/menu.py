@@ -19,7 +19,7 @@ def build_main_menu(user):
             [InlineKeyboardButton("❓ Help", callback_data="main_help")]
         ]
         message = (
-            f"👋 *Welcome, {escape_markdown(user.first_name or 'there')}!*\n\n"
+            f"👋 *Welcome,* {escape_markdown(user.first_name or 'there')}!\n\n"
             "I schedule posts to your Telegram channels - bulk uploads, "
             "captions, albums, recurring posts and more.\n\n"
             "*Let's set up your first channel:*\n\n"
@@ -72,7 +72,7 @@ def build_main_menu(user):
     ])
 
     message = (
-        f"👋 *Hi, {escape_markdown(user.first_name or 'there')}!*\n\n"
+        f"👋 *Hi,* {escape_markdown(user.first_name or 'there')}!\n\n"
         f"{summary}\n\n"
         "Choose an action:"
     )
@@ -188,7 +188,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • `/clearqueue` - Clear pending (unscheduled) posts
 • `/clearscheduled` - Clear scheduled posts
 {web_line}• `/reset` - Clear all user data
-• `/cancel` - Cancel current operation
+• `/cancel` - Leave the current step (queued posts are kept)
 • `/help` - This comprehensive help
 
 *🕐 Scheduling Options:*
@@ -526,7 +526,7 @@ async def help_handler_inline(query, user):
 • `/channels` - Manage channels
 • `/stats` - View statistics
 • `/reset` - Clear all data
-• `/cancel` - Cancel operation
+• `/cancel` - Leave the current step (queued posts are kept)
 • `/help` - Show help
 
 Choose a topic for detailed help:
@@ -779,36 +779,36 @@ async def handle_help_callback(query, user, data):
     
     if topic == "mode1":
         message = """
-📸 **Bulk Upload Help**
+📸 *Bulk Upload Help*
 
-**Perfect for:** Multiple photos without descriptions
+*Perfect for:* Multiple photos without descriptions
 
-**📋 Steps:**
+*📋 Steps:*
 1. Use `/mode1` or click Mode 1 button
 2. Send photos one by one (just send, no text)
 3. When done, use `/schedule` command
 4. Choose your scheduling options
 5. Select target channel
 
-**⚡ Features:**
+*⚡ Features:*
 • Fast bulk uploading
 • Automatic time distribution
 • One-click scheduling
 • Perfect for photo dumps
 
-**💡 Tips:**
+*💡 Tips:*
 • Send photos in the order you want them posted
-• Use /cancel to start over
+• Use /cancel to stop uploading (photos already received stay queued)
 • Maximum file size: 10MB per photo
 """
         
     elif topic == "mode2":
         message = """
-📝 **Upload with Captions Help**
+📝 *Upload with Captions Help*
 
-**Perfect for:** Photos with custom descriptions
+*Perfect for:* Photos with custom descriptions
 
-**📋 Steps:**
+*📋 Steps:*
 1. Use `/mode2` or click Mode 2 button
 2. Send a photo
 3. Type description for that photo
@@ -816,13 +816,13 @@ async def handle_help_callback(query, user, data):
 5. Use `/finish` when done uploading
 6. Use `/schedule` to set posting times
 
-**⚡ Features:**
+*⚡ Features:*
 • Custom descriptions per photo
 • Review each post individually
 • Edit descriptions before scheduling
 • Perfect for curated content
 
-**💡 Tips:**
+*💡 Tips:*
 • Descriptions can be any length
 • Use /finish before scheduling
 • Can mix photos with/without descriptions
@@ -830,25 +830,25 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "channels":
         message = """
-📺 **Channels Management Help**
+📺 *Channels Management Help*
 
-**🔧 Setup:**
+*🔧 Setup:*
 1. Go to your Telegram channel
 2. Add your bot as administrator
 3. Give it "Post Messages" permission
 4. Use `/channels` to add the channel
 
-**📝 Channel ID Formats:**
-• **Public:** @channelname
-• **Private:** -1001234567890 (get from web.telegram.org)
+*📝 Channel ID Formats:*
+• *Public:* @channelname
+• *Private:* -1001234567890 (get from web.telegram.org)
 
-**⚙️ Features:**
+*⚙️ Features:*
 • Multiple channels per user
 • Set default channel
 • Switch between channels
 • Remove unused channels
 
-**💡 Tips:**
+*💡 Tips:*
 • First channel is auto-set as default
 • Bot needs admin rights to post
 • Can post to groups too (same setup)
@@ -856,32 +856,32 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "recurring":
         message = """
-🔄 **Recurring Posts Help**
+🔄 *Recurring Posts Help*
 
-**🎯 Two Recurring Modes:**
-• **Bulk recurring:** Upload multiple posts, schedule as recurring set
-• **Individual recurring:** `/recurring` command for single post repeating
+*🎯 Two Recurring Modes:*
+• *Bulk recurring:* Upload multiple posts, schedule as recurring set
+• *Individual recurring:* `/recurring` command for single post repeating
 
-**📋 How to set up bulk recurring:**
+*📋 How to set up bulk recurring:*
 1. Upload photos (Mode 1 or 2)
 2. Use `/schedule` command
 3. Choose "Recurring Schedule" option
 4. Set interval (hours between posts)
 5. Set end condition (count or date)
 
-**📋 How to set up individual recurring:**
+*📋 How to set up individual recurring:*
 1. Use `/recurring` command
 2. Upload one media file with description
 3. Choose frequency (daily, weekly, custom)
 4. Set end condition
 
-**⚙️ Options:**
-• **Interval:** 1-168 hours (1 week max)
-• **End by count:** Stop after X posts
-• **End by date:** Stop on specific date
-• **No end:** Continue until manually stopped
+*⚙️ Options:*
+• *Interval:* 1-168 hours (1 week max)
+• *End by count:* Stop after X posts
+• *End by date:* Stop on specific date
+• *No end:* Continue until manually stopped
 
-**💡 Use cases:**
+*💡 Use cases:*
 • Daily motivational quotes
 • Weekly product showcases
 • Regular announcements
@@ -890,29 +890,29 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "management":
         message = """
-🔧 **Management Commands Help**
+🔧 *Management Commands Help*
 
-**📊 Statistics & Monitoring:**
+*📊 Statistics & Monitoring:*
 • `/stats` - Detailed statistics with channel breakdowns
 • View queued, scheduled, posted, and failed posts
 • Access individual post editing and management
 
-**🔄 Post Recovery:**
+*🔄 Post Recovery:*
 • `/retry` - Retry failed posts (individual/bulk/by channel)
 • Smart retry logic resets failed posts to pending
 
-**🗑️ Clearing Commands:**
+*🗑️ Clearing Commands:*
 • `/clearqueue` - Clear pending (unscheduled) posts
 • `/clearscheduled` - Clear scheduled posts (all or by channel)
 • `/reset` - Clear ALL user data (complete reset)
 
-**⚙️ Advanced Features:**
+*⚙️ Advanced Features:*
 • Custom date scheduling (YYYY-MM-DD HH:MM format)
 • Multi-channel post management
 • Timezone-aware scheduling (Kyiv time)
 • Failed post automatic detection and recovery
 
-**💡 Pro Tips:**
+*💡 Pro Tips:*
 • Use `/stats` regularly to monitor post performance
 • `/retry` is perfect for network failures or API issues
 • Clear commands have confirmation dialogs for safety
@@ -920,36 +920,36 @@ async def handle_help_callback(query, user, data):
         
     elif topic == "batches":
         message = """
-📊 **Batch System Help**
+📊 *Batch System Help*
 
-**🎯 What are batches?**
+*🎯 What are batches?*
 Advanced multi-channel posting system for complex campaigns
 
-**📋 How to use `/multibatch`:**
+*📋 How to use `/multibatch`:*
 1. Create new batch with name
 2. Add posts using Mode 1 or Mode 2 workflows
 3. Assign posts to different channels
 4. Schedule entire batch with unified timing
 
-**⚡ Batch Features:**
+*⚡ Batch Features:*
 • Multiple channels in one batch
 • Mixed Mode 1 and Mode 2 content
 • Independent scheduling per batch
 • Batch-wide management and editing
 
-**🔧 Batch Management:**
+*🔧 Batch Management:*
 • View all batches with post counts
 • Edit batch contents before scheduling
 • Delete unused batches
 • Schedule batches independently
 
-**💡 Perfect for:**
+*💡 Perfect for:*
 • Multi-channel marketing campaigns
 • Coordinated product launches
 • Event announcements across channels
 • Complex content distribution strategies
 
-**⚙️ Advanced:**
+*⚙️ Advanced:*
 • Batches are completely isolated from regular modes
 • Can run multiple batches simultaneously
 • Each batch maintains its own scheduling queue

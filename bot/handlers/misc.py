@@ -32,7 +32,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     # MODE2_DESCRIPTION is no longer used since we do instant saving with captions
     # However, we need to handle album captions in MODE2_PHOTOS state
-    if mode == BotStates.MODE2_PHOTOS and session_data.get('pending_album_post_id'):
+    if mode == BotStates.MODE2_PHOTOS and album_upload_in_progress(context):
+        # The caption arrived before the album finished downloading
+        await handle_early_album_caption(update, context, text)
+    elif mode == BotStates.MODE2_PHOTOS and session_data.get('pending_album_post_id'):
         await handle_album_caption_input(update, user, text, session_data)
     elif mode == BotStates.BATCH_MODE2_DESCRIPTION:
         await handle_batch_mode2_description(update, user, text, session_data)
@@ -88,6 +91,11 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif mode == BotStates.MODE3_CAPTIONING:
         # Handle Mode 3 caption input
         await handle_mode3_caption_input(update, user, session_data, context)
+    elif mode == BotStates.MODE2_PHOTOS:
+        await update.message.reply_text(
+            "📝 To caption a photo or video, send the caption together with it (in the media's caption field).\n"
+            "For an album, send the album first and then type its caption."
+        )
     else:
         await update.message.reply_text(
             "I'm not sure what to do with this message. Use /help for available commands."
@@ -104,7 +112,8 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
         if len(text.strip()) != 16 or text.count('-') != 2 or text.count(':') != 1:
             await update.message.reply_text(
                 "❌ Invalid format. Please use: `YYYY-MM-DD HH:MM`\n\n"
-                "Example: `2025-07-25 14:30`"
+                "Example: `2025-07-25 14:30`",
+                parse_mode='Markdown'
             )
             return
         
@@ -157,6 +166,9 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
             except Exception as e:
                 logger.error(f"Failed to reschedule post {post_id}: {e}")
         
+        # Reset user session before replying, so a failed reply cannot leave the state behind
+        Database.update_user_session(user.id, BotStates.IDLE)
+        
         # Get post details for confirmation
         conn = Database.get_connection()
         cursor = conn.cursor()
@@ -179,8 +191,8 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
             
             await update.message.reply_text(
                 f"✅ *Post Updated Successfully!*\n\n"
-                f"*Post #{post_id}:* {desc_text}\n"
-                f"*Channel:* {channel_name}\n"
+                f"*Post #{post_id}:* {escape_markdown(desc_text)}\n"
+                f"*Channel:* {escape_markdown(channel_name or '')}\n"
                 f"*New Schedule:* {scheduled_dt.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n\n"
                 "The post will be published at the new time.",
                 parse_mode='Markdown'
@@ -190,13 +202,11 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
                 f"✅ Post #{post_id} schedule updated to {scheduled_dt.strftime('%Y-%m-%d %H:%M')} (Kyiv)!"
             )
         
-        # Reset user session
-        Database.update_user_session(user.id, BotStates.IDLE)
-        
     except ValueError:
         await update.message.reply_text(
             "❌ Invalid date/time format. Please use: `YYYY-MM-DD HH:MM`\n\n"
-            "Example: `2025-07-25 14:30`"
+            "Example: `2025-07-25 14:30`",
+            parse_mode='Markdown'
         )
     except Exception as e:
         logger.error(f"Error updating post schedule: {e}")
@@ -205,7 +215,13 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
         )
 
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /cancel command"""
+    """Handle /cancel: leave the current step without touching saved posts.
+
+    Queued and scheduled posts (and their jobs) are kept - /clearqueue and
+    /clearscheduled are the commands that delete them. Only uploads the
+    current step never saved as a post (Guided uploads not yet captioned, a
+    recurring upload still waiting for its description) are discarded.
+    """
     user = update.effective_user
     mode, session_data = Database.get_user_session(user.id)
     
@@ -213,19 +229,19 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nothing to cancel.")
         return
     
-    # Cancel any scheduled posts
-    # Get scheduler from application context
-    if context and context.application:
-        scheduler = context.application.bot_data.get('scheduler')
-        if scheduler:
-            scheduler.cancel_user_posts(user.id)
-    
-    # Reset user session
+    # Reset first so a failed reply can never leave the user stuck in the step
     Database.update_user_session(user.id, BotStates.IDLE)
+    discarded = discard_session_uploads(session_data)
+    
+    discarded_text = ""
+    if discarded:
+        discarded_text = f"{discarded} unsaved upload{'s' if discarded != 1 else ''} from this step {'were' if discarded != 1 else 'was'} discarded.\n"
     
     await update.message.reply_text(
-        "❌ *Operation Cancelled*\n\n"
-        "All pending posts have been cleared.",
+        "❌ *Cancelled*\n\n"
+        "You're out of the current step.\n"
+        f"{discarded_text}"
+        "Your queued and scheduled posts were not touched - use /clearqueue or /clearscheduled to remove them.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📤 Bulk upload", callback_data="main_mode1"),
              InlineKeyboardButton("📝 With captions", callback_data="main_mode2")],
@@ -358,12 +374,21 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
         # Process description input
         new_description = text.strip() if text.strip().lower() != 'skip' else None
         
+        too_long = caption_length_error(new_description)
+        if too_long:
+            # Keep waiting for a shorter description
+            await update.message.reply_text(too_long, parse_mode='Markdown')
+            return
+        
         # Update the post description in database
         success = Database.update_post_description(post_id, new_description, user_id=user.id)
         
         if not success:
             await update.message.reply_text("❌ Failed to update post description. Please try again.")
             return
+        
+        # Reset user session before replying, so a failed reply cannot leave the state behind
+        Database.update_user_session(user.id, BotStates.IDLE)
         
         # Get post details for confirmation
         conn = Database.get_connection()
@@ -387,8 +412,8 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
             
             await update.message.reply_text(
                 f"✅ *Post Description Updated Successfully!*\n\n"
-                f"*Post #{post_id}:* {channel_name}\n"
-                f"*New Description:* {desc_text}\n\n"
+                f"*Post #{post_id}:* {escape_markdown(channel_name)}\n"
+                f"*New Description:* {escape_markdown(desc_text)}\n\n"
                 "The post description has been updated.",
                 parse_mode='Markdown'
             )
@@ -396,9 +421,6 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
             await update.message.reply_text(
                 f"✅ Post #{post_id} description updated successfully!"
             )
-        
-        # Reset user session
-        Database.update_user_session(user.id, BotStates.IDLE)
         
     except Exception as e:
         logger.error(f"Error updating post description: {e}")
@@ -423,7 +445,7 @@ def build_retry_menu(user):
     if not failed_posts:
         keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]])
         return (
-            "✅ **No Failed Posts**\n\n"
+            "✅ *No Failed Posts*\n\n"
             "You don't have any failed posts to retry.\n"
             "All your posts were published successfully!",
             keyboard
@@ -484,17 +506,17 @@ def build_retry_menu(user):
     channels_text = ", ".join(posts_by_channel.keys())
     
     message = f"""
-🔄 **Failed Posts Recovery**
+🔄 *Failed Posts Recovery*
 
-Found **{total_failed}** failed posts across channels:
-{channels_text}
+Found *{total_failed}* failed posts across channels:
+{escape_markdown(channels_text)}
 
-**Options:**
-• **Individual:** Select specific posts to retry
-• **Bulk:** Retry all failed posts at once
-• **Channel:** Retry all posts from specific channels
+*Options:*
+• *Individual:* Select specific posts to retry
+• *Bulk:* Retry all failed posts at once
+• *Channel:* Retry all posts from specific channels
 
-**What happens when you retry:**
+*What happens when you retry:*
 • Failed posts are reset to pending status
 • They will be rescheduled automatically
 • Original scheduling time and descriptions are preserved
@@ -520,8 +542,8 @@ async def handle_retry_callback(query, user, data):
                 success_count += 1
 
         await query.edit_message_text(
-            f"✅ **Retry Complete**\n\n"
-            f"Successfully reset **{success_count}** failed posts to pending status.\n"
+            f"✅ *Retry Complete*\n\n"
+            f"Successfully reset *{success_count}* failed posts to pending status.\n"
             f"They will be automatically rescheduled and posted.\n\n"
             f"Use /stats to monitor their progress.",
             parse_mode='Markdown'
@@ -532,14 +554,14 @@ async def handle_retry_callback(query, user, data):
 
         if Database.retry_failed_post(post_id, user.id):
             await query.edit_message_text(
-                f"✅ **Post Retry Successful**\n\n"
+                f"✅ *Post Retry Successful*\n\n"
                 f"Post #{post_id} has been reset to pending status and will be rescheduled automatically.\n\n"
                 f"Use /stats to monitor its progress.",
                 parse_mode='Markdown'
             )
         else:
             await query.edit_message_text(
-                f"❌ **Retry Failed**\n\n"
+                f"❌ *Retry Failed*\n\n"
                 f"Could not retry post #{post_id}. It may not exist or is not in failed status.",
                 parse_mode='Markdown'
             )
@@ -577,7 +599,7 @@ async def handle_retry_callback(query, user, data):
         reply_markup = InlineKeyboardMarkup(keyboard)
         
         await query.edit_message_text(
-            "📺 **Select Channel to Retry**\n\n"
+            "📺 *Select Channel to Retry*\n\n"
             "Choose which channel's failed posts to retry:",
             reply_markup=reply_markup,
             parse_mode='Markdown'
@@ -612,8 +634,8 @@ async def handle_retry_callback(query, user, data):
         channel_name = next((ch['channel_name'] for ch in channels if ch['channel_id'] == channel_id), f"Channel {channel_id}")
         
         await query.edit_message_text(
-            f"✅ **Channel Retry Complete**\n\n"
-            f"Successfully reset **{success_count}** failed posts from **{channel_name}** to pending status.\n"
+            f"✅ *Channel Retry Complete*\n\n"
+            f"Successfully reset *{success_count}* failed posts from {escape_markdown(channel_name)} to pending status.\n"
             f"They will be automatically rescheduled and posted.\n\n"
             f"Use /stats to monitor their progress.",
             parse_mode='Markdown'
@@ -956,7 +978,7 @@ async def handle_backup_callback(query, user, data):
             
             await query.edit_message_text(
                 f"📦 *Backup Details*\n\n"
-                f"*Name:* {backup['name']}\n"
+                f"*Name:* {escape_markdown(backup['name'])}\n"
                 f"*Created:* {backup['created_at'][:16]}\n"
                 f"*Posts:* {backup['post_count']}\n\n"
                 f"What would you like to do?",
@@ -1048,7 +1070,7 @@ async def handle_restore_callback(query, user, data):
         current_info = f"{len(current_posts)} posts" if current_posts else "No posts"
         
         await query.edit_message_text(
-            f"🔄 *Restore Backup: {escape_markdown(backup_name)}*\n\n"
+            f"🔄 *Restore Backup:* {escape_markdown(backup_name)}\n\n"
             f"*Current Schedule:* {current_info}\n\n"
             f"How would you like to restore?\n\n"
             f"• *Replace:* Delete current posts and restore backup\n"
@@ -1085,8 +1107,8 @@ async def handle_restore_callback(query, user, data):
             
             await query.edit_message_text(
                 f"✅ *Backup Restored Successfully!*\n\n"
-                f"*Backup:* {backup_name}\n"
-                f"*Result:* {message}\n"
+                f"*Backup:* {escape_markdown(backup_name)}\n"
+                f"*Result:* {escape_markdown(message)}\n"
                 f"*Mode:* Posts {mode_text} your schedule\n\n"
                 f"Your posts have been restored and will be posted according to their original schedule.",
                 reply_markup=reply_markup,
@@ -1095,7 +1117,7 @@ async def handle_restore_callback(query, user, data):
         else:
             await query.edit_message_text(
                 f"❌ *Restore Failed*\n\n"
-                f"*Error:* {message}\n\n"
+                f"*Error:* {escape_markdown(message)}\n\n"
                 f"Please try again or contact support if the issue persists.",
                 parse_mode='Markdown'
             )
@@ -1119,6 +1141,9 @@ async def handle_backup_name_input(update: Update, user, text: str):
     # Create backup
     success = Database.create_backup(user.id, backup_name)
     
+    # Reset user session before replying, so a failed reply cannot leave the state behind
+    Database.update_user_session(user.id, BotStates.IDLE)
+    
     if success:
         keyboard = [
             [InlineKeyboardButton("📋 View Backups", callback_data="backup_list")],
@@ -1129,7 +1154,7 @@ async def handle_backup_name_input(update: Update, user, text: str):
         
         await update.message.reply_text(
             f"✅ *Backup Created Successfully!*\n\n"
-            f"*Name:* {backup_name}\n"
+            f"*Name:* {escape_markdown(backup_name)}\n"
             f"*Posts Backed Up:* {len(Database.get_scheduled_posts_for_channel(user.id))}\n\n"
             f"Your scheduled posts are now safely backed up and can be restored anytime.",
             reply_markup=reply_markup,
@@ -1138,14 +1163,12 @@ async def handle_backup_name_input(update: Update, user, text: str):
     else:
         await update.message.reply_text(
             f"❌ *Backup Failed*\n\n"
-            f"Could not create backup '{backup_name}'. This might be due to:\n"
+            f"Could not create backup '{escape_markdown(backup_name)}'. This might be due to:\n"
             f"• Backup name already exists\n"
             f"• Database error\n\n"
-            f"Please try again with a different name:"
+            f"Use /backup to try again with a different name.",
+            parse_mode='Markdown'
         )
-    
-    # Reset user session
-    Database.update_user_session(user.id, BotStates.IDLE)
 
 def build_settings_view(user):
     """Build the settings panel: (message, reply_markup).
