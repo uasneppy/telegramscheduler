@@ -1910,7 +1910,8 @@ class PostScheduler:
                 media_group.append(media_cls(
                     media=source[1],
                     caption=description if first else None,
-                    caption_entities=caption_entities if first else None
+                    caption_entities=caption_entities if first else None,
+                    **album_item_kwargs(options, media_type, first)
                 ))
                 continue
             with open(source[1], 'rb') as f:

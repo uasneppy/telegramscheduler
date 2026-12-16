@@ -123,8 +123,14 @@ def test_document_gets_silent_and_protect_but_no_spoiler():
     assert "has_spoiler" not in kwargs and "show_caption_above_media" not in kwargs
 
 
-def test_album_options_on_the_group_and_on_each_item():
-    post_id = insert_post(get_current_kyiv_time(), **album_columns(3))
+def _album_kept_on_telegram(size):
+    items = [{"file_path": None, "file_id": f"AgAD{i}", "media_type": "photo"} for i in range(size)]
+    return {"media_type": "album", "file_path": None, "media_bundle_json": json.dumps(items)}
+
+
+@pytest.mark.parametrize("columns", [album_columns, _album_kept_on_telegram], ids=["files", "file_ids"])
+def test_album_options_on_the_group_and_on_each_item(columns):
+    post_id = insert_post(get_current_kyiv_time(), **columns(3))
     _set(silent=True, protect=True, spoiler=True, caption_above=True)
     bot = OptionsBot()
     p = publisher(bot)

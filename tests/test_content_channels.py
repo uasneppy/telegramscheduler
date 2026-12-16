@@ -193,8 +193,9 @@ def test_with_captions_photo_and_caption_go_to_three_channels():
 def test_text_post_goes_to_each_picked_channel():
     user = FakeUser()
     _pick(user, 1, A, C)
-    run(send_text(user, "Same words"))
-    query = run(press(user, "txp_save"))
+    message = run(send_text(user, "Same words"))
+    (save, _drop), = message.sent[-1][2]["reply_markup"].inline_keyboard
+    query = run(press(user, save.callback_data))
 
     posts = _pending(user)
     assert sorted(p["channel_id"] for p in posts) == [A, C]

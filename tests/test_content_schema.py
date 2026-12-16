@@ -184,3 +184,36 @@ def test_backups_keep_text_posts_file_ids_and_buttons():
     big = next(p for p in restored if p["media_type"] == "video")
     assert big["file_id"] == "BAAD" and big["file_unique_id"] == "u9" and big["status"] == "pending"
     assert {text_id, big_id}.isdisjoint(result["restored_ids"])
+
+
+def _backup_and_restore_album(items):
+    Database.add_user_channel(1, "-1001", "Alpha")
+    Database.add_post(1, None, media_type="album", channel_id="-1001",
+                      media_bundle_json=json.dumps(items))
+    assert Database.save_backup(1, "albums")
+    conn = Database.get_connection()
+    conn.execute("DELETE FROM posts")
+    conn.commit()
+    conn.close()
+    return Database.restore_backup_detailed(1, backup_name="albums")
+
+
+def test_backups_restore_an_album_kept_only_on_telegram():
+    items = [{"media_type": "photo", "file_path": None, "file_id": "AgAD1"},
+             {"media_type": "video", "file_path": None, "file_id": "BAAD2"}]
+
+    result = _backup_and_restore_album(items)
+
+    assert result["ok"] and result["restored"] == 1 and result["missing_skipped"] == 0
+    (post,) = [Database.get_post_by_id(i) for i in result["restored_ids"]]
+    assert post["status"] == "pending" and post["media_type"] == "album"
+    assert [i["file_id"] for i in json.loads(post["media_bundle_json"])] == ["AgAD1", "BAAD2"]
+
+
+def test_backups_skip_an_album_with_an_item_that_has_no_file_and_no_id():
+    items = [{"media_type": "photo", "file_path": None, "file_id": "AgAD1"},
+             {"media_type": "photo", "file_path": "/nowhere/gone.jpg"}]
+
+    result = _backup_and_restore_album(items)
+
+    assert result["restored"] == 0 and result["missing_skipped"] == 1

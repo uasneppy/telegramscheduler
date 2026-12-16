@@ -35,6 +35,13 @@ def _start_mode(user, mode):
     run(press(user, f"mode{mode}_channel_{CHANNEL}", FakeContext()))
 
 
+def _offer_button(message, action="save"):
+    """The callback of the offer's Queue (save) or No (drop) button."""
+    markup = message.sent[-1][2]["reply_markup"]
+    (save, drop), = markup.inline_keyboard
+    return (save if action == "save" else drop).callback_data
+
+
 def _posts(user):
     return Database.get_pending_posts(user.id, unscheduled_only=True)
 
@@ -60,7 +67,7 @@ def test_text_in_bulk_mode_is_offered_then_queued_with_its_formatting():
     assert "text post" in offer_text and offer_kwargs["parse_mode"] == "HTML"
     assert "Chan" in offer_text
 
-    query = run(press(user, "txp_save"))
+    query = run(press(user, _offer_button(message)))
 
     (post,) = _posts(user)
     row = Database.get_post_by_id(post["id"])
@@ -70,7 +77,7 @@ def test_text_in_bulk_mode_is_offered_then_queued_with_its_formatting():
     assert row["channel_id"] == CHANNEL and row["mode"] == 1
     assert "Text post queued" in query.last_text() and "&lt;news&gt;" in query.last_text()
     mode, session = Database.get_user_session(user.id)
-    assert mode == BotStates.MODE1_PHOTOS and "pending_text_post" not in session
+    assert mode == BotStates.MODE1_PHOTOS and session["pending_text_posts"] == {}
     assert session["media_items"][-1]["media_type"] == "text"
 
 
@@ -80,14 +87,41 @@ def test_declined_text_is_not_queued():
 
     message = run(send_text(user, "just chatting"))
     assert "caption a photo" in message.sent[-1][1]  # the With-captions hint stays
-    query = run(press(user, "txp_drop"))
+    query = run(press(user, _offer_button(message, "drop")))
 
     assert _posts(user) == []
     assert "Not queued" in query.last_text()
-    assert "pending_text_post" not in Database.get_user_session(user.id)[1]
-    # A second press of the old button does nothing
-    late = run(press(user, "txp_save"))
+    assert not Database.get_user_session(user.id)[1].get("pending_text_posts")
+    # A second press of the old offer's buttons does nothing
+    late = run(press(user, _offer_button(message)))
     assert "no longer waiting" in late.alert()
+    assert _posts(user) == []
+
+
+def test_each_offer_queues_its_own_text_even_after_more_text_arrives():
+    user = FakeUser()
+    _start_mode(user, 1)
+    first = run(send_text(user, "first words"))
+    second = run(send_text(user, "second words"))
+
+    run(press(user, _offer_button(first)))
+    assert [p["description"] for p in _posts(user)] == ["first words"]
+    # The first offer's button can't be used twice
+    assert "no longer waiting" in run(press(user, _offer_button(first))).alert()
+
+    run(press(user, _offer_button(second, "drop")))
+    assert [p["description"] for p in _posts(user)] == ["first words"]
+
+
+def test_a_button_from_an_older_upload_does_not_queue_new_text():
+    user = FakeUser()
+    _start_mode(user, 1)
+    old = run(send_text(user, "old words"))
+    run(press(user, _offer_button(old, "drop")))
+    run(send_text(user, "new words"))
+
+    assert "no longer waiting" in run(press(user, _offer_button(old))).alert()
+    assert "no longer waiting" in run(press(user, "txp_save")).alert()  # a button from before tokens
     assert _posts(user) == []
 
 
@@ -98,14 +132,14 @@ def test_text_over_4096_characters_is_refused():
     message = run(send_text(user, "x" * 4097))
 
     assert "4096" in message.sent[-1][1]
-    assert "pending_text_post" not in Database.get_user_session(user.id)[1]
+    assert not Database.get_user_session(user.id)[1].get("pending_text_posts")
 
 
 def test_long_text_up_to_4096_is_accepted():
     user = FakeUser()
     _start_mode(user, 1)
-    run(send_text(user, "y" * 3000))
-    run(press(user, "txp_save"))
+    message = run(send_text(user, "y" * 3000))
+    run(press(user, _offer_button(message)))
     assert Database.get_post_by_id(_posts(user)[0]["id"])["description"] == "y" * 3000
 
 

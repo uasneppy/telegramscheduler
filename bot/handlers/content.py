@@ -10,6 +10,7 @@ session is then queued once per channel, the posts sharing the same files.
 """
 
 import html
+import secrets
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -147,6 +148,8 @@ async def _back_to_single_picker(query, user, mode):
 
 # --- text posts ---------------------------------------------------------------------------
 
+_MAX_TEXT_OFFERS = 10
+
 async def offer_text_post(update, user, mode, session_data):
     """Text sent in an upload mode: offer to queue it as a text post (nothing is queued yet)."""
     message = update.message
@@ -161,7 +164,15 @@ async def offer_text_post(update, user, mode, session_data):
     if not channel_ids:
         await message.reply_text("❌ No channel selected. Please use /mode1 or /mode2 to start again.")
         return
-    session_data['pending_text_post'] = {'text': text, 'entities': entities_to_json(message.entities)}
+    # Each offer gets its own token, so a button queues the text it was offered for, even
+    # when the user sends more text before answering. Only the newest few are kept.
+    # Random, so a button left over from an earlier upload never matches a new offer.
+    token = secrets.token_hex(4)
+    offers = dict(session_data.get('pending_text_posts') or {})
+    offers[token] = {'text': text, 'entities': entities_to_json(message.entities)}
+    for old_token in list(offers)[:-_MAX_TEXT_OFFERS]:  # oldest first
+        del offers[old_token]
+    session_data['pending_text_posts'] = offers
     Database.update_user_session(user.id, mode, session_data)
     names = ", ".join(html.escape(name) for name in channel_names(user.id, channel_ids))
     hint = ""
@@ -171,16 +182,24 @@ async def offer_text_post(update, user, mode, session_data):
     await message.reply_text(
         f"📝 Queue this message as a <b>text post</b> for {names}?{hint}",
         reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("📝 Queue as text post", callback_data="txp_save"),
-            InlineKeyboardButton("✖️ No", callback_data="txp_drop"),
+            InlineKeyboardButton("📝 Queue as text post", callback_data=f"txp_save_{token}"),
+            InlineKeyboardButton("✖️ No", callback_data=f"txp_drop_{token}"),
         ]]),
         parse_mode='HTML',
     )
 
 
-async def _save_text_post(query, user):
+def _take_offer(session: dict, token: str):
+    """Remove and return the text offered under this token (None when it is no longer waiting)."""
+    offers = dict(session.get('pending_text_posts') or {})
+    pending = offers.pop(token, None)
+    session['pending_text_posts'] = offers
+    return pending
+
+
+async def _save_text_post(query, user, token: str):
     mode, session = Database.get_user_session(user.id)
-    pending = session.get('pending_text_post') if mode in _UPLOAD_MODES else None
+    pending = _take_offer(session, token) if mode in _UPLOAD_MODES else None
     if not pending:
         await query.answer("That text is no longer waiting. Send it again.", show_alert=True)
         return
@@ -191,7 +210,6 @@ async def _save_text_post(query, user):
     post_ids, skipped = add_post_copies(
         user.id, channel_ids, None, media_type=TEXT_MEDIA_TYPE, description=pending['text'],
         caption_entities=pending.get('entities'), mode=_UPLOAD_MODES[mode])
-    session.pop('pending_text_post', None)
     media_items = session.get('media_items', [])
     media_items.append({'post_id': post_ids[0], 'file_path': None, 'media_type': TEXT_MEDIA_TYPE,
                         'description': pending['text'], 'copy_ids': post_ids[1:]})
@@ -208,9 +226,9 @@ async def _save_text_post(query, user):
     )
 
 
-async def _drop_text_post(query, user):
+async def _drop_text_post(query, user, token: str):
     mode, session = Database.get_user_session(user.id)
-    if mode in _UPLOAD_MODES and session.pop('pending_text_post', None) is not None:
+    if mode in _UPLOAD_MODES and _take_offer(session, token) is not None:
         Database.update_user_session(user.id, mode, session)
     await query.edit_message_text("👌 Not queued.")
 
@@ -315,10 +333,13 @@ def buttons_label(post) -> str:
 # --- routing ------------------------------------------------------------------------------
 
 async def handle_content_callback(query, user, data, context=None):
-    if data == "txp_save":
-        await _save_text_post(query, user)
-    elif data == "txp_drop":
-        await _drop_text_post(query, user)
+    if data.startswith("txp_save_"):
+        await _save_text_post(query, user, data[len("txp_save_"):])
+    elif data.startswith("txp_drop_"):
+        await _drop_text_post(query, user, data[len("txp_drop_"):])
+    elif data in ("txp_save", "txp_drop"):
+        # A button from before offers carried a token
+        await query.answer("That text is no longer waiting. Send it again.", show_alert=True)
     elif data.startswith("pbtn_set_"):
         await _start_buttons_edit(query, user, int(data[len("pbtn_set_"):]))
     elif data.startswith("pbtn_clear_"):

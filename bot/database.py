@@ -3571,6 +3571,9 @@ class Database:
             items = json.loads(bundle_json) if isinstance(bundle_json, str) else bundle_json
             if not isinstance(items, list) or not items:
                 raise ValueError("unreadable album")
+            # An album is sent from its items, so they alone decide whether it can go out;
+            # the post's own file_path may be empty when every item has a file id
+            all_found = True
             for item in items:
                 item['file_path'], found = Database._locate_backup_file(item.get('file_path'))
                 all_found = all_found and (found or bool(item.get('file_id')))
