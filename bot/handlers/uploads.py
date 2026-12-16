@@ -133,8 +133,6 @@ async def media_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         origin = getattr(update.message, 'forward_origin', None)
         if origin is not None and getattr(origin, 'chat', None) is not None:
             forwarded_chat = origin.chat
-        elif getattr(update.message, 'forward_from_chat', None) is not None:
-            forwarded_chat = update.message.forward_from_chat
         if forwarded_chat is not None and forwarded_chat.type == 'channel':
             await handle_forwarded_channel(update, user, forwarded_chat, session_data)
             return

@@ -480,6 +480,37 @@ def test_latest_scheduled_time_inside_the_autumn_dst_hour():
     assert latest.utcoffset() == timedelta(hours=2)
 
 
+# --- 12. a forwarded channel post is recognised by its forward_origin --------------------------
+
+def test_forwarded_channel_post_uses_forward_origin(monkeypatch):
+    import bot.handlers.uploads as uploads
+    from telegram import Chat, MessageOriginChannel
+    from bot.handlers import media_handler
+    seen = []
+
+    async def fake_forwarded(update, user, chat, session_data):
+        seen.append(chat)
+    monkeypatch.setattr(uploads, 'handle_forwarded_channel', fake_forwarded)
+    user = FakeUser()
+    Database.update_user_session(user.id, BotStates.WAITING_CHANNEL_ID, {})
+    chat = Chat(id=-1005, type='channel', title="Fwd")
+    message = FakeMessage(user=user, text="hello")
+    message.forward_origin = MessageOriginChannel(date=datetime.now(), chat=chat, message_id=7)
+
+    run(media_handler(FakeUpdate(user, message=message), FakeContext()))
+
+    assert seen == [chat]
+
+
+def test_forward_from_chat_fallback_is_gone():
+    """python-telegram-bot 22.8 (the pinned version) has no Message.forward_from_chat."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with open(os.path.join(root, 'requirements.txt'), encoding='utf-8') as f:
+        assert 'python-telegram-bot==22.8' in f.read()
+    with open(os.path.join(root, 'bot', 'handlers', 'uploads.py'), encoding='utf-8') as f:
+        assert 'forward_from_chat' not in f.read()
+
+
 # --- 13. the unreachable recur_* setup chain is gone --------------------------------------------
 
 def test_no_unreachable_recur_setup_chain():
