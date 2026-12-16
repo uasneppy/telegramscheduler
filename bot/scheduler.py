@@ -20,6 +20,8 @@ from telegram.error import (BadRequest, ChatMigrated, Forbidden, NetworkError, R
 from telegram.request import HTTPXRequest
 
 import config
+from .channel_options import (add_deletion, album_item_kwargs, album_kwargs, finish_deletion, get_deletion,
+                              pending_deletions, postpone_deletion, publish_options, send_kwargs)
 from .database import Database
 from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
                     cleanup_empty_directories, message_link)
@@ -57,6 +59,12 @@ SHUTDOWN_UPLOAD_GRACE_SECONDS = 6
 # Daily and periodic jobs run late rather than being skipped when the loop is busy
 DAILY_JOB_GRACE_SECONDS = 3600
 PERIODIC_JOB_GRACE_SECONDS = 300
+
+# Auto-delete (channel options): overdue deletions run this soon after startup; a delete
+# that hit flood control or network trouble is tried again, up to this many attempts
+DELETION_CATCH_UP_DELAY_SECONDS = 20
+DELETION_RETRY_BASE_SECONDS = 60
+DELETION_MAX_ATTEMPTS = 5
 
 ALLOWLIST_REASON = "This account is no longer allowed to use the bot, so the post was not published"
 
@@ -307,6 +315,8 @@ class PostScheduler:
         
         # Schedule existing pending posts
         self._schedule_existing_posts()
+        # Published posts waiting for their auto-delete
+        self._schedule_existing_deletions()
 
         # Daily and periodic jobs run late (once) rather than not at all when the
         # event loop is busy at their time: APScheduler's default grace is 1 second
@@ -668,6 +678,8 @@ class PostScheduler:
 
                 if not await self._may_send(post_id, post_data):
                     return
+                # The channel's publishing options with the post's own overrides
+                options = publish_options(post_id, user_id, channel_id)
 
                 # Convert stored caption entities JSON back to MessageEntity objects
                 caption_entities = None
@@ -714,14 +726,15 @@ class PostScheduler:
                 if media_type == 'album' and media_bundle_json:
                     if album_media is None:
                         album_media = await self._prepare_album(post_id, media_bundle_json, description,
-                                                                user_id, caption_entities)
+                                                                user_id, caption_entities, options)
                         if album_media is None:
                             return
                     if not await self._wait_to_send(post_id, target_channel, len(album_media), state):
                         return
                     logger.info(f"Post {post_id}: Sending album with {len(album_media)} items to {target_channel}")
                     send_started = True
-                    sent = await self.bot.send_media_group(chat_id=target_channel, media=album_media)
+                    sent = await self.bot.send_media_group(chat_id=target_channel, media=album_media,
+                                                           **album_kwargs(options))
                     break  # sent: record it below, like a single post
 
                 # Convert stored relative paths to absolute data paths
@@ -751,7 +764,8 @@ class PostScheduler:
                 with open(actual_file_path, 'rb') as media_file:
                     send_started = True
                     common = {'chat_id': target_channel, 'caption': description,
-                              'caption_entities': caption_entities}
+                              'caption_entities': caption_entities,
+                              **send_kwargs(options, media_type)}
                     logger.info(f"Post {post_id}: Sending {media_type} to {target_channel}")
                     if media_type == 'photo':
                         sent = await self.bot.send_photo(photo=media_file, **common)
@@ -873,6 +887,9 @@ class PostScheduler:
             await self._notify_published_after_delete(post_id, user_id, link)
             return
 
+        # Pin, and arm the auto-delete, as the post's options say
+        option_notes = await self._after_publish(post_id, user_id, messages, options)
+
         if media_type == 'album' and not is_recurring:
             # As before: a published album's files are left out of the daily file cleanup
             try:
@@ -888,7 +905,14 @@ class PostScheduler:
                 text = f"✅ Post #{post_id} has been successfully published to the channel!{recurring_text}"
                 if link:
                     text += f"\n🔗 {link}"
-                await self.bot.send_message(chat_id=user_id, text=text)
+                for note in option_notes:
+                    text += f"\n{note}"
+                extra = {}
+                if messages and not is_recurring:
+                    # The published post's caption can still be changed from here
+                    extra['reply_markup'] = InlineKeyboardMarkup(
+                        [[InlineKeyboardButton("✏️ Edit caption", callback_data=f"pubedit_{post_id}")]])
+                await self.bot.send_message(chat_id=user_id, text=text, **extra)
         except Exception as e:
             logger.warning(f"Could not notify user {user_id}: {e}")
 
@@ -907,6 +931,167 @@ class PostScheduler:
             await self.bot.send_message(chat_id=user_id, text=text)
         except Exception as e:
             logger.warning(f"Could not notify user {user_id}: {e}")
+
+    # --- Channel options: pin and auto-delete after a publish ---------------------------
+
+    async def _after_publish(self, post_id: int, user_id, messages: list, options: Optional[dict]) -> list:
+        """Pin the published post and arm its auto-delete, as its options say.
+
+        Returns plain-text lines for the "published" notice. A pin or an auto-delete
+        that can't be set up is told to the owner in a message of its own (the
+        notice goes only to owners who get every notice). Never raises: the post
+        is published whatever happens here.
+        """
+        notes = []
+        if not options:
+            return notes
+        pin = options.get('pin')
+        delete_after = options.get('delete_after')
+        if pin not in ('silent', 'notify') and not delete_after:
+            return notes
+        if not messages:
+            # Without the message id there is nothing to pin or delete
+            logger.warning(f"Post {post_id}: no message id came back, so it is not pinned or auto-deleted")
+            await self._notify_option_problem(
+                user_id, f"⚠️ Post #{post_id} was published, but Telegram didn't return its message, "
+                         f"so it can't be pinned or deleted automatically.")
+            return notes
+        chat_id = messages[0].chat.id
+        if pin in ('silent', 'notify'):
+            try:
+                await self.bot.pin_chat_message(chat_id=chat_id, message_id=messages[0].message_id,
+                                                disable_notification=(pin == 'silent'))
+                notes.append("📌 Pinned in the channel.")
+            except Exception as e:
+                logger.warning(f"Post {post_id}: pinning failed: {e}")
+                await self._notify_option_problem(
+                    user_id,
+                    f"⚠️ Post #{post_id} was published but couldn't be pinned: {html.escape(str(e))}\n\n"
+                    f"To pin posts in a channel the bot must be an admin with the right to edit "
+                    f"messages of others.")
+        if delete_after:
+            due = get_current_kyiv_time() + timedelta(minutes=delete_after)
+            try:
+                deletion_id = add_deletion(post_id, user_id, chat_id, [m.message_id for m in messages], due)
+                self._arm_deletion(deletion_id, due)
+                notes.append(f"🗑 It will be deleted from the channel on {due.strftime('%d.%m at %H:%M')} "
+                             f"(Kyiv time).")
+            except Exception as e:
+                logger.error(f"Post {post_id}: could not arm its auto-delete: {e}")
+                await self._notify_option_problem(
+                    user_id, f"⚠️ Post #{post_id} was published, but its auto-delete couldn't be set up, "
+                             f"so it stays in the channel. Delete it yourself when it's time.")
+        return notes
+
+    async def _notify_option_problem(self, user_id, text: str):
+        """Tell an owner (HTML) about a pin or auto-delete that didn't work."""
+        if user_id is None or not _user_allowed(user_id):
+            return
+        try:
+            await self.bot.send_message(chat_id=user_id, text=text, parse_mode='HTML')
+        except Exception as e:
+            logger.warning(f"Could not tell user {user_id} about a pin/auto-delete problem: {e}")
+
+    def _arm_deletion(self, deletion_id: int, when: datetime):
+        """Add (or replace) the job that deletes a published post. It runs however late it fires."""
+        self.scheduler.add_job(
+            self._run_deletion,
+            trigger=DateTrigger(run_date=when),
+            args=[deletion_id],
+            id=f"autodelete_{deletion_id}",
+            replace_existing=True,
+            misfire_grace_time=None,
+            coalesce=True,
+        )
+
+    def _schedule_existing_deletions(self):
+        """At startup: arm every pending auto-delete; overdue ones go a second apart, shortly after."""
+        try:
+            deletions = pending_deletions()
+        except Exception as e:
+            logger.error(f"Could not read pending auto-deletes: {e}")
+            return
+        now = get_current_kyiv_time()
+        start = now + timedelta(seconds=DELETION_CATCH_UP_DELAY_SECONDS)
+        late = 0
+        for deletion in deletions:
+            when = deletion['due_at']
+            if when is None or when <= start:
+                when = start + timedelta(seconds=late)
+                late += 1
+            self._arm_deletion(deletion['id'], when)
+        if deletions:
+            logger.info(f"Armed {len(deletions)} auto-delete job(s) ({late} overdue)")
+
+    async def _run_deletion(self, deletion_id: int):
+        """Delete one published post (every message of an album) from its channel.
+
+        A message that is already gone counts as deleted. Flood control and network
+        trouble are tried again later (a few times); Telegram refusing the delete
+        (too old, no right to delete, bot removed) ends it and the owner is told.
+        """
+        deletion = get_deletion(deletion_id)
+        if not deletion or deletion['status'] != 'pending':
+            return
+        chat_id, message_ids = deletion['chat_id'], deletion['message_ids']
+        if not message_ids:
+            finish_deletion(deletion_id, 'failed', "No message ids")
+            return
+        try:
+            if len(message_ids) == 1:
+                await self.bot.delete_message(chat_id=chat_id, message_id=message_ids[0])
+            else:
+                await self.bot.delete_messages(chat_id=chat_id, message_ids=message_ids)
+        except RetryAfter as e:
+            await self._retry_deletion(deletion, _retry_after_seconds(e) + 1, str(e))
+            return
+        except (BadRequest, Forbidden, ChatMigrated) as e:
+            reason = str(e)
+            if "not found" in reason.lower() and "chat" not in reason.lower():
+                # Deleted by hand already: nothing left to do
+                finish_deletion(deletion_id, 'done', reason)
+                logger.info(f"Auto-delete {deletion_id}: post #{deletion['post_id']} was already gone")
+                return
+            await self._deletion_failed(deletion, reason)
+            return
+        except (NetworkError, TelegramError) as e:
+            wait = DELETION_RETRY_BASE_SECONDS * (2 ** deletion['attempts'])
+            await self._retry_deletion(deletion, wait, str(e))
+            return
+        except Exception as e:
+            logger.error(f"Auto-delete {deletion_id} failed unexpectedly: {e}")
+            await self._deletion_failed(deletion, str(e))
+            return
+        finish_deletion(deletion_id, 'done')
+        logger.info(f"Auto-delete {deletion_id}: post #{deletion['post_id']} deleted from {chat_id}")
+
+    async def _retry_deletion(self, deletion: dict, wait_seconds: float, reason: str):
+        if deletion['attempts'] + 1 >= DELETION_MAX_ATTEMPTS:
+            await self._deletion_failed(deletion, reason)
+            return
+        when = get_current_kyiv_time() + timedelta(seconds=wait_seconds)
+        postpone_deletion(deletion['id'], when, reason)
+        logger.warning(f"Auto-delete {deletion['id']}: {reason} - trying again in {wait_seconds:.0f}s")
+        self._arm_deletion(deletion['id'], when)
+
+    async def _deletion_failed(self, deletion: dict, reason: str):
+        """Record a delete Telegram refused (or that kept failing) and tell the owner."""
+        if not finish_deletion(deletion['id'], 'failed', reason):
+            return
+        logger.warning(f"Auto-delete {deletion['id']} of post #{deletion['post_id']} failed: {reason}")
+        link = message_link(deletion['chat_id'], deletion['message_ids'][0]) if deletion['message_ids'] else None
+        count = len(deletion['message_ids'])
+        what = f"post #{deletion['post_id']}" if deletion['post_id'] else "a post"
+        text = (
+            f"⚠️ <b>Auto-delete failed</b>\n\n"
+            f"The bot couldn't delete {what}{' (an album of ' + str(count) + ')' if count > 1 else ''} "
+            f"from the channel: {html.escape(reason)}\n\n"
+            f"Telegram lets bots delete only posts under 48 hours old, unless the bot is an admin "
+            f"with the right to delete messages. Please delete it yourself."
+        )
+        if link:
+            text += f"\n🔗 {html.escape(link)}"
+        await self._notify_option_problem(deletion['user_id'], text)
 
     async def _may_send(self, post_id: int, post_data: dict) -> bool:
         """Checks made right before each send; False after recording why the post is not sent."""
@@ -1544,7 +1729,7 @@ class PostScheduler:
         return True
 
     async def _prepare_album(self, post_id: int, media_bundle_json: str, description: str,
-                             user_id: int, caption_entities=None):
+                             user_id: int, caption_entities=None, options=None):
         """The InputMedia list for an album post, or None after recording why it can't be sent.
 
         The files' contents are read into the InputMedia objects here, so the
@@ -1599,7 +1784,8 @@ class PostScheduler:
                 media_group.append(media_cls(
                     media=f,  # read here, with its file name
                     caption=description if first else None,
-                    caption_entities=caption_entities if first else None
+                    caption_entities=caption_entities if first else None,
+                    **album_item_kwargs(options, media_type, first)
                 ))
 
         if missing_files:

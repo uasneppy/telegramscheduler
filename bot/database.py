@@ -327,6 +327,8 @@ def init_database():
         pass
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_backup_key ON posts(user_id, backup_key)')
 
+    _migrate_channel_options(cursor)
+
     # Indexes for the hot query patterns (scheduler polling, per-user views)
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_time)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_status ON posts(user_id, status)')
@@ -370,6 +372,58 @@ def _migrate_publisher_round2(cursor):
             UPDATE posts SET recurring_slot_time = OLD.scheduled_time WHERE id = NEW.id;
         END
     ''')
+
+
+def _migrate_channel_options(cursor):
+    """Channel options (round 3): publishing options per channel, overrides per post, auto-delete.
+
+    user_channels.opt_*: the channel's defaults (silent, protected content, spoiler
+    blur, caption above media, pin mode, auto-delete delay in minutes).
+    posts.opt_*: per-post overrides, NULL = the channel's default.
+    scheduled_deletions: published messages waiting to be deleted (one row per
+    publish, so every run of a recurring post gets its own); re-armed at startup.
+    See bot/channel_options.py.
+    """
+    channel_columns = [
+        ('opt_silent', 'INTEGER DEFAULT 0'),
+        ('opt_protect', 'INTEGER DEFAULT 0'),
+        ('opt_spoiler', 'INTEGER DEFAULT 0'),
+        ('opt_caption_above', 'INTEGER DEFAULT 0'),
+        ('opt_pin', 'TEXT'),
+        ('opt_delete_after_minutes', 'INTEGER'),
+    ]
+    for column_name, column_def in channel_columns:
+        try:
+            cursor.execute(f'ALTER TABLE user_channels ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to user_channels table")
+        except sqlite3.OperationalError:
+            pass
+    post_columns = [
+        ('opt_spoiler', 'INTEGER'),
+        ('opt_pin', 'TEXT'),
+        ('opt_delete_after_minutes', 'INTEGER'),
+    ]
+    for column_name, column_def in post_columns:
+        try:
+            cursor.execute(f'ALTER TABLE posts ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to posts table")
+        except sqlite3.OperationalError:
+            pass
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS scheduled_deletions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            post_id INTEGER,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            message_ids_json TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            attempts INTEGER NOT NULL DEFAULT 0,
+            error TEXT,
+            created_at TEXT
+        )
+    ''')
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_scheduled_deletions_status ON scheduled_deletions(status, due_at)')
 
 
 def _migrate_datetime_formats(cursor):
@@ -3001,6 +3055,8 @@ class Database:
         'file_path', 'media_type', 'description', 'caption_entities', 'media_bundle_json',
         'scheduled_time', 'mode', 'channel_id', 'is_recurring', 'recurring_interval_hours',
         'recurring_end_date', 'recurring_count', 'recurring_posted_count', 'batch_id', 'sort_key',
+        # Channel options (round 3): per-post overrides
+        'opt_spoiler', 'opt_pin', 'opt_delete_after_minutes',
     )
 
     # A post in one of these states is "in the schedule": restoring it again would duplicate it
