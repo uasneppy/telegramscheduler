@@ -1896,30 +1896,3 @@ The post has been marked for manual review.
         except Exception as e:
             logger.error(f"Failed to notify user {user_id} about unexpected error: {e}")
     
-    async def reschedule_all_posts_from_today(self, user_id: int, start_hour: int, end_hour: int, interval_hours: int, channel_id: Optional[str] = None) -> int:
-        """Reschedule all pending posts starting from today with custom hours"""
-        try:
-            # Cancel existing scheduled jobs first
-            pending_posts = Database.get_pending_posts(user_id, channel_id)
-            for post in pending_posts:
-                job_id = f"post_{post['id']}"
-                if self.scheduler.get_job(job_id):
-                    self.scheduler.remove_job(job_id)
-            
-            # Reschedule in database
-            rescheduled_count = Database.reschedule_all_posts_from_today(user_id, start_hour, end_hour, interval_hours, channel_id)
-            
-            if rescheduled_count > 0:
-                # Re-add to scheduler with new times
-                updated_posts = Database.get_pending_posts(user_id, channel_id)
-                for post in updated_posts:
-                    if post['scheduled_time']:
-                        self._schedule_single_post(post['id'], post['scheduled_time'])
-                
-                logger.info(f"Rescheduled {rescheduled_count} posts for user {user_id}")
-            
-            return rescheduled_count
-            
-        except Exception as e:
-            logger.error(f"Error rescheduling posts for user {user_id}: {e}")
-            return 0

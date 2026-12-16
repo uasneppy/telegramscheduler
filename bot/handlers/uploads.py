@@ -13,7 +13,7 @@ from ..database import Database
 from ..utils import generate_unique_filename, save_media
 from ..states import BotStates
 from .common import (
-    caption_length_error, caption_length_error_html, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
+    caption_length_error, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
     is_storage_quota_error, logger, signature_skip_note,
 )
 
@@ -484,7 +484,7 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
     # Debug logging for caption handling
     logger.info(f"Mode 2 media upload: User {user.id}, caption {len(caption or '')} chars, entities={len(caption_entities) if caption_entities else 0}")
     
-    too_long = caption_length_error_html(caption)
+    too_long = caption_length_error(caption)
     if too_long:
         # Not saved: the post would fail when published
         await update.message.reply_text(too_long + "\nResend the media with a shorter caption.", parse_mode='HTML')

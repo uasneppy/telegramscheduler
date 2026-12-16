@@ -15,7 +15,7 @@ from ..database import Database, serialize_dt
 from ..utils import get_current_kyiv_time, get_kyiv_timezone, get_media_icon
 from ..states import BotStates
 from .common import (
-    caption_length_error_html, discard_unused_upload, entities_to_json, logger, signature_skip_note,
+    caption_length_error, discard_unused_upload, entities_to_json, logger, signature_skip_note,
     signature_skip_note_for_post,
 )
 
@@ -37,7 +37,7 @@ def _typed_caption_entities(message, text):
 
 async def handle_early_album_caption(update: Update, context, text: str):
     """Keep a caption typed while an album is still downloading; the album post takes it."""
-    too_long = caption_length_error_html(text)
+    too_long = caption_length_error(text)
     if too_long:
         await update.message.reply_text(too_long, parse_mode='HTML')
         return
@@ -59,7 +59,7 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
         return
     
     # Validate caption length (Telegram limit is 1024 characters)
-    too_long = caption_length_error_html(text)
+    too_long = caption_length_error(text)
     if too_long:
         await update.message.reply_text(too_long, parse_mode='HTML')
         return
@@ -84,7 +84,7 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
     
     logger.info(f"Updated album post {pending_album_post_id} with caption for user {user.id}")
     
-    # Send confirmation - escape user-provided caption to prevent Markdown parsing errors
+    # Send confirmation - escape user-provided caption for HTML
     escaped_text = html.escape(text)
     size_line = f"📱 Album size: {album_items_count} items\n" if album_items_count > 1 else ""
     await update.message.reply_text(
@@ -306,7 +306,7 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
         return
     
     new_caption = text.strip()
-    too_long = caption_length_error_html(new_caption)
+    too_long = caption_length_error(new_caption)
     if too_long:
         # Keep waiting for a shorter caption
         await update.message.reply_text(too_long, parse_mode='HTML')
@@ -486,7 +486,7 @@ async def edit_mode2_posts_handler(query, user, channel_id):
                 # Add status indicator for failed posts
                 status_icon = "⚠️" if post['status'] == 'failed' else ""
                 
-                # Truncate description if too long, escaped for Markdown
+                # Truncate description if too long, escaped for HTML
                 raw_desc = post['description'][:25] + "..." if post['description'] and len(post['description']) > 25 else post['description'] or "No description"
                 desc = html.escape(raw_desc)
                 
@@ -951,7 +951,7 @@ async def show_post_for_caption_editing(query, user, channel_id, post_index, pos
     # Get media type icon
     media_icon = get_media_icon(post['media_type'])
     
-    # Current caption - escaped for Markdown display
+    # Current caption - escaped for HTML display
     current_caption = html.escape(post['description'] or "No caption")
     
     # Create navigation buttons
@@ -1035,7 +1035,7 @@ async def prompt_caption_input(query, user, channel_id, post_index):
     # Get media type icon
     media_icon = get_media_icon(post['media_type'])
     
-    # Current caption - escaped for Markdown display
+    # Current caption - escaped for HTML display
     current_caption = html.escape(post['description'] or "No caption")
     
     keyboard = [[
@@ -1086,7 +1086,7 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
     else:
         new_caption = text
         action_text = "updated"
-        too_long = caption_length_error_html(new_caption)
+        too_long = caption_length_error(new_caption)
         if too_long:
             # Keep waiting for a shorter caption
             await update.message.reply_text(too_long, parse_mode='HTML')
@@ -1159,7 +1159,7 @@ async def show_post_for_caption_editing_via_message(update, user, channel_id, po
     # Get media type icon
     media_icon = get_media_icon(post['media_type'])
     
-    # Current caption - escaped for Markdown display
+    # Current caption - escaped for HTML display
     current_caption = html.escape(post['description'] or "No caption")
     
     # Create navigation buttons
@@ -1374,7 +1374,7 @@ async def handle_editposts_preview(query, user, post_id):
             await query.answer("Media file not found on server", show_alert=True)
             return
         
-        # Send the media as a preview - escape user description to avoid Markdown parsing errors
+        # Send the media as a preview - escape user description for HTML
         escaped_description = html.escape(description)
         preview_caption = f"<b>Preview Post #{post_id}</b>\n{escaped_description}"
         
@@ -1942,7 +1942,7 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                     for e in caption_entities
                 ])
         
-        too_long = caption_length_error_html(new_caption)
+        too_long = caption_length_error(new_caption)
         if too_long:
             # Keep waiting for a shorter caption
             await update.message.reply_text(too_long, parse_mode='HTML')
@@ -2154,7 +2154,7 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
         await update.message.reply_text("❌ Error: Invalid media index.")
         return
     
-    too_long = caption_length_error_html(text)
+    too_long = caption_length_error(text)
     if too_long:
         # Stay on this item until a shorter caption arrives
         await update.message.reply_text(too_long, parse_mode='HTML')

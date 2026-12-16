@@ -11,7 +11,7 @@ from ..database import Database
 from ..utils import get_current_kyiv_time
 from ..states import BotStates
 from .common import (
-    caption_length_error_html, discard_session_uploads, logger, NOTIFY_MODE_LABELS, signature_skip_note,
+    caption_length_error, discard_session_uploads, logger, NOTIFY_MODE_LABELS, signature_skip_note,
 )
 
 
@@ -378,7 +378,7 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
         # Process description input
         new_description = text.strip() if text.strip().lower() != 'skip' else None
         
-        too_long = caption_length_error_html(new_description)
+        too_long = caption_length_error(new_description)
         if too_long:
             # Keep waiting for a shorter description
             await update.message.reply_text(too_long, parse_mode='HTML')

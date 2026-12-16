@@ -162,8 +162,6 @@ def test_schedule_options_panel_is_valid_html(odd):
     assert ODD in visible_text(msg)
 
 
-@pytest.mark.xfail(reason="dispatch.py sends build_schedule_options with parse_mode='Markdown'; "
-                          "it must send 'HTML' (dispatch.py belongs to the editing worker)")
 def test_upload_done_shows_schedule_panel(odd, set_now):
     set_now(2027, 1, 10, 9, 0)
     queue(odd, 2)

@@ -707,21 +707,6 @@ def generate_mini_calendar(year: int, month: int, posts_by_date: Dict[str, List[
 
     return calendar_str
 
-def escape_markdown(text: str) -> str:
-    """Escape special characters for Telegram's LEGACY Markdown parse mode.
-
-    The bot sends messages with parse_mode='Markdown' (legacy), where only
-    _ * ` [ are special. Escaping MarkdownV2-only characters (. - ! etc.)
-    here would render visible backslashes in messages.
-    """
-    if not text:
-        return text
-
-    for char in ('_', '*', '`', '['):
-        text = text.replace(char, f'\\{char}')
-
-    return text
-
 def format_daily_schedule(date_str: str, posts: List[Dict]) -> str:
     """Format posts for a specific day as HTML (parse_mode='HTML')."""
     if not posts:

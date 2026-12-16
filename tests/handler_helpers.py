@@ -11,7 +11,8 @@ stand-ins record what the bot would have sent instead of calling Telegram:
 
 Two Telegram rules are enforced so tests catch real failures:
 - a callback query may be answered only once (a second answer raises BadRequest);
-- text sent with parse_mode="Markdown" must parse as Telegram's legacy Markdown
+- text sent with parse_mode="Markdown" must parse as Telegram's legacy Markdown, and
+  text sent with parse_mode="HTML" must use only the tags Telegram accepts, properly escaped
   (an unclosed *, _, ` or [ raises BadRequest "Can't parse entities").
 """
 
@@ -65,6 +66,10 @@ def check_legacy_markdown(text: str) -> None:
 def _check(text, kwargs):
     if kwargs.get('parse_mode') in ('Markdown', 'markdown'):
         check_legacy_markdown(text)
+    elif kwargs.get('parse_mode') in ('HTML', 'html'):
+        # Telegram rejects HTML with unknown tags or unbalanced/unescaped markup
+        from editing_html_check import check_telegram_html
+        check_telegram_html(text)
 
 
 # --- users, messages, queries ----------------------------------------------------

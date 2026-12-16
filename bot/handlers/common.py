@@ -35,16 +35,11 @@ def _caption_length_message(text, bold_open, bold_close):
 
 
 def caption_length_error(text):
-    """None if text fits in a Telegram caption, else a Markdown reply saying how long it is.
+    """None if text fits in a Telegram caption, else an HTML reply saying how long it is.
 
     Telegram rejects captions over 1024 characters only when the post is
     published, so every caption the user types is checked when it is entered.
     """
-    return _caption_length_message(text, "*", "*")
-
-
-def caption_length_error_html(text):
-    """caption_length_error for a message sent with parse_mode='HTML'."""
     return _caption_length_message(text, "<b>", "</b>")
 
 

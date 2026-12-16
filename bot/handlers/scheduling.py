@@ -2211,47 +2211,6 @@ No pending posts were found to reschedule.
         )
 
 
-async def handle_mode3_schedule(query, user):
-    """Handle Mode 3 scheduling - use same scheduling logic as Mode 2"""
-    mode, session_data = Database.get_user_session(user.id)
-    
-    selected_channel_id = session_data.get('selected_channel_id')
-    
-    # Get pending posts for this channel (unscheduled only)
-    pending_posts = Database.get_pending_posts(user.id, channel_id=selected_channel_id, unscheduled_only=True)
-    
-    if not pending_posts:
-        await query.answer("No posts to schedule.")
-        await query.edit_message_text(
-            "❌ <b>No Posts to Schedule</b>\n\n"
-            "All posts may have already been scheduled.",
-            parse_mode='HTML'
-        )
-        return
-    
-    # Use same scheduling interface as other modes
-    keyboard = [
-        [InlineKeyboardButton("✅ Schedule All Posts", callback_data="schedule_current")],
-        [InlineKeyboardButton("⏭️ Next Available Slot", callback_data="schedule_next_slot")],
-        [InlineKeyboardButton("⚙️ Change Settings", callback_data="schedule_custom")],
-        [InlineKeyboardButton("📅 Custom Date", callback_data="schedule_custom_date")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
-    ]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    await query.answer()
-    await query.edit_message_text(
-        f"📅 <b>Schedule {len(pending_posts)} Posts</b>\n\n"
-        f"Choose scheduling option:\n\n"
-        f"• <b>Schedule All:</b> Use default settings\n"
-        f"• <b>Next Available Slot:</b> Start from next time slot\n"
-        f"• <b>Change Settings:</b> Adjust interval and hours\n"
-        f"• <b>Custom Date:</b> Pick a specific start date",
-        reply_markup=reply_markup,
-        parse_mode='HTML'
-    )
-
-
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
 from .channels import (

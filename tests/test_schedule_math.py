@@ -6,7 +6,7 @@ import pytz
 
 from bot.utils import (
     calculate_schedule_times, calculate_evenly_distributed_schedule,
-    format_schedule_summary, escape_markdown, parse_schedule_input,
+    format_schedule_summary, parse_schedule_input,
 )
 
 KYIV = pytz.timezone('Europe/Kiev')
@@ -48,14 +48,6 @@ def test_format_summary_caps_days():
     times = calculate_schedule_times(10, 12, 2, 30)  # 1 post/day -> 30 days
     s = format_schedule_summary(times, max_days=7)
     assert 'more posts' in s
-
-
-def test_escape_markdown_legacy_charset():
-    # Escapes the legacy-Markdown specials...
-    assert escape_markdown('a_b*c`d[e') == 'a\\_b\\*c\\`d\\[e'
-    # ...but NOT MarkdownV2-only chars (would render visible backslashes)
-    assert escape_markdown('a.b-c!d') == 'a.b-c!d'
-    assert escape_markdown('') == ''
 
 
 def test_parse_schedule_input():
