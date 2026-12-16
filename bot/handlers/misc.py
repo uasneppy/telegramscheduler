@@ -205,7 +205,13 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
         )
 
 async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Handle /cancel command"""
+    """Handle /cancel: leave the current step without touching saved posts.
+
+    Queued and scheduled posts (and their jobs) are kept - /clearqueue and
+    /clearscheduled are the commands that delete them. Only uploads the
+    current step never saved as a post (Guided uploads not yet captioned, a
+    recurring upload still waiting for its description) are discarded.
+    """
     user = update.effective_user
     mode, session_data = Database.get_user_session(user.id)
     
@@ -213,19 +219,19 @@ async def cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nothing to cancel.")
         return
     
-    # Cancel any scheduled posts
-    # Get scheduler from application context
-    if context and context.application:
-        scheduler = context.application.bot_data.get('scheduler')
-        if scheduler:
-            scheduler.cancel_user_posts(user.id)
-    
-    # Reset user session
+    # Reset first so a failed reply can never leave the user stuck in the step
     Database.update_user_session(user.id, BotStates.IDLE)
+    discarded = discard_session_uploads(session_data)
+    
+    discarded_text = ""
+    if discarded:
+        discarded_text = f"{discarded} unsaved upload{'s' if discarded != 1 else ''} from this step {'were' if discarded != 1 else 'was'} discarded.\n"
     
     await update.message.reply_text(
-        "❌ *Operation Cancelled*\n\n"
-        "All pending posts have been cleared.",
+        "❌ *Cancelled*\n\n"
+        "You're out of the current step.\n"
+        f"{discarded_text}"
+        "Your queued and scheduled posts were not touched - use /clearqueue or /clearscheduled to remove them.",
         reply_markup=InlineKeyboardMarkup([
             [InlineKeyboardButton("📤 Bulk upload", callback_data="main_mode1"),
              InlineKeyboardButton("📝 With captions", callback_data="main_mode2")],

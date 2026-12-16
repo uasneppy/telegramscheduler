@@ -864,8 +864,17 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
             await query.edit_message_text("❌ Channel not found.")
             return
         
-        # Clear any existing pending posts for this user, mode, and channel to ensure complete separation
-        Database.clear_user_posts(user.id, mode=mode, channel_id=channel_id)
+        # Entering a mode never deletes the queue: posts already queued for this
+        # channel stay and new uploads are added to them. Only uploads an earlier
+        # step left unsaved (e.g. an abandoned Guided upload) are discarded.
+        _, previous_session = Database.get_user_session(user.id)
+        discard_session_uploads(previous_session)
+        queued_count = len(Database.get_pending_posts(user.id, channel_id=channel_id, unscheduled_only=True))
+        queued_note = ""
+        if queued_count:
+            queued_note = (f"\n📦 This channel already has {queued_count} queued post{'s' if queued_count != 1 else ''} - "
+                           f"new uploads are added to them and scheduled together.\n")
+        channel_label = f"{escape_markdown(selected_channel['channel_name'])} ({escape_markdown(selected_channel['channel_id'])})"
         
         # Set up the mode with the selected channel
         if mode == 1:
@@ -877,8 +886,8 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
             
             message = f"""📸 *Bulk Upload*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 Please send me all the photos you want to schedule. You can:
 • Send photos one by one
 • Send multiple photos as an album
@@ -899,8 +908,8 @@ Use /cancel to abort this mode.
             
             message = f"""📝 *Upload with Captions*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 Upload photos one by one with custom descriptions:
 
 1. Send a photo
@@ -925,8 +934,8 @@ Use /cancel to abort this mode.
             
             message = f"""🎯 *Mode 3: Guided Captioning*
 
-*Target Channel:* {selected_channel['channel_name']} ({selected_channel['channel_id']})
-
+*Target Channel:* {channel_label}
+{queued_note}
 *Step 1: Upload all your media*
 
 Send me all the photos/videos you want to schedule. When you're done, tap "Done Uploading" and I'll guide you through adding captions one by one with previews.

@@ -322,7 +322,7 @@ These open from **Schedule now**, `/schedule`, or the end of guided captioning.
 | `/schedule` ★ | Scheduling options for your queued posts. |
 | `/stats` ★ | Posting statistics. |
 | `/settings` ★ | Reminders and notification mode. |
-| `/cancel` ★ | Abort the current flow and clear your **unscheduled** queue. Scheduled posts stay. |
+| `/cancel` ★ | Leave the current flow. Queued and scheduled posts stay (use `/clearqueue` / `/clearscheduled` to remove them). |
 | `/help` ★ | Help with topic buttons. |
 | `/channels` | Manage channels and caption signatures. |
 | `/multibatch` | Multi-channel batch scheduler. |

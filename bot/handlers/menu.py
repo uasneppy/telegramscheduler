@@ -188,7 +188,7 @@ async def help_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • `/clearqueue` - Clear pending (unscheduled) posts
 • `/clearscheduled` - Clear scheduled posts
 {web_line}• `/reset` - Clear all user data
-• `/cancel` - Cancel current operation
+• `/cancel` - Leave the current step (queued posts are kept)
 • `/help` - This comprehensive help
 
 *🕐 Scheduling Options:*
@@ -526,7 +526,7 @@ async def help_handler_inline(query, user):
 • `/channels` - Manage channels
 • `/stats` - View statistics
 • `/reset` - Clear all data
-• `/cancel` - Cancel operation
+• `/cancel` - Leave the current step (queued posts are kept)
 • `/help` - Show help
 
 Choose a topic for detailed help:
@@ -798,7 +798,7 @@ async def handle_help_callback(query, user, data):
 
 **💡 Tips:**
 • Send photos in the order you want them posted
-• Use /cancel to start over
+• Use /cancel to stop uploading (photos already received stay queued)
 • Maximum file size: 10MB per photo
 """
         

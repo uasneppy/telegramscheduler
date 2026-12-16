@@ -352,6 +352,20 @@ async def handle_media_upload(update: Update, context: ContextTypes.DEFAULT_TYPE
         if update.message:
             await update.message.reply_text(error_message, parse_mode='Markdown')
 
+def _queued_total_note(user_id, channel_id, session_count):
+    """A line naming the channel's whole queue when it holds more than this session's uploads.
+
+    Picking a mode never clears the queue, so /schedule also takes posts queued
+    for this channel earlier; the status says so instead of counting only this
+    session's files.
+    """
+    if not channel_id:
+        return ""
+    queued = len(Database.get_pending_posts(user_id, channel_id=channel_id, unscheduled_only=True))
+    if queued <= session_count:
+        return ""
+    return f"📦 {queued} posts queued for this channel in total (including earlier uploads)\n"
+
 # Keep backward compatibility
 async def handle_mode1_media(update: Update, user, file_path: str, media_type: str, session_data: dict):
     """Handle media upload in Mode 1 (bulk)"""
@@ -395,7 +409,8 @@ async def handle_mode1_media(update: Update, user, file_path: str, media_type: s
 
     progress_text = (
         f"📥 *Received {len(media_items)} item{'s' if len(media_items) > 1 else ''}* "
-        f"({', '.join(summary_bits)})\n\n"
+        f"({', '.join(summary_bits)})\n"
+        f"{_queued_total_note(user.id, selected_channel_id, len(media_items))}\n"
         "Keep sending media, or:"
     )
     reply_markup = InlineKeyboardMarkup([
@@ -494,6 +509,7 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
         icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type_key, '📁')
         progress_text += f"• {icon} {count} {media_type_key}{'s' if count > 1 else ''}\n"
     
+    progress_text += _queued_total_note(user.id, selected_channel_id, len(media_items))
     progress_text += f"\n📤 Send more media or use /schedule when ready."
     
     await update.message.reply_text(

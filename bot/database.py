@@ -1255,6 +1255,41 @@ class Database:
         return count
 
     @staticmethod
+    def media_file_in_use(file_path: str) -> bool:
+        """True if any post row (any status) uses this file, directly or in an album bundle.
+
+        Used before deleting an upload that may be shared, so a file is only
+        removed once nothing refers to it.
+        """
+        if not file_path:
+            return False
+        from config import DATA_DIR
+
+        def _real(path):
+            return os.path.realpath(path if os.path.isabs(path) else os.path.join(DATA_DIR, path))
+
+        target = _real(file_path)
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        try:
+            cursor.execute('SELECT file_path FROM posts WHERE file_path IS NOT NULL')
+            if any(row[0] and _real(row[0]) == target for row in cursor.fetchall()):
+                return True
+            cursor.execute("SELECT media_bundle_json FROM posts WHERE media_bundle_json IS NOT NULL AND media_bundle_json != ''")
+            for (bundle_json,) in cursor.fetchall():
+                try:
+                    items = json.loads(bundle_json)
+                except (ValueError, TypeError):
+                    continue
+                for item in items if isinstance(items, list) else []:
+                    path = item.get('file_path') if isinstance(item, dict) else None
+                    if path and _real(path) == target:
+                        return True
+            return False
+        finally:
+            conn.close()
+
+    @staticmethod
     def clear_user_posts(user_id: int, mode: Optional[int] = None, channel_id: Optional[str] = None):
         """Clear a user's unscheduled pending posts (scheduled posts are preserved)."""
         return Database._clear_pending_posts(user_id, scheduled=False, mode=mode, channel_id=channel_id)
