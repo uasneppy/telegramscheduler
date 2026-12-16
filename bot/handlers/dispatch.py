@@ -92,8 +92,8 @@ async def _dispatch_callback(query, user, data, context):
             "❌ Scheduling cancelled.",
             reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]])
         )
-    elif data.startswith("cfg_s_") or data.startswith("cfg_e_") or data.startswith("cfg_i_"):
-        # Tap-based schedule configuration picker
+    elif data.startswith("cfg_"):
+        # Tap-based schedule configuration picker and random spread
         await handle_schedule_config_callback(query, user, data)
     elif data in ("upload_done", "mode3_schedule"):
         # "Schedule now" on the upload status message, and "Schedule Posts" at the end of
@@ -127,6 +127,9 @@ async def _dispatch_callback(query, user, data, context):
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
         await handle_channel_callback(query, user, data, context)
+    elif data.startswith("chs_"):
+        # Per-channel posting schedule
+        await handle_channel_schedule_callback(query, user, data, context)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -346,6 +349,7 @@ async def _dispatch_callback(query, user, data, context):
 from .content import CALLBACK_PREFIXES as CONTENT_CALLBACK_PREFIXES, handle_content_callback
 from .batches import handle_batch_callback, handle_batch_mode_callback
 from .chanopts import handle_chopt_callback, handle_postopt_callback, handle_published_callback
+from .channel_schedule import handle_channel_schedule_callback
 from .channels import (
     handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,
     handle_mode_channel_selection, handle_preview_channel_selection,

@@ -203,6 +203,7 @@ def _move_channel_rows(user_id, old_id, new_id):
         conn.execute('UPDATE posts SET channel_id = ? WHERE user_id = ? AND channel_id = ?', (new_id, user_id, old_id))
         conn.execute('UPDATE post_batches SET channel_id = ? WHERE user_id = ? AND channel_id = ?',
                      (new_id, user_id, old_id))
+        Database.move_channel_schedule(conn, user_id, old_id, new_id)
         conn.commit()
     finally:
         conn.close()
@@ -271,6 +272,7 @@ async def channels_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
         keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
                          InlineKeyboardButton("⚙️ Publishing options", callback_data="chopt_list")])
+        keyboard.append([InlineKeyboardButton("🗓 Posting schedule", callback_data="chs_list")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     
@@ -704,6 +706,7 @@ async def channels_handler_inline(query, user):
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
         keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
                          InlineKeyboardButton("⚙️ Publishing options", callback_data="chopt_list")])
+        keyboard.append([InlineKeyboardButton("🗓 Posting schedule", callback_data="chs_list")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     

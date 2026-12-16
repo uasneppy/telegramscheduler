@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
 from config import DATABASE_PATH, UPLOADS_DIR
@@ -376,6 +376,8 @@ def init_database():
 
     _migrate_datetime_formats(cursor)
 
+    _migrate_posting_slots(cursor)
+
     conn.commit()
     # Last, so the rebuilt table keeps every column, index and trigger made above
     _migrate_content_nullable_file_path(conn)
@@ -541,6 +543,42 @@ def _migrate_channel_options(cursor):
         )
     ''')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_scheduled_deletions_status ON scheduled_deletions(status, due_at)')
+
+
+def _migrate_posting_slots(cursor):
+    """Posting slots (round 3): minute windows, random spread, per-channel schedules.
+
+    scheduling_config keeps its hour columns; the *_min columns, when set, hold
+    the user's window and interval in minutes (NULL: use the hour columns, as
+    every existing row does). channel_schedules holds a channel's own rules;
+    a NULL column means "use the user's default".
+    """
+    slot_columns = [
+        ('window_start_min', 'INTEGER'),
+        ('window_end_min', 'INTEGER'),
+        ('interval_min', 'INTEGER'),
+        ('jitter_min', 'INTEGER DEFAULT 0'),
+    ]
+    for column_name, column_def in slot_columns:
+        try:
+            cursor.execute(f'ALTER TABLE scheduling_config ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to scheduling_config table")
+        except sqlite3.OperationalError:
+            pass
+    cursor.execute('''
+        CREATE TABLE IF NOT EXISTS channel_schedules (
+            user_id INTEGER NOT NULL,
+            channel_id TEXT NOT NULL,
+            window_start_min INTEGER,
+            window_end_min INTEGER,
+            interval_min INTEGER,
+            jitter_min INTEGER,
+            weekdays TEXT,
+            blackouts_json TEXT,
+            updated_at TEXT,
+            PRIMARY KEY (user_id, channel_id)
+        )
+    ''')
 
 
 def _migrate_datetime_formats(cursor):
@@ -1363,150 +1401,6 @@ class Database:
         return posts
     
     @staticmethod
-    def reschedule_overdue_posts_to_next_slots(user_id: int, overdue_post_ids: List[int], channel_id: Optional[str] = None) -> int:
-        """Reschedule overdue posts to the next available time slots, moving the queue forward"""
-        from .utils import get_kyiv_timezone
-        
-        # Validate input
-        if not overdue_post_ids:
-            logger.info("No overdue posts to reschedule")
-            return 0
-        
-        if not isinstance(overdue_post_ids, list):
-            logger.error(f"Invalid overdue_post_ids type: {type(overdue_post_ids)}. Must be a list.")
-            return 0
-            
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        try:
-            # Get user's scheduling configuration
-            start_hour, end_hour, interval_hours = Database.get_scheduling_config(user_id)
-            schedule_config = {
-                'start_hour': start_hour,
-                'end_hour': end_hour,
-                'interval_hours': interval_hours
-            }
-            
-            # Get all future scheduled posts for the user (and channel if specified)
-            conditions = ["user_id = ?", "status = 'pending'", "scheduled_time IS NOT NULL"]
-            params = [user_id]
-            
-            kyiv_tz = get_kyiv_timezone()
-            current_time = datetime.now(kyiv_tz)
-            conditions.append("scheduled_time >= ?")
-            params.append(current_time.isoformat())
-            
-            if channel_id:
-                conditions.append("channel_id = ?")
-                params.append(channel_id)
-            
-            where_clause = " AND ".join(conditions)
-            
-            cursor.execute(f'''
-                SELECT id, scheduled_time FROM posts 
-                WHERE {where_clause}
-                ORDER BY scheduled_time ASC
-            ''', params)
-            
-            future_posts = cursor.fetchall()
-            
-            # Calculate new schedule times starting from the next available slot
-            kyiv_tz = get_kyiv_timezone()
-            now = datetime.now(kyiv_tz)
-            
-            # Find next valid scheduling time
-            next_time = now.replace(minute=0, second=0, microsecond=0)
-            
-            # Ensure we're within the daily schedule
-            if next_time.hour < schedule_config['start_hour']:
-                next_time = next_time.replace(hour=schedule_config['start_hour'])
-            elif next_time.hour >= schedule_config['end_hour']:
-                next_time = next_time.replace(hour=schedule_config['start_hour']) + timedelta(days=1)
-            else:
-                # Round up to the next interval
-                hours_since_start = next_time.hour - schedule_config['start_hour']
-                intervals_passed = hours_since_start // schedule_config['interval_hours']
-                next_hour = schedule_config['start_hour'] + (intervals_passed + 1) * schedule_config['interval_hours']
-                
-                # If next_hour exceeds end_hour, move to next day
-                if next_hour >= schedule_config['end_hour']:
-                    next_time = next_time.replace(hour=schedule_config['start_hour']) + timedelta(days=1)
-                else:
-                    next_time = next_time.replace(hour=next_hour)
-            
-            # If there are existing scheduled posts, start after the last one
-            if future_posts:
-                last_scheduled = datetime.fromisoformat(future_posts[-1][1])
-                # Add the interval to get the next slot after existing posts
-                next_time = last_scheduled + timedelta(hours=schedule_config['interval_hours'])
-                
-                # Ensure it's within daily schedule bounds
-                while next_time.hour < schedule_config['start_hour'] or next_time.hour >= schedule_config['end_hour']:
-                    next_time = next_time.replace(hour=schedule_config['start_hour'])
-                    if next_time <= last_scheduled:
-                        next_time += timedelta(days=1)
-            
-            # Reschedule overdue posts to new time slots
-            updated_count = 0
-            new_schedules = []
-            
-            for post_id in overdue_post_ids:
-                # Update the post's scheduled time
-                cursor.execute('''
-                    UPDATE posts SET scheduled_time = ? 
-                    WHERE id = ? AND user_id = ? AND status = 'pending'
-                ''', (next_time.isoformat(), post_id, user_id))
-                
-                if cursor.rowcount > 0:
-                    new_schedules.append((post_id, next_time))
-                    updated_count += 1
-                    
-                    # Calculate next time slot
-                    next_time += timedelta(hours=schedule_config['interval_hours'])
-                    
-                    # Handle day boundaries
-                    while next_time.hour < schedule_config['start_hour'] or next_time.hour >= schedule_config['end_hour']:
-                        next_time = next_time.replace(hour=schedule_config['start_hour'])
-                        if next_time.date() == (next_time - timedelta(hours=schedule_config['interval_hours'])).date():
-                            next_time += timedelta(days=1)
-            
-            # Now shift all existing future posts forward by calculating proper next slots
-            for post_id, old_time_str in future_posts:
-                old_time = datetime.fromisoformat(old_time_str)
-                
-                # Calculate how many interval slots to shift
-                new_time = old_time
-                for _ in range(len(overdue_post_ids)):
-                    new_time += timedelta(hours=schedule_config['interval_hours'])
-                    
-                    # Handle day boundaries properly
-                    if new_time.hour >= schedule_config['end_hour'] or new_time.hour < schedule_config['start_hour']:
-                        # Move to next valid day at start_hour
-                        days_forward = 1
-                        new_time = new_time.replace(hour=schedule_config['start_hour'], minute=0, second=0, microsecond=0)
-                        if new_time.date() == old_time.date():
-                            new_time += timedelta(days=days_forward)
-                
-                cursor.execute('''
-                    UPDATE posts SET scheduled_time = ? 
-                    WHERE id = ? AND user_id = ?
-                ''', (new_time.isoformat(), post_id, user_id))
-            
-            conn.commit()
-            logger.info(f"Rescheduled {updated_count} overdue posts and shifted {len(future_posts)} future posts for user {user_id}")
-            
-            return updated_count
-            
-        except Exception as e:
-            logger.error(f"Error rescheduling overdue posts: {e}")
-            conn.rollback()
-            return 0
-        finally:
-            conn.close()
-    
-    
-    @staticmethod
     def retry_failed_post(post_id: int, user_id: int) -> bool:
         """Reset a failed post back to pending status for retry.
 
@@ -1669,22 +1563,32 @@ class Database:
 
     @staticmethod
     def update_scheduling_config(user_id: int, start_hour: int, end_hour: int, interval_hours: int):
-        """Update scheduling configuration for a user"""
+        """Set the user's default window and interval in whole hours.
+
+        An upsert: the user's reminder and notification settings and random
+        spread are kept. Any minute-based window is replaced.
+        """
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            INSERT OR REPLACE INTO scheduling_config 
-            (user_id, start_hour, end_hour, interval_hours, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ''', (user_id, start_hour, end_hour, interval_hours))
-        
-        conn.commit()
-        conn.close()
-    
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    start_hour = excluded.start_hour, end_hour = excluded.end_hour,
+                    interval_hours = excluded.interval_hours, updated_at = excluded.updated_at,
+                    window_start_min = NULL, window_end_min = NULL, interval_min = NULL
+            ''', (user_id, start_hour, end_hour, interval_hours))
+            conn.commit()
+        finally:
+            conn.close()
+
     @staticmethod
     def get_scheduling_config(user_id: int) -> Tuple[int, int, int]:
-        """Get scheduling configuration for a user"""
+        """The user's default (start_hour, end_hour, interval_hours).
+
+        Whole hours only - get_slot_rules gives the full rules (minutes, spread,
+        a channel's own schedule).
+        """
         conn = Database.get_connection()
         cursor = conn.cursor()
         
@@ -1703,6 +1607,228 @@ class Database:
         # Return defaults
         from config import DEFAULT_START_HOUR, DEFAULT_END_HOUR, DEFAULT_INTERVAL_HOURS
         return DEFAULT_START_HOUR, DEFAULT_END_HOUR, DEFAULT_INTERVAL_HOURS
+
+    # --- Posting slots: the user's default rules and each channel's own ------------------
+
+    @staticmethod
+    def set_default_slot_rules(user_id: int, start: int, end: int, interval: int,
+                               jitter: Optional[int] = None):
+        """Set the user's default window and interval in minutes (and the random
+        spread, when given). The hour columns get the nearest whole hours, for
+        code that still reads get_scheduling_config."""
+        start_hour, end_hour = start // 60, min(24, -(-end // 60))
+        interval_hours = max(1, interval // 60)
+        conn = Database.get_connection()
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours,
+                                               window_start_min, window_end_min, interval_min, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    start_hour = excluded.start_hour, end_hour = excluded.end_hour,
+                    interval_hours = excluded.interval_hours, window_start_min = excluded.window_start_min,
+                    window_end_min = excluded.window_end_min, interval_min = excluded.interval_min,
+                    updated_at = excluded.updated_at
+            ''', (user_id, start_hour, end_hour, interval_hours, start, end, interval))
+            if jitter is not None:
+                conn.execute('UPDATE scheduling_config SET jitter_min = ? WHERE user_id = ?', (jitter, user_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def set_default_jitter(user_id: int, jitter: int):
+        """Set the random spread (minutes) of the user's default schedule."""
+        start_hour, end_hour, interval_hours = Database.get_scheduling_config(user_id)
+        conn = Database.get_connection()
+        try:
+            conn.execute('''
+                INSERT INTO scheduling_config (user_id, start_hour, end_hour, interval_hours, jitter_min)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET jitter_min = excluded.jitter_min
+            ''', (user_id, start_hour, end_hour, interval_hours, jitter))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _default_slot_rules(conn, user_id: int, hours: Tuple[int, int, int]):
+        from .slots import SlotRules
+        start_hour, end_hour, interval_hours = hours
+        row = conn.execute('''
+            SELECT window_start_min, window_end_min, interval_min, jitter_min
+            FROM scheduling_config WHERE user_id = ?
+        ''', (user_id,)).fetchone()
+        start, end, interval, jitter = row if row else (None, None, None, 0)
+        if start is None or end is None or interval is None:
+            start, end, interval = start_hour * 60, end_hour * 60, interval_hours * 60
+        return SlotRules(start=start, end=end, interval=interval, jitter=jitter or 0)
+
+    @staticmethod
+    def _apply_channel_schedule(default, row):
+        """default rules with a channel_schedules row's overrides applied: (rules, has_own)."""
+        if row is None:
+            return default, False
+        start, end, interval, jitter, weekdays, blackouts_json = row
+        rules, own = default, False
+        if start is not None and end is not None and interval is not None:
+            rules, own = rules.with_window(start, end, interval), True
+        if jitter is not None:
+            rules, own = rules.with_(jitter=jitter), True
+        if rules.jitter >= rules.interval:
+            rules = rules.with_(jitter=0)
+        if weekdays is not None:
+            days = frozenset(int(d) for d in weekdays.split(',') if d.strip().isdigit() and 0 <= int(d) <= 6)
+            if days:
+                rules, own = rules.with_(weekdays=days), True
+        ranges = Database._parse_blackouts_json(blackouts_json)
+        if ranges:
+            rules, own = rules.with_(blackouts=tuple(ranges)), True
+        return rules, own
+
+    @staticmethod
+    def _parse_blackouts_json(raw) -> list:
+        if not raw:
+            return []
+        try:
+            ranges = []
+            for first, last in json.loads(raw):
+                ranges.append((date.fromisoformat(first), date.fromisoformat(last)))
+            return ranges
+        except (ValueError, TypeError):
+            logger.warning(f"Ignoring unreadable blackout dates {raw!r}")
+            return []
+
+    @staticmethod
+    def get_channel_slot_rules(user_id: int, channel_ids) -> Dict:
+        """{channel_id: (rules, has_own)} for the given channels: each channel's
+        effective rules (its own schedule over the user's default) and whether it
+        has any rule of its own. A channel with none follows the default."""
+        hours = Database.get_scheduling_config(user_id)
+        conn = Database.get_connection()
+        try:
+            default = Database._default_slot_rules(conn, user_id, hours)
+            result = {}
+            for channel_id in set(channel_ids):
+                row = conn.execute('''
+                    SELECT window_start_min, window_end_min, interval_min, jitter_min, weekdays, blackouts_json
+                    FROM channel_schedules WHERE user_id = ? AND channel_id = ?
+                ''', (user_id, channel_id)).fetchone()
+                result[channel_id] = Database._apply_channel_schedule(default, row)
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def get_slot_rules(user_id: int, channel_id: Optional[str] = None):
+        """The rules posts follow: the user's default, or the channel's when channel_id is given."""
+        if channel_id is None:
+            hours = Database.get_scheduling_config(user_id)
+            conn = Database.get_connection()
+            try:
+                return Database._default_slot_rules(conn, user_id, hours)
+            finally:
+                conn.close()
+        return Database.get_channel_slot_rules(user_id, [channel_id])[channel_id][0]
+
+    @staticmethod
+    def get_channel_schedule(user_id: int, channel_id: str) -> Dict:
+        """A channel's own settings, None where it follows the default:
+        {start, end, interval, jitter, weekdays (set or None), blackouts (list)}."""
+        conn = Database.get_connection()
+        try:
+            row = conn.execute('''
+                SELECT window_start_min, window_end_min, interval_min, jitter_min, weekdays, blackouts_json
+                FROM channel_schedules WHERE user_id = ? AND channel_id = ?
+            ''', (user_id, channel_id)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return {'start': None, 'end': None, 'interval': None, 'jitter': None,
+                    'weekdays': None, 'blackouts': []}
+        start, end, interval, jitter, weekdays, blackouts_json = row
+        days = None
+        if weekdays is not None:
+            days = {int(d) for d in weekdays.split(',') if d.strip().isdigit()} or None
+        return {'start': start, 'end': end, 'interval': interval, 'jitter': jitter,
+                'weekdays': days, 'blackouts': Database._parse_blackouts_json(blackouts_json)}
+
+    _KEEP = object()
+
+    @staticmethod
+    def set_channel_schedule(user_id: int, channel_id: str, window=_KEEP, jitter=_KEEP,
+                             weekdays=_KEEP, blackouts=_KEEP):
+        """Change parts of a channel's own schedule; parts not passed stay as they are.
+
+        window: (start, end, interval) in minutes, or None for the default;
+        jitter: minutes or None; weekdays: iterable of 0-6 (Mon-Sun) or None for
+        every day; blackouts: [(first_date, last_date), ...] (empty for none).
+        """
+        keep = Database._KEEP
+        changes = {}
+        if window is not keep:
+            start, end, interval = window if window is not None else (None, None, None)
+            changes.update(window_start_min=start, window_end_min=end, interval_min=interval)
+        if jitter is not keep:
+            changes['jitter_min'] = jitter
+        if weekdays is not keep:
+            days = sorted(set(weekdays)) if weekdays is not None else None
+            changes['weekdays'] = None if days is None or len(days) == 7 else ','.join(map(str, days))
+        if blackouts is not keep:
+            changes['blackouts_json'] = json.dumps(
+                [[first.isoformat(), last.isoformat()] for first, last in blackouts]) if blackouts else None
+        conn = Database.get_connection()
+        try:
+            conn.execute('INSERT OR IGNORE INTO channel_schedules (user_id, channel_id) VALUES (?, ?)',
+                         (user_id, channel_id))
+            if changes:
+                assignments = ', '.join(f'{name} = ?' for name in changes)
+                conn.execute(f'UPDATE channel_schedules SET {assignments}, updated_at = ? '
+                             f'WHERE user_id = ? AND channel_id = ?',
+                             (*changes.values(), kyiv_now_iso(), user_id, channel_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def clear_channel_schedule(user_id: int, channel_id: str):
+        """The channel follows the user's default schedule again."""
+        conn = Database.get_connection()
+        try:
+            conn.execute('DELETE FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (user_id, channel_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+    @staticmethod
+    def move_channel_schedule(conn, user_id: int, old_id: str, new_id: str):
+        """Inside the caller's transaction: the schedule of channel old_id now belongs to new_id
+        (a schedule new_id already has wins)."""
+        conn.execute('INSERT OR IGNORE INTO channel_schedules '
+                     '(user_id, channel_id, window_start_min, window_end_min, interval_min, jitter_min, '
+                     ' weekdays, blackouts_json, updated_at) '
+                     'SELECT user_id, ?, window_start_min, window_end_min, interval_min, jitter_min, '
+                     '       weekdays, blackouts_json, updated_at '
+                     'FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (new_id, user_id, old_id))
+        conn.execute('DELETE FROM channel_schedules WHERE user_id = ? AND channel_id = ?', (user_id, old_id))
+
+    @staticmethod
+    def get_latest_scheduled_times(user_id: int) -> Dict:
+        """{channel_id: latest scheduled time} over the user's pending posts (instants compared in Python)."""
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT channel_id, scheduled_time FROM posts
+                WHERE user_id = ? AND status = 'pending' AND scheduled_time IS NOT NULL
+            ''', (user_id,)).fetchall()
+        finally:
+            conn.close()
+        latest = {}
+        for channel_id, raw in rows:
+            when = parse_dt(raw)
+            if when is not None and (channel_id not in latest or when > latest[channel_id]):
+                latest[channel_id] = when
+        return latest
     
     @staticmethod
     def get_reminder_settings(user_id: int) -> Tuple[bool, int, Optional[datetime]]:
@@ -2168,6 +2294,7 @@ class Database:
         
         # Clear user scheduling config
         cursor.execute('DELETE FROM scheduling_config WHERE user_id = ?', (user_id,))
+        cursor.execute('DELETE FROM channel_schedules WHERE user_id = ?', (user_id,))
         
         # Clear user channels
         cursor.execute('DELETE FROM user_channels WHERE user_id = ?', (user_id,))

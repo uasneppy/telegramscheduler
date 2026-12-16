@@ -403,11 +403,11 @@ async def schedule_single_batch(query, user, batch_id, context=None):
         )
         return
 
-    # Get scheduling config
-    start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
-
-    # Continue after whatever is already scheduled in this channel
-    schedule_times = schedule_all_times(user.id, posts, start_hour, end_hour, interval_hours)
+    # Continue after whatever is already scheduled in this channel, by its posting rules
+    schedule_times = schedule_all_times(user.id, posts)
+    if not all(schedule_times):
+        await query.edit_message_text("❌ No free posting slots found for this batch.")
+        return
 
     # Schedule the batch
     _store_batch_times(batch_id, batch_posts, schedule_times, user.id)
@@ -643,8 +643,6 @@ async def schedule_all_batches(query, user, context=None):
     # Compute ONE combined slot sequence and hand out consecutive slots to
     # each batch - scheduling every batch from the same base time would give
     # them all identical slots and post everything simultaneously
-    start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
-
     batch_posts = [(batch, Database.get_batch_posts(batch['id'], user_id=user.id))
                    for batch in pending_batches]
     # Only posts without a time get one
@@ -656,7 +654,11 @@ async def schedule_all_batches(query, user, context=None):
         return
 
     # One timeline continuing after what is already scheduled in these channels
-    all_slots = schedule_all_times(user.id, unscheduled, start_hour, end_hour, interval_hours)
+    # (a channel with its own posting schedule gets slots by its own rules)
+    all_slots = schedule_all_times(user.id, unscheduled)
+    if not all(all_slots):
+        await query.edit_message_text("❌ No free posting slots found for these batches.")
+        return
     scheduler = get_shared_scheduler(context)
     if not scheduler:
         # Scheduled times are stored in the DB; the monitor job will pick them up

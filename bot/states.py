@@ -30,6 +30,8 @@ class BotStates:
     WAITING_CHANNEL_ID = "waiting_channel_id"
     WAITING_CHANNEL_NAME = "waiting_channel_name"
     WAITING_CHANNEL_SIGNATURE = "waiting_channel_signature"
+    WAITING_CHANNEL_SCHEDULE = "waiting_channel_schedule"
+    WAITING_CHANNEL_BLACKOUTS = "waiting_channel_blackouts"
 
     # Recurring posts
     RECURRING_MODE = "recurring_mode"
