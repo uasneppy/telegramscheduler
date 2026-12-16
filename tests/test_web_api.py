@@ -233,6 +233,26 @@ def test_patch_post_happy_path():
     assert row["description"] == "New caption" and row["scheduled_time"] is None
 
 
+def test_patch_time_is_200_when_the_scheduler_call_fails():
+    """The time is saved before the job is moved; a failing scheduler must not turn that into a 500."""
+    class BrokenScheduler(FakeScheduler):
+        async def schedule_single_post(self, post_id, scheduled_time):
+            raise RuntimeError("scheduler is broken")
+
+    pid = insert_post()
+
+    async def scenario():
+        async with board_client(scheduler=BrokenScheduler()) as client:
+            response = await client.patch(
+                f"/api/posts/{pid}", json={"scheduled_time": FUTURE.strftime("%Y-%m-%dT%H:%M")}, headers=WRITE
+            )
+            body = await _expect(response, 200)
+            assert body["status"] == "scheduled" and parse_dt(body["scheduled_time"]) == FUTURE
+
+    asyncio.run(scenario())
+    assert _row(pid)["scheduled_time"] == FUTURE
+
+
 def test_patch_sending_post_is_conflict():
     scheduler = FakeScheduler()
     pid = insert_post(scheduled=FUTURE, status="sending", description="Going out")
