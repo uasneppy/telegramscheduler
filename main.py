@@ -26,6 +26,7 @@ from bot.handlers import (
 )
 from bot.database import init_database
 from bot.scheduler import PostScheduler
+from bot.update_processor import PerUserUpdateProcessor
 from bot.web.command import web_command
 import config
 from config import BOT_TOKEN, DATABASE_PATH, UPLOADS_DIR, ALLOWED_USER_IDS, ADMIN_CHAT_ID
@@ -149,8 +150,16 @@ def main():
         connect_timeout=60.0       # 1 minute connection timeout
     )
     
-    # Create the Application with custom HTTP request
-    application = Application.builder().token(BOT_TOKEN).request(request).build()
+    # Create the Application with custom HTTP request. Updates of different users
+    # run concurrently (one user's long file download no longer blocks everyone
+    # else's buttons); each user's own updates still run one at a time, in order.
+    application = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .request(request)
+        .concurrent_updates(PerUserUpdateProcessor(max_concurrent_updates=32))
+        .build()
+    )
     
     # Set up lifecycle callbacks
     application.post_init = post_init

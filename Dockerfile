@@ -2,14 +2,10 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install dependencies first so code changes don't bust this layer
-RUN pip install --no-cache-dir \
-    "python-telegram-bot==20.8" \
-    "apscheduler>=3.11.0" \
-    "pytz>=2025.2" \
-    "pillow>=11.3.0" \
-    "aiohttp>=3.10,<4" \
-    "tzdata>=2025.2"
+# Install dependencies first so code changes don't bust this layer.
+# requirements.txt is the one pinned dependency list (CI installs the same file).
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
 
 COPY config.py main.py ./
 COPY bot/ ./bot/

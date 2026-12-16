@@ -765,6 +765,9 @@ class FakeBuilder:
     def request(self, request):
         return self
 
+    def concurrent_updates(self, processor):
+        return self
+
     def build(self):
         return self.application
 

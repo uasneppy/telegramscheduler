@@ -329,3 +329,89 @@ def test_check_deleted_post_not_found():
     pid = insert_post(status="deleted", deleted_from_status="pending")
 
     _fails("not_found", lambda: service.check_media_replaceable(USER_ID, pid))
+
+
+# --- files shared between posts ---------------------------------------------------------------
+# Rows can share a file: restoring a backup without replace_existing inserts copies
+# of pending posts with the same file_path. A file goes only when no other post uses it.
+
+
+def _album_bundle(*paths) -> str:
+    return json.dumps([{"file_path": path, "media_type": "photo"} for path in paths])
+
+
+def test_replace_keeps_a_file_another_post_still_uses():
+    shared = _upload_file("shared.jpg")
+    pid = insert_post(file_path=shared, media_type="photo")
+    other = insert_post(file_path=shared, media_type="photo", scheduled=FUTURE)
+    stored = _stored()
+
+    _replace(pid, stored)
+
+    assert _row(pid)["file_path"] == stored.file_path
+    assert _row(other)["file_path"] == shared
+    assert os.path.exists(shared)
+
+    # Once the last user's media is replaced too, the file goes.
+    second = _stored("second.mp4")
+    _replace(other, second)
+    assert not os.path.exists(shared)
+    assert os.path.exists(stored.file_path) and os.path.exists(second.file_path)
+
+
+def test_replace_keeps_a_file_used_inside_an_album_or_by_a_deleted_post():
+    # The same file seen through a legacy relative path still counts as the same file.
+    shared = _upload_file("shared.jpg")
+    relative = os.path.relpath(shared, DATA_DIR)
+    pid = insert_post(file_path=shared, media_type="photo")
+    first = _upload_file("a.jpg")  # an album's file_path is its first item
+    album = insert_post(file_path=first, media_type="album", media_bundle_json=_album_bundle(first, relative))
+
+    _replace(pid, _stored())
+    assert os.path.exists(shared)
+
+    # A board-deleted post can still be restored, so it keeps its file until it is purged.
+    pid2 = insert_post(file_path=shared, media_type="photo")
+    _set_status(album, "deleted")
+    deleted = insert_post(file_path=shared, media_type="photo", status="deleted", deleted_from_status="pending")
+    _replace(pid2, _stored("other.mp4"))
+    assert os.path.exists(shared)
+    assert _row(deleted)["file_path"] == shared
+
+
+def test_purge_keeps_files_other_posts_still_use():
+    shared = _upload_file("shared.jpg")
+    in_album = _upload_file("in_album.jpg")
+    only_deleted = _upload_file("only_deleted.jpg")
+    deleted_album_only = _upload_file("deleted_album_only.jpg")
+    keep = insert_post(file_path=shared, media_type="photo")
+    first = _upload_file("first.jpg")
+    keep_album = insert_post(file_path=first, media_type="album", media_bundle_json=_album_bundle(first, in_album))
+    purged = [
+        insert_post(file_path=shared, status="deleted"),
+        insert_post(file_path=in_album, status="deleted"),
+        insert_post(file_path=only_deleted, status="deleted"),
+        insert_post(file_path=deleted_album_only, media_type="album", status="deleted",
+                    media_bundle_json=_album_bundle(deleted_album_only, shared, only_deleted)),
+    ]
+
+    assert Database.purge_deleted_posts() == len(purged)
+
+    assert all(Database.get_post_by_id(pid) is None for pid in purged)
+    assert Database.get_post_by_id(keep)["file_path"] == shared
+    assert Database.get_post_by_id(keep_album) is not None
+    assert os.path.exists(shared) and os.path.exists(in_album) and os.path.exists(first)
+    assert not os.path.exists(only_deleted) and not os.path.exists(deleted_album_only)
+
+
+def test_media_file_in_use():
+    shared = _upload_file("shared.jpg")
+    pid = insert_post(file_path=shared, media_type="photo")
+    assert Database.media_file_in_use(shared) is True
+    assert Database.media_file_in_use(shared, exclude_post_id=pid) is False
+    assert Database.media_file_in_use(os.path.relpath(shared, DATA_DIR)) is True
+    assert Database.media_file_in_use(_upload_file("unused.jpg")) is False
+    # Unreadable bundles and odd entries are skipped, not fatal.
+    insert_post(file_path="other.jpg", media_type="album", media_bundle_json="not json")
+    insert_post(file_path="other.jpg", media_type="album", media_bundle_json=json.dumps(["x", 3, {"file_path": None}]))
+    assert Database.media_file_in_use(shared, exclude_post_id=pid) is False

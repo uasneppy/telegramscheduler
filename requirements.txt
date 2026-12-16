@@ -1,7 +1,9 @@
-python-telegram-bot==22.3
-APScheduler==3.11.0
-pytz==2025.2
-Pillow==11.3.0
-aiofiles==24.1.0
-tzdata==2025.2
+# The one list of runtime dependencies: the Dockerfile, CI and a native install
+# all use it, and pyproject.toml / uv.lock carry the same pins.
+python-telegram-bot==22.8
+APScheduler==3.11.3
+pytz==2026.6
+tzdata==2026.6
+# Pillow and aiohttp are needed only by the optional web board
+Pillow==13.0.0
 aiohttp==3.14.5

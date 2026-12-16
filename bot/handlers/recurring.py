@@ -2,6 +2,8 @@
 
 from .common import *  # noqa: F401,F403
 from .common import logger  # noqa: F401
+import re
+from ..database import serialize_dt
 
 
 async def recurring_mode_handler(query, user):
@@ -64,11 +66,9 @@ async def handle_recurring_channel_selection(query, user, channel_id):
         )
         return
     
-    # Set the user state to recurring mode
+    # Set the user state to recurring mode. Existing queued posts are left alone:
+    # Guided captioning shares mode 3, and entering a mode must never delete anything.
     Database.update_user_session(user.id, BotStates.RECURRING_MODE, {'channel_id': channel_id})
-    
-    # Clear any existing posts for this channel and mode to ensure separation
-    Database.clear_user_posts(user.id, channel_id=channel_id, mode=3)  # mode 3 for recurring
     
     keyboard = [
         [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]
@@ -128,6 +128,10 @@ async def handle_recurring_description(update: Update, user, description: str, s
     
     # Process description
     final_description = None if description.lower() == 'skip' else description
+    too_long = caption_length_error(final_description)
+    if too_long:
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
     
     # Add the post to database with recurring information
     post_id = Database.add_post(
@@ -152,7 +156,12 @@ async def handle_recurring_description(update: Update, user, description: str, s
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
-    desc_text = f"*Description:* {final_description}" if final_description else "*No description*"
+    # Advance the state before replying: if the reply fails, the next text
+    # must not be taken as a description again (that would add a second post)
+    session_data['recurring_post_id'] = post_id
+    Database.update_user_session(user.id, BotStates.RECURRING_SCHEDULE, session_data)
+    
+    desc_text = f"*Description:* {escape_markdown(final_description)}" if final_description else "*No description*"
     
     await update.message.reply_text(
         f"✅ {media_icon} *Recurring Post Ready!*\n\n"
@@ -161,14 +170,10 @@ async def handle_recurring_description(update: Update, user, description: str, s
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
-    
-    # Update session to recurring schedule state
-    session_data['recurring_post_id'] = post_id
-    Database.update_user_session(user.id, BotStates.RECURRING_SCHEDULE, session_data)
 
 async def prompt_recurring_schedule(query, user):
     """Prompt user for recurring schedule setup"""
-    pending_posts = Database.get_pending_posts(user.id)
+    pending_posts = Database.get_unscheduled_posts(user.id)
     
     keyboard = [
         [
@@ -184,26 +189,27 @@ async def prompt_recurring_schedule(query, user):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-🔄 **Setup Recurring Schedule**
+🔄 *Setup Recurring Schedule*
 
-**Posts to schedule:** {len(pending_posts)}
+*Queued posts:* {len(pending_posts)}
 
-**Quick Options:**
-• **Daily:** Post once every 24 hours
-• **Every 2 Days:** Post every 48 hours  
-• **Weekly:** Post once every 7 days
-• **Custom:** Set your own interval (1-168 hours)
+*Quick Options:*
+• *Daily:* Post once every 24 hours
+• *Every 2 Days:* Post every 48 hours  
+• *Weekly:* Post once every 7 days
+• *Custom:* Set your own interval (1-168 hours)
 
-**Next:** Choose end condition (count or date)
+*Next:* Choose end condition (count or date), then the channel
 
 Select posting frequency:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup)
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
 async def handle_recurring_callback(query, user, data, context=None):
     """Handle recurring schedule callbacks"""
-    action = data.replace("recurring_", "")
+    # Strip only the prefix: a channel username inside the data may contain "recurring_"
+    action = data[len("recurring_"):] if data.startswith("recurring_") else data
     
     # Handle start time selection for recurring posts
     if action == "start_now":
@@ -282,91 +288,6 @@ async def handle_recurring_callback(query, user, data, context=None):
             )
             return
     
-    # Handle individual recurring post schedule options (old format)
-    # Exclude the specific recur_* prefixes handled by their own branches below,
-    # which this generic prefix match would otherwise shadow
-    elif action.startswith("recur_") and not action.startswith(("recur_count_", "recur_date_", "recur_never_", "recur_channel_")):
-        recur_action = action.replace("recur_", "")
-        
-        if recur_action == "daily":
-            interval_hours = 24
-        elif recur_action == "2days":
-            interval_hours = 48
-        elif recur_action == "weekly":
-            interval_hours = 168
-        elif recur_action == "custom":
-            # Handle custom interval for individual recurring post
-            Database.update_user_session(user.id, "waiting_recurring_hours", {"action": "recur_custom"})
-            await query.edit_message_text(
-                "🕰️ *Custom Interval for Individual Post*\n\n"
-                "Enter the number of hours between posts (1-168):\n\n"
-                "*Examples:*\n"
-                "• `6` - Every 6 hours\n"
-                "• `12` - Twice daily\n"
-                "• `72` - Every 3 days\n\n"
-                "*Send the number of hours:*",
-                parse_mode='Markdown'
-            )
-            return
-        else:
-            return
-        
-        # Show end condition options for individual post
-        keyboard = [
-            [
-                InlineKeyboardButton("🔢 End after X posts", callback_data=f"recur_count_{interval_hours}"),
-                InlineKeyboardButton("📅 End on date", callback_data=f"recur_date_{interval_hours}")
-            ],
-            [
-                InlineKeyboardButton("∞ Never end", callback_data=f"recur_never_{interval_hours}")
-            ],
-            [InlineKeyboardButton("🔙 Back", callback_data="recurring_schedule")]
-        ]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
-        interval_text = f"{interval_hours} hours"
-        if interval_hours == 24:
-            interval_text = "24 hours (daily)"
-        elif interval_hours == 48:
-            interval_text = "48 hours (every 2 days)"
-        elif interval_hours == 168:
-            interval_text = "168 hours (weekly)"
-        
-        message = f"""
-🔄 *Individual Post Recurring Schedule*
-
-*Interval:* {interval_text}
-*Post:* Your uploaded content will repeat automatically
-
-*How should it end?*
-
-• *Count:* Stop after a specific number of posts
-• *Date:* Stop on a specific date  
-• *Never:* Continue until manually stopped
-
-Choose end condition:
-"""
-        
-        await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
-        return
-    
-    # Handle individual recurring post end conditions (new format)
-    elif action.startswith("recur_count_"):
-        interval = int(action.split("_")[2])
-        Database.update_user_session(user.id, "waiting_recurring_count", {"interval_hours": interval, "mode": "individual"})
-        await query.edit_message_text(
-            f"🔢 *Set Post Count Limit*\n\n"
-            f"*Interval:* Every {interval} hours\n\n"
-            f"How many times should this post be repeated?\n\n"
-            f"*Examples:*\n"
-            f"• `5` - Post will be shared 5 times\n"
-            f"• `10` - Post will be shared 10 times\n"
-            f"• `30` - Post will be shared 30 times\n\n"
-            f"*Send the number of repetitions:*",
-            parse_mode='Markdown'
-        )
-        return
-    
     # Handle new format end conditions with post_id
     elif action.startswith("count_"):
         # Parse "count_{interval_hours}" or "count_{interval_hours}_{post_id}"
@@ -395,19 +316,19 @@ Choose end condition:
                     parse_mode='Markdown'
                 )
             else:
-                # No post_id - individual mode
+                # No post_id - bulk recurring for the queue (from /schedule)
                 Database.update_user_session(user.id, "waiting_recurring_count", {
                     "interval_hours": interval_hours, 
-                    "mode": "individual"
+                    "mode": "bulk"
                 })
                 await query.edit_message_text(
                     f"🔢 *Set Post Count Limit*\n\n"
                     f"*Interval:* Every {interval_hours} hours\n\n"
-                    f"How many times should this post be repeated?\n\n"
+                    f"How many times should each post be repeated?\n\n"
                     f"*Examples:*\n"
-                    f"• `5` - Post will be shared 5 times\n"
-                    f"• `10` - Post will be shared 10 times\n"
-                    f"• `30` - Post will be shared 30 times\n\n"
+                    f"• `5` - Each post will be shared 5 times\n"
+                    f"• `10` - Each post will be shared 10 times\n"
+                    f"• `30` - Each post will be shared 30 times\n\n"
                     f"*Send the number of repetitions:*",
                     parse_mode='Markdown'
                 )
@@ -440,10 +361,10 @@ Choose end condition:
                     parse_mode='Markdown'
                 )
             else:
-                # No post_id - individual mode
+                # No post_id - bulk recurring for the queue (from /schedule)
                 Database.update_user_session(user.id, "waiting_recurring_date", {
                     "interval_hours": interval_hours, 
-                    "mode": "individual"
+                    "mode": "bulk"
                 })
                 await query.edit_message_text(
                     f"📅 *Set End Date*\n\n"
@@ -476,152 +397,19 @@ Choose end condition:
                     'mode': 'individual_with_id'
                 })
             else:
-                # No post_id - individual mode
-                await show_recurring_start_time_options(query, user, {
-                    'interval_hours': interval_hours,
-                    'end_type': 'never',
-                    'recurring_count': None,
-                    'recurring_end_date': None,
-                    'mode': 'individual'
-                })
+                # No post_id - bulk recurring for the queue (from /schedule)
+                await show_bulk_recurring_channel_choice(
+                    query.edit_message_text, user, interval_hours, None, None)
             return
         
-    elif action.startswith("recur_date_"):
-        interval = int(action.split("_")[2])
-        Database.update_user_session(user.id, "waiting_recurring_date", {"interval_hours": interval, "mode": "individual"})
-        await query.edit_message_text(
-            f"📅 *Set End Date*\n\n"
-            f"*Interval:* Every {interval} hours\n\n"
-            f"When should the recurring posts stop?\n\n"
-            f"*Format:* YYYY-MM-DD HH:MM\n"
-            f"*Examples:*\n"
-            f"• `2025-08-01 12:00` - Stop on August 1st at noon\n"
-            f"• `2025-12-31 23:59` - Stop on New Year's Eve\n\n"
-            f"*Send the end date and time (Kyiv timezone):*",
-            parse_mode='Markdown'
-        )
-        return
-        
-    elif action.startswith("recur_never_"):
-        interval = int(action.split("_")[2])
-        # Store config in session and show start time options
-        await show_recurring_start_time_options(query, user, {
-            'interval_hours': interval,
-            'end_type': 'never',
-            'recurring_count': None,
-            'recurring_end_date': None,
-            'mode': 'individual'
-        })
-        return
-    
-    # Handle channel selection for individual recurring posts (new format)
-    elif action.startswith("recur_channel_"):
-        parts = action.split("_")
-        channel_id = parts[2]
-        interval_hours = int(parts[3])
-        
-        # Parse the end condition from callback data
-        if len(parts) > 4:
-            if parts[4] == "count":
-                recurring_count = int(parts[5])
-                recurring_end_date = None
-            elif parts[4] == "date":
-                recurring_count = None
-                from datetime import datetime
-                recurring_end_date = datetime.fromisoformat(parts[5])
-            elif parts[4] == "never":
-                recurring_count = None
-                recurring_end_date = None
-        else:
-            recurring_count = None
-            recurring_end_date = None
-        
-        # Execute individual recurring setup with selected channel
-        await setup_individual_recurring_post_with_channel(query, user, interval_hours, channel_id, recurring_count, recurring_end_date)
-        return
-    
     if action.startswith("channel_"):
-        # Handle channel selection for recurring posts
-        parts = action.split("_")
-        channel_id = parts[1]
-        interval_hours = int(parts[2])
-        
-        # Parse the end condition from callback data
-        if len(parts) > 3:
-            if parts[3] == "count":
-                recurring_count = int(parts[4])
-                recurring_end_date = None
-            elif parts[3] == "date":
-                recurring_count = None
-                from datetime import datetime
-                recurring_end_date = datetime.fromisoformat(parts[4])
-            elif parts[3] == "never":
-                recurring_count = None
-                recurring_end_date = None
-        else:
-            recurring_count = None
-            recurring_end_date = None
-        
-        # Execute the recurring setup with selected channel
-        await setup_recurring_posts_with_channel(query, user, interval_hours, channel_id, recurring_count, recurring_end_date)
-        return
-    
-    elif action.startswith("count_"):
-        interval = int(action.split("_")[1])
-        # Get pending posts to find the channel they were uploaded for
-        pending_posts = Database.get_pending_posts(user.id, unscheduled_only=True)
-        if pending_posts:
-            channel_id = pending_posts[0]['channel_id']
-            Database.update_user_session(user.id, "waiting_recurring_count", {"interval_hours": interval, "channel_id": channel_id})
-        else:
-            Database.update_user_session(user.id, "waiting_recurring_count", {"interval_hours": interval})
-        
-        await query.edit_message_text(
-            f"🔢 **Set Post Count Limit**\n\n"
-            f"**Interval:** Every {interval} hours\n\n"
-            f"How many times should each post be repeated?\n\n"
-            f"**Examples:**\n"
-            f"• `5` - Each post will be shared 5 times\n"
-            f"• `10` - Each post will be shared 10 times\n"
-            f"• `30` - Each post will be shared 30 times\n\n"
-            f"**Send the number of repetitions:**"
-        )
-        return
-        
-    elif action.startswith("date_"):
-        interval = int(action.split("_")[1])
-        # Get pending posts to find the channel they were uploaded for
-        pending_posts = Database.get_pending_posts(user.id, unscheduled_only=True)
-        if pending_posts:
-            channel_id = pending_posts[0]['channel_id']
-            Database.update_user_session(user.id, "waiting_recurring_date", {"interval_hours": interval, "channel_id": channel_id})
-        else:
-            Database.update_user_session(user.id, "waiting_recurring_date", {"interval_hours": interval})
-            
-        await query.edit_message_text(
-            f"📅 **Set End Date**\n\n"
-            f"**Interval:** Every {interval} hours\n\n"
-            f"When should the recurring posts stop?\n\n"
-            f"**Format:** YYYY-MM-DD HH:MM\n"
-            f"**Examples:**\n"
-            f"• `2025-08-01 12:00` - Stop on August 1st at noon\n"
-            f"• `2025-12-31 23:59` - Stop on New Year's Eve\n\n"
-            f"**Send the end date and time (Kyiv timezone):**"
-        )
-        return
-        
-    elif action.startswith("never_"):
-        interval = int(action.split("_")[1])
-        # Get pending posts to find the channel they were uploaded for
-        pending_posts = Database.get_pending_posts(user.id, unscheduled_only=True)
-        
-        if not pending_posts:
-            await query.edit_message_text("❌ No posts to schedule.")
+        # Bulk recurring channel pick: channel_<channel_id>_<hours>_<never|count|date>
+        match = BULK_RECURRING_CHANNEL_RE.fullmatch(action[len("channel_"):])
+        if not match:
+            await query.answer("❌ Invalid selection.", show_alert=True)
             return
-            
-        # Use the channel from the first pending post (they should all be from the same channel in recurring workflow)
-        channel_id = pending_posts[0]['channel_id']
-        await setup_recurring_posts_with_channel(query, user, interval, channel_id, None, None)
+        await handle_bulk_recurring_channel_pick(
+            query, user, match.group(1), int(match.group(2)), match.group(3), context)
         return
     
     # Handle initial options - extract interval from action type
@@ -638,13 +426,14 @@ Choose end condition:
         session_data = {"action": "recurring_setup"}
         Database.update_user_session(user.id, "waiting_recurring_hours", session_data)
         await query.edit_message_text(
-            "🕰️ **Custom Interval**\n\n"
+            "🕰️ *Custom Interval*\n\n"
             "Enter the number of hours between posts (1-168):\n\n"
-            "**Examples:**\n"
+            "*Examples:*\n"
             "• `6` - Every 6 hours\n"
             "• `12` - Twice daily\n"
             "• `72` - Every 3 days\n\n"
-            "**Send the number of hours:**"
+            "*Send the number of hours:*",
+            parse_mode='Markdown'
         )
         return
     else:
@@ -666,325 +455,209 @@ Choose end condition:
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     message = f"""
-🔄 **Recurring Schedule Setup**
+🔄 *Recurring Schedule Setup*
 
-**Interval:** {interval_text}
-**Posts:** Will repeat infinitely until stopped
+*Interval:* {interval_text}
+*Posts:* Your queued posts, each repeating on this interval
 
-**How should it end?**
+*How should it end?*
 
-• **Count:** Stop after a specific number of posts
-• **Date:** Stop on a specific date  
-• **Never:** Continue until manually stopped
+• *Count:* Stop after a specific number of posts
+• *Date:* Stop on a specific date  
+• *Never:* Continue until manually stopped
 
 Choose end condition:
 """
     
-    await query.edit_message_text(message, reply_markup=reply_markup)
+    await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
-def setup_recurring_posts_direct(user, interval_hours, recurring_count=None, recurring_end_date=None):
-    """Set up recurring posts with specified parameters (direct version)"""
-    # Only get unscheduled posts to avoid using all previous uploads  
-    pending_posts = Database.get_pending_posts(user.id, unscheduled_only=True)
-    
-    if not pending_posts:
-        return False
-    
-    # Get target channel  
+# Bulk recurring channel buttons: <channel_id>_<hours>_<end>. The count or end
+# date stays in the session so the button fits Telegram's 64-byte limit.
+BULK_RECURRING_CHANNEL_RE = re.compile(r"(.+)_(\d+)_(never|count|date)")
+
+
+def _interval_label(interval_hours):
+    """Human-readable interval for confirmation messages."""
+    return {24: "24 hours (daily)", 48: "48 hours (every 2 days)",
+            72: "72 hours (every 3 days)", 168: "168 hours (weekly)"}.get(
+        interval_hours, f"{interval_hours} hours")
+
+
+def _as_kyiv_datetime(value):
+    """Session data holds dates as ISO strings; turn one back into an aware datetime."""
+    if value is None or isinstance(value, datetime):
+        return value
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None:
+        parsed = get_kyiv_timezone().localize(parsed)
+    return parsed
+
+
+def setup_recurring_posts_direct(user, interval_hours, recurring_count=None, recurring_end_date=None,
+                                 channel_id=None):
+    """Turn the user's queued (unscheduled) posts for one channel into recurring posts.
+
+    Rows are converted in place, so each keeps its media type, album bundle,
+    caption entities and channel, and no file is ever deleted. Only this user's
+    unscheduled pending posts in channel_id are touched.
+    Returns (post_ids, first_post_times); both empty if nothing was converted.
+    """
+    if not channel_id or not Database.user_has_channel(user.id, channel_id):
+        return [], []
+
+    queued = Database.get_pending_posts(user.id, channel_id=channel_id, unscheduled_only=True)
+    if not queued:
+        return [], []
+
+    kyiv_tz = get_kyiv_timezone()
+    first_post_time = (get_current_kyiv_time() + timedelta(minutes=1)).astimezone(kyiv_tz)
+
+    post_ids, times = [], []
+    conn = Database.get_connection()
+    try:
+        cursor = conn.cursor()
+        for i, post in enumerate(queued):
+            # Stagger the first run by a minute per post, as before
+            post_start_time = (first_post_time + timedelta(minutes=i)).astimezone(kyiv_tz)
+            cursor.execute('''
+                UPDATE posts SET
+                    is_recurring = 1,
+                    recurring_interval_hours = ?,
+                    recurring_count = ?,
+                    recurring_end_date = ?,
+                    recurring_posted_count = 0,
+                    scheduled_time = ?
+                WHERE id = ? AND user_id = ? AND channel_id = ?
+                  AND status = 'pending' AND scheduled_time IS NULL
+            ''', (interval_hours, recurring_count, serialize_dt(recurring_end_date),
+                  serialize_dt(post_start_time), post['id'], user.id, channel_id))
+            if cursor.rowcount:
+                post_ids.append(post['id'])
+                times.append(post_start_time)
+        conn.commit()
+    finally:
+        conn.close()
+
+    return post_ids, times
+
+
+async def show_bulk_recurring_channel_choice(send, user, interval_hours, recurring_count=None,
+                                             recurring_end_date=None):
+    """Ask which channel's queue to turn into recurring posts.
+
+    send is query.edit_message_text or update.message.reply_text. The final
+    step is a button press so the posts can be handed to the running scheduler.
+    """
+    queued = Database.get_unscheduled_posts(user.id)
     channels = Database.get_user_channels(user.id)
-    
-    if len(channels) == 1:
-        target_channel_id = channels[0]['channel_id']
-    else:
-        return False  # Need channel selection or no channels
-    
-    # Create new recurring posts 
-    first_post_time = get_current_kyiv_time() + timedelta(minutes=1)
-    
-    for i, post in enumerate(pending_posts):
-        post_start_time = first_post_time + timedelta(minutes=i)
-        
-        Database.add_post(
-            user_id=user.id,
-            file_path=post['file_path'],
-            description=post['description'],
-            scheduled_time=post_start_time,
-            mode=post['mode'],
-            channel_id=target_channel_id,
-            is_recurring=True,
-            recurring_interval_hours=interval_hours,
-            recurring_end_date=recurring_end_date,
-            recurring_count=recurring_count
-        )
-    
-    # Clear old posts
-    Database.clear_user_posts(user.id, mode=None)
-    
-    # Clear any remaining pending posts from queue after successful recurring scheduling
-    Database.clear_queued_posts(user.id)
-    Database.update_user_session(user.id, BotStates.IDLE)
-    
-    return True
+    counts = {}
+    for post in queued:
+        if post['channel_id'] and any(ch['channel_id'] == post['channel_id'] for ch in channels):
+            counts[post['channel_id']] = counts.get(post['channel_id'], 0) + 1
 
-async def setup_recurring_posts_with_channel(query, user, interval_hours, channel_id, recurring_count=None, recurring_end_date=None):
-    """Set up recurring posts with a specific channel"""
-    # Only get unscheduled posts for the specific channel to avoid using all previous uploads
-    pending_posts = Database.get_pending_posts(user.id, channel_id=channel_id, unscheduled_only=True)
-    
-    if not pending_posts:
-        await query.edit_message_text("❌ No posts to schedule.")
+    if not counts:
+        Database.update_user_session(user.id, BotStates.IDLE)
+        await send("❌ No queued posts to make recurring.")
         return
-    
-    from bot.utils import get_current_kyiv_time
-    from datetime import timedelta
-    
-    # Get channel name for display
-    channels = Database.get_user_channels(user.id)
-    selected_channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-    channel_name = selected_channel['channel_name'] if selected_channel else channel_id
-    
-    # Create new recurring posts 
-    first_post_time = get_current_kyiv_time() + timedelta(minutes=1)
-    
-    for i, post in enumerate(pending_posts):
-        post_start_time = first_post_time + timedelta(minutes=i)
-        
-        Database.add_post(
-            user_id=user.id,
-            file_path=post['file_path'],
-            media_type=post.get('media_type', 'photo'),
-            description=post['description'],
-            scheduled_time=post_start_time,
-            mode=post['mode'],
-            channel_id=channel_id,
-            is_recurring=True,
-            recurring_interval_hours=interval_hours,
-            recurring_end_date=recurring_end_date,
-            recurring_count=recurring_count
-        )
-    
-    # Clear only the specific channel's posts that were used for recurring setup
-    Database.clear_queued_posts(user.id, channel_id)
-    
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "24 hours (daily)"
-    elif interval_hours == 48:
-        interval_text = "48 hours (every 2 days)"  
-    elif interval_hours == 168:
-        interval_text = "168 hours (weekly)"
-    
-    end_info = ""
+
     if recurring_count:
-        end_info = f"• **Repetitions:** {recurring_count} times per post\n"
+        end_token = "count"
+        end_text = f"After {recurring_count} posts each"
     elif recurring_end_date:
-        end_info = f"• **End Date:** {recurring_end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
+        end_token = "date"
+        end_text = f"On {_as_kyiv_datetime(recurring_end_date).strftime('%Y-%m-%d %H:%M')} (Kyiv)"
     else:
-        end_info = f"• **Duration:** Infinite (manual stop required)\n"
-    
-    keyboard = [[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    await query.edit_message_text(
-        f"✅ *Recurring Schedule Activated!*\n\n"
-        f"*🔄 Posts:* {len(pending_posts)} media files\n"
-        f"*📺 Channel:* {channel_name}\n" 
-        f"*⏰ Interval:* Every {interval_text}\n"
-        f"*🚀 First post:* {first_post_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-        f"{end_info}\n"
-        f"*📱 Notifications:* You'll get notified for each post\n\n"
-        f"Use /stats to monitor your recurring posts.\n"
-        f"Use /reset to stop all recurring posts.",
-        reply_markup=reply_markup,
+        end_token = "never"
+        end_text = "Never (manual stop)"
+
+    Database.update_user_session(user.id, "RECURRING_BULK_CHANNEL", {
+        'interval_hours': interval_hours,
+        'recurring_count': recurring_count,
+        'recurring_end_date': serialize_dt(recurring_end_date),
+    })
+
+    keyboard = []
+    for channel in channels:
+        if channel['channel_id'] in counts:
+            keyboard.append([InlineKeyboardButton(
+                f"📺 {channel['channel_name']} ({counts[channel['channel_id']]} posts)",
+                callback_data=f"recurring_channel_{channel['channel_id']}_{interval_hours}_{end_token}"
+            )])
+    keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")])
+
+    await send(
+        f"📺 *Which channel's queue should repeat?*\n\n"
+        f"*Interval:* Every {_interval_label(interval_hours)}\n"
+        f"*End condition:* {end_text}\n\n"
+        f"All queued posts for the channel you pick become recurring posts.",
+        reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode='Markdown'
     )
-    
-    Database.update_user_session(user.id, BotStates.IDLE)
 
-async def setup_recurring_posts(query, user, interval_hours, recurring_count=None, recurring_end_date=None):
-    """Set up recurring posts with specified parameters"""
-    # Only get unscheduled posts to avoid using all previous uploads
-    pending_posts = Database.get_pending_posts(user.id, unscheduled_only=True)
-    
-    if not pending_posts:
-        await query.edit_message_text("❌ No posts to schedule.")
-        return
-    
-    # Get target channel  
-    channels = Database.get_user_channels(user.id)
-    
-    if len(channels) > 1:
-        # Show channel selection for recurring posts
-        keyboard = []
-        for channel in channels:
-            status = "⭐ " if channel['is_default'] else ""
-            callback_data = f"recurring_channel_{channel['channel_id']}_{interval_hours}"
-            if recurring_count:
-                callback_data += f"_count_{recurring_count}"
-            elif recurring_end_date:
-                callback_data += f"_date_{recurring_end_date.isoformat()}"
-            else:
-                callback_data += "_never"
-                
-            keyboard.append([InlineKeyboardButton(
-                f"{status}{channel['channel_name']}", 
-                callback_data=callback_data
-            )])
-        
-        keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")])
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
+
+async def handle_bulk_recurring_channel_pick(query, user, channel_id, interval_hours, end_token, context=None):
+    """Convert the chosen channel's queue to recurring posts and schedule them."""
+    if not Database.user_has_channel(user.id, channel_id):
+        logger.error(f"Security violation: User {user.id} attempted bulk recurring for channel {channel_id}")
         await query.edit_message_text(
-            f"📺 **Select Channel for Recurring Posts**\n\n"
-            f"Choose which channel to post your {len(pending_posts)} recurring posts:",
-            reply_markup=reply_markup
+            "❌ *Security Error*\n\nYou don't have access to this channel.",
+            parse_mode='Markdown'
         )
         return
-    elif len(channels) == 1:
-        target_channel_id = channels[0]['channel_id']
-        channel_name = channels[0]['channel_name']
-    else:
-        await query.edit_message_text("❌ No channels configured!")
-        return
-    
-    # Create new recurring posts 
-    first_post_time = get_current_kyiv_time() + timedelta(minutes=1)
-    
-    for i, post in enumerate(pending_posts):
-        post_start_time = first_post_time + timedelta(minutes=i)
-        
-        Database.add_post(
-            user_id=user.id,
-            file_path=post['file_path'],
-            description=post['description'],
-            scheduled_time=post_start_time,
-            mode=post['mode'],
-            channel_id=target_channel_id,
-            is_recurring=True,
-            recurring_interval_hours=interval_hours,
-            recurring_end_date=recurring_end_date,
-            recurring_count=recurring_count
-        )
-    
-    # Clear only posts from the selected channel
-    Database.clear_queued_posts(user.id, target_channel_id)
-    
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "24 hours (daily)"
-    elif interval_hours == 48:
-        interval_text = "48 hours (every 2 days)"  
-    elif interval_hours == 168:
-        interval_text = "168 hours (weekly)"
-    
-    end_info = ""
-    if recurring_count:
-        end_info = f"• **Repetitions:** {recurring_count} times per post\n"
-    elif recurring_end_date:
-        end_info = f"• **End Date:** {recurring_end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-    else:
-        end_info = f"• **Duration:** Infinite (manual stop required)\n"
-    
-    keyboard = [[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
-    await query.edit_message_text(
-        f"✅ **Recurring Schedule Activated!**\n\n"
-        f"**🔄 Posts:** {len(pending_posts)} photos\n"
-        f"**📺 Channel:** {channel_name}\n" 
-        f"**⏰ Interval:** Every {interval_text}\n"
-        f"**🚀 First post:** {first_post_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-        f"{end_info}\n"
-        f"**📱 Notifications:** You'll get notified for each post\n\n"
-        f"Use /stats to monitor your recurring posts.\n"
-        f"Use /reset to stop all recurring posts.",
-        reply_markup=reply_markup
-    )
-    
+
+    recurring_count = None
+    recurring_end_date = None
+    if end_token != "never":
+        mode, session_data = Database.get_user_session(user.id)
+        if mode != "RECURRING_BULK_CHANNEL" or session_data.get('interval_hours') != interval_hours:
+            await query.answer("Session expired. Please start again.", show_alert=True)
+            return
+        recurring_count = session_data.get('recurring_count')
+        recurring_end_date = _as_kyiv_datetime(session_data.get('recurring_end_date'))
+        if (end_token == "count" and not recurring_count) or (end_token == "date" and not recurring_end_date):
+            await query.answer("Session expired. Please start again.", show_alert=True)
+            return
+
+    post_ids, times = setup_recurring_posts_direct(
+        user, interval_hours, recurring_count, recurring_end_date, channel_id=channel_id)
     Database.update_user_session(user.id, BotStates.IDLE)
 
-async def setup_individual_recurring_post_with_channel(query, user, interval_hours, channel_id, recurring_count=None, recurring_end_date=None, first_post_time=None):
-    """Set up individual recurring post with specific channel"""
-    # Get the post data from the current recurring mode session.
-    # Don't gate on session mode here: by this point the flow has moved through
-    # several states (waiting_recurring_count, RECURRING_START_TIME, ...) -
-    # the file_path check below is the real validation.
-    mode, session_data = Database.get_user_session(user.id)
-
-    # Check both key names - 'file_path' and 'current_media_path' for compatibility
-    file_path = session_data.get('file_path') or session_data.get('current_media_path')
-    media_type = session_data.get('media_type') or session_data.get('current_media_type', 'photo')
-    description = session_data.get('description', '')
-    
-    if not file_path:
-        await query.edit_message_text("❌ No media file found for recurring schedule.")
+    if not post_ids:
+        await query.edit_message_text("❌ No queued posts for this channel.")
         return
-    
-    from bot.utils import get_current_kyiv_time
-    from datetime import timedelta
-    
-    # Get channel name for display
+
+    scheduler = get_shared_scheduler(context)
+    if scheduler:
+        try:
+            await scheduler.schedule_posts(post_ids, times)
+        except Exception as e:
+            # Times are saved; the monitor job registers any missing jobs
+            logger.warning(f"Scheduler registration for recurring posts failed: {e}")
+
     channels = Database.get_user_channels(user.id)
-    selected_channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-    channel_name = selected_channel['channel_name'] if selected_channel else channel_id
-    
-    # Use provided first_post_time or default to 1 minute from now
-    if first_post_time is None:
-        first_post_time = get_current_kyiv_time() + timedelta(minutes=1)
-    
-    Database.add_post(
-        user_id=user.id,
-        file_path=file_path,
-        media_type=media_type,
-        description=description,
-        scheduled_time=first_post_time,
-        mode=3,  # Recurring mode
-        channel_id=channel_id,
-        is_recurring=True,
-        recurring_interval_hours=interval_hours,
-        recurring_end_date=recurring_end_date,
-        recurring_count=recurring_count
-    )
-    
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "24 hours (daily)"
-    elif interval_hours == 48:
-        interval_text = "48 hours (every 2 days)"  
-    elif interval_hours == 168:
-        interval_text = "168 hours (weekly)"
-    
-    end_info = ""
+    channel_name = next((ch['channel_name'] for ch in channels if ch['channel_id'] == channel_id), channel_id)
+
     if recurring_count:
-        end_info = f"• *Repetitions:* {recurring_count} times\n"
+        end_info = f"• *Repetitions:* {recurring_count} times per post\n"
     elif recurring_end_date:
         end_info = f"• *End Date:* {recurring_end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
     else:
-        end_info = f"• *Duration:* Infinite (manual stop required)\n"
-    
-    keyboard = [[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]
-    reply_markup = InlineKeyboardMarkup(keyboard)
-    
+        end_info = "• *Duration:* Infinite (manual stop required)\n"
+
     await query.edit_message_text(
-        f"✅ *Individual Recurring Post Activated!*\n\n"
-        f"*📺 Channel:* {channel_name}\n" 
-        f"*⏰ Interval:* Every {interval_text}\n"
-        f"*🚀 First post:* {first_post_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
+        f"✅ *Recurring Schedule Activated!*\n\n"
+        f"*🔄 Posts:* {len(post_ids)}\n"
+        f"*📺 Channel:* {escape_markdown(channel_name)}\n"
+        f"*⏰ Interval:* Every {_interval_label(interval_hours)}\n"
+        f"*🚀 First post:* {times[0].strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
         f"{end_info}\n"
-        f"*📱 Notifications:* You'll get notified for each post\n\n"
-        f"Use /stats to monitor your recurring posts.\n"
-        f"Use /reset to stop all recurring posts.",
-        reply_markup=reply_markup,
+        f"Use ♻️ Manage recurring in the menu to change or stop them.",
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]),
         parse_mode='Markdown'
     )
-    
-    # Clear the session since we've scheduled the post
-    Database.update_user_session(user.id, BotStates.IDLE)
-
 
 async def show_recurring_start_time_options(query, user, config: dict):
     """Show start time options for recurring posts"""
-    from bot.utils import get_current_kyiv_time
     
     # Get current session data to preserve media info
     current_mode, current_session = Database.get_user_session(user.id)
@@ -998,13 +671,7 @@ async def show_recurring_start_time_options(query, user, config: dict):
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
     
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "daily"
-    elif interval_hours == 48:
-        interval_text = "every 2 days"
-    elif interval_hours == 168:
-        interval_text = "weekly"
+    interval_text = _interval_label(interval_hours)
     
     end_type = config.get('end_type', 'never')
     if end_type == 'never':
@@ -1044,7 +711,6 @@ async def show_recurring_start_time_options(query, user, config: dict):
 
 async def show_recurring_start_time_options_from_message(update: Update, user, config: dict):
     """Show start time options for recurring posts (from text message input)"""
-    from bot.utils import get_current_kyiv_time
     
     # Get current session data to preserve media info
     current_mode, current_session = Database.get_user_session(user.id)
@@ -1058,13 +724,7 @@ async def show_recurring_start_time_options_from_message(update: Update, user, c
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
     
-    interval_text = f"{interval_hours} hours"
-    if interval_hours == 24:
-        interval_text = "daily"
-    elif interval_hours == 48:
-        interval_text = "every 2 days"
-    elif interval_hours == 168:
-        interval_text = "weekly"
+    interval_text = _interval_label(interval_hours)
     
     end_type = config.get('end_type', 'never')
     if end_type == 'never':
@@ -1102,9 +762,32 @@ async def show_recurring_start_time_options_from_message(update: Update, user, c
     )
 
 
+def recurring_preset_start_time(start_type: str, now):
+    """First-post time for a start preset, given the current Kyiv time.
+
+    "now" and "in1h" are elapsed time. "today18" and "tomorrow10" are wall-clock
+    times: they are computed on the naive Kyiv time and localized at the end,
+    because timedelta/replace on a pytz-aware datetime keeps the old UTC offset
+    and would land an hour off across a DST change.
+    """
+    kyiv_tz = get_kyiv_timezone()
+    if start_type == "now":
+        return (now + timedelta(minutes=1)).astimezone(kyiv_tz)
+    if start_type == "in1h":
+        return (now + timedelta(hours=1)).astimezone(kyiv_tz)
+
+    local_now = now.astimezone(kyiv_tz).replace(tzinfo=None)
+    if start_type == "today18":
+        target = local_now.replace(hour=18, minute=0, second=0, microsecond=0)
+        if target <= local_now:
+            target += timedelta(days=1)
+    else:  # tomorrow10
+        target = (local_now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+    return kyiv_tz.localize(target)
+
+
 async def handle_recurring_start_choice(query, user, start_type: str, context=None):
     """Handle when user selects start time option"""
-    from bot.utils import get_current_kyiv_time
     from datetime import timedelta
     
     mode, session_data = Database.get_user_session(user.id)
@@ -1115,22 +798,9 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
     # Extract recurring config from merged session
     recurring_config = session_data.get('recurring_config', {})
     
-    if start_type == "now":
-        # Start in 1 minute
-        first_post_time = get_current_kyiv_time() + timedelta(minutes=1)
-        await finalize_recurring_post(query, user, session_data, recurring_config, first_post_time, context)
-
-    elif start_type in ("in1h", "today18", "tomorrow10"):
+    if start_type in ("now", "in1h", "today18", "tomorrow10"):
         # Quick presets - no typing needed
-        now = get_current_kyiv_time()
-        if start_type == "in1h":
-            first_post_time = now + timedelta(hours=1)
-        elif start_type == "today18":
-            first_post_time = now.replace(hour=18, minute=0, second=0, microsecond=0)
-            if first_post_time <= now:
-                first_post_time += timedelta(days=1)
-        else:  # tomorrow10
-            first_post_time = (now + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+        first_post_time = recurring_preset_start_time(start_type, get_current_kyiv_time())
         await finalize_recurring_post(query, user, session_data, recurring_config, first_post_time, context)
 
     elif start_type == "custom":
@@ -1152,9 +822,8 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
         )
 
 
-async def handle_recurring_start_time_input(update: Update, user, text: str, session_data: dict):
+async def handle_recurring_start_time_input(update: Update, user, text: str, session_data: dict, context=None):
     """Handle custom start time input for recurring posts"""
-    from bot.utils import get_current_kyiv_time, get_kyiv_timezone
     from datetime import datetime
     
     text = text.strip()
@@ -1184,7 +853,7 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
             return True
         
         # Finalize the recurring post
-        await finalize_recurring_post_from_message(update, user, session_data, start_time)
+        await finalize_recurring_post_from_message(update, user, session_data, start_time, context)
         return True
         
     except ValueError as e:
@@ -1198,6 +867,45 @@ async def handle_recurring_start_time_input(update: Update, user, text: str, ses
         return True
 
 
+def _make_post_recurring(user, post_id, interval_hours, recurring_count, recurring_end_date, first_post_time):
+    """Turn one of the user's pending posts into a recurring post, in place."""
+    conn = Database.get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute('''
+            UPDATE posts SET
+                is_recurring = 1,
+                recurring_interval_hours = ?,
+                recurring_count = ?,
+                recurring_end_date = ?,
+                scheduled_time = ?
+            WHERE id = ? AND user_id = ? AND status = 'pending'
+        ''', (interval_hours, recurring_count, serialize_dt(recurring_end_date),
+              serialize_dt(first_post_time), post_id, user.id))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def _arm_recurring_job(context, post_id, first_post_time):
+    """Give the running scheduler the post's first run now.
+
+    Without it the post waits for the 5-minute monitor, and a start sooner than
+    that is already overdue when the monitor finds it.
+    """
+    scheduler = get_shared_scheduler(context)
+    if scheduler is None:
+        logger.error(f"Shared scheduler unavailable - recurring post {post_id} waits for the monitor")
+        return
+    try:
+        scheduler._schedule_single_post(post_id, first_post_time)
+        logger.info(f"Scheduled recurring post {post_id} via shared scheduler")
+    except Exception as e:
+        # The time is saved; the monitor registers a missing job
+        logger.warning(f"Could not arm recurring post {post_id}: {e}")
+
+
 async def finalize_recurring_post(query, user, session_data: dict, recurring_config: dict, first_post_time, context=None):
     """Finalize and create the recurring post"""
     from datetime import datetime
@@ -1206,33 +914,18 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
     interval_hours = recurring_config.get('interval_hours')
     recurring_count = recurring_config.get('recurring_count')
     recurring_end_date = recurring_config.get('recurring_end_date')
-    mode = recurring_config.get('mode', 'individual')
+    mode = recurring_config.get('mode')
     
     # Handle existing post (from individual mode with post_id)
     if post_id and mode == 'individual_with_id':
         try:
-            # Update the existing post to be recurring
-            conn = Database.get_connection()
-            cursor = conn.cursor()
-            cursor.execute('''
-                UPDATE posts SET 
-                    is_recurring = TRUE,
-                    recurring_interval_hours = ?,
-                    recurring_count = ?,
-                    recurring_end_date = ?,
-                    scheduled_time = ?
-                WHERE id = ? AND user_id = ?
-            ''', (interval_hours, recurring_count, 
-                  recurring_end_date.isoformat() if recurring_end_date else None,
-                  first_post_time.isoformat(), post_id, user.id))
-            conn.commit()
-            conn.close()
+            recurring_end_date = _as_kyiv_datetime(recurring_end_date)
+            if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
+                                        recurring_end_date, first_post_time):
+                raise ValueError(f"post {post_id} is not a pending post of user {user.id}")
+            Database.update_user_session(user.id, BotStates.IDLE)
             
-            # Schedule via shared scheduler
-            if context and 'scheduler' in context.application.bot_data:
-                scheduler = context.application.bot_data['scheduler']
-                scheduler._schedule_single_post(post_id, first_post_time)
-                logger.info(f"Scheduled recurring post {post_id} via shared scheduler")
+            _arm_recurring_job(context, post_id, first_post_time)
             
             interval_text = f"{interval_hours} hours"
             if interval_hours == 24:
@@ -1263,12 +956,10 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
                 reply_markup=reply_markup,
                 parse_mode='Markdown'
             )
-            
-            Database.update_user_session(user.id, BotStates.IDLE)
             return
             
         except Exception as e:
-            logger.error(f"Failed to set up recurring post {post_id}: {e}")
+            logger.error(f"Failed to set up recurring post {post_id}: {e}", exc_info=True)
             await query.edit_message_text(
                 f"❌ *Error Setting Up Recurring Post*\n\n"
                 f"Failed to configure the recurring schedule. Please try again.",
@@ -1276,90 +967,13 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
             )
             return
     
-    # Handle individual mode (new post creation)
-    elif mode == 'individual':
-        # Parse end date if it's a string
-        if recurring_end_date and isinstance(recurring_end_date, str):
-            recurring_end_date = datetime.fromisoformat(recurring_end_date)
-        
-        # Get media info from session_data
-        file_path = session_data.get('file_path') or session_data.get('current_media_path')
-        media_type = session_data.get('media_type') or session_data.get('current_media_type', 'photo')
-        description = session_data.get('description', '')
-        
-        if not file_path:
-            await query.edit_message_text("❌ No media file found. Please start again.")
-            Database.update_user_session(user.id, BotStates.IDLE)
-            return
-        
-        # Get channel from session (user selected it earlier) or fall back to first channel
-        target_channel_id = session_data.get('channel_id')
-        channels = Database.get_user_channels(user.id)
-        
-        if not channels:
-            await query.edit_message_text("❌ No channels configured!")
-            Database.update_user_session(user.id, BotStates.IDLE)
-            return
-        
-        # Find the selected channel or use the first one
-        if target_channel_id:
-            target_channel = next((ch for ch in channels if ch['channel_id'] == target_channel_id), channels[0])
-        else:
-            target_channel = channels[0]
-        
-        Database.add_post(
-            user_id=user.id,
-            file_path=file_path,
-            media_type=media_type,
-            description=description,
-            scheduled_time=first_post_time,
-            mode=3,
-            channel_id=target_channel['channel_id'],
-            is_recurring=True,
-            recurring_interval_hours=interval_hours,
-            recurring_end_date=recurring_end_date,
-            recurring_count=recurring_count
-        )
-        
-        interval_text = f"{interval_hours} hours"
-        if interval_hours == 24:
-            interval_text = "24 hours (daily)"
-        elif interval_hours == 48:
-            interval_text = "48 hours (every 2 days)"
-        elif interval_hours == 168:
-            interval_text = "168 hours (weekly)"
-        
-        end_info = ""
-        if recurring_count:
-            end_info = f"• *Repetitions:* {recurring_count} times\n"
-        elif recurring_end_date:
-            end_info = f"• *End Date:* {recurring_end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-        else:
-            end_info = f"• *Duration:* Infinite (manual stop required)\n"
-        
-        keyboard = [[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
-        await query.edit_message_text(
-            f"✅ *Individual Recurring Post Activated!*\n\n"
-            f"*📺 Channel:* {target_channel['channel_name']}\n"
-            f"*⏰ Interval:* Every {interval_text}\n"
-            f"*🚀 First post:* {first_post_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-            f"{end_info}\n"
-            f"Use /stats to monitor your recurring posts.",
-            reply_markup=reply_markup,
-            parse_mode='Markdown'
-        )
-        
-        Database.update_user_session(user.id, BotStates.IDLE)
-        return
-    
     # Default: show error
     await query.edit_message_text("❌ Error: Unknown recurring mode. Please try again.")
     Database.update_user_session(user.id, BotStates.IDLE)
 
 
-async def finalize_recurring_post_from_message(update: Update, user, session_data: dict, first_post_time):
+async def finalize_recurring_post_from_message(update: Update, user, session_data: dict, first_post_time,
+                                               context=None):
     """Finalize recurring post creation from text message (custom start time)"""
     from datetime import datetime
     
@@ -1370,27 +984,17 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
     interval_hours = recurring_config.get('interval_hours')
     recurring_count = recurring_config.get('recurring_count')
     recurring_end_date = recurring_config.get('recurring_end_date')
-    mode = recurring_config.get('mode', 'individual')
+    mode = recurring_config.get('mode')
     
     # Handle existing post (from individual mode with post_id)
     if post_id and mode == 'individual_with_id':
         try:
-            # Update the existing post to be recurring
-            conn = Database.get_connection()
-            cursor = conn.cursor()
-            cursor.execute('''
-                UPDATE posts SET 
-                    is_recurring = TRUE,
-                    recurring_interval_hours = ?,
-                    recurring_count = ?,
-                    recurring_end_date = ?,
-                    scheduled_time = ?
-                WHERE id = ? AND user_id = ?
-            ''', (interval_hours, recurring_count, 
-                  recurring_end_date.isoformat() if recurring_end_date else None,
-                  first_post_time.isoformat(), post_id, user.id))
-            conn.commit()
-            conn.close()
+            recurring_end_date = _as_kyiv_datetime(recurring_end_date)
+            if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
+                                        recurring_end_date, first_post_time):
+                raise ValueError(f"post {post_id} is not a pending post of user {user.id}")
+            Database.update_user_session(user.id, BotStates.IDLE)
+            _arm_recurring_job(context, post_id, first_post_time)
             
             interval_text = f"{interval_hours} hours"
             if interval_hours == 24:
@@ -1421,96 +1025,16 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
                 reply_markup=reply_markup,
                 parse_mode='Markdown'
             )
-            
-            Database.update_user_session(user.id, BotStates.IDLE)
             return
             
         except Exception as e:
-            logger.error(f"Failed to set up recurring post {post_id}: {e}")
+            logger.error(f"Failed to set up recurring post {post_id}: {e}", exc_info=True)
             await update.message.reply_text(
                 f"❌ *Error Setting Up Recurring Post*\n\n"
                 f"Failed to configure the recurring schedule. Please try again.",
                 parse_mode='Markdown'
             )
             return
-    
-    # Handle individual mode - need to create new post via message
-    elif mode == 'individual':
-        # Parse end date if it's a string
-        if recurring_end_date and isinstance(recurring_end_date, str):
-            recurring_end_date = datetime.fromisoformat(recurring_end_date)
-        
-        # Get media info from session_data (it was preserved when we merged sessions)
-        file_path = session_data.get('file_path') or session_data.get('current_media_path')
-        media_type = session_data.get('media_type') or session_data.get('current_media_type', 'photo')
-        description = session_data.get('description', '')
-        
-        if not file_path:
-            await update.message.reply_text("❌ No media file found. Please start again.")
-            Database.update_user_session(user.id, BotStates.IDLE)
-            return
-        
-        # Get channel from session (user selected it earlier) or fall back to first channel
-        target_channel_id = session_data.get('channel_id')
-        channels = Database.get_user_channels(user.id)
-        
-        if not channels:
-            await update.message.reply_text("❌ No channels configured!")
-            Database.update_user_session(user.id, BotStates.IDLE)
-            return
-        
-        # Find the selected channel or use the first one
-        if target_channel_id:
-            target_channel = next((ch for ch in channels if ch['channel_id'] == target_channel_id), channels[0])
-        else:
-            target_channel = channels[0]
-        
-        Database.add_post(
-            user_id=user.id,
-            file_path=file_path,
-            media_type=media_type,
-            description=description,
-            scheduled_time=first_post_time,
-            mode=3,
-            channel_id=target_channel['channel_id'],
-            is_recurring=True,
-            recurring_interval_hours=interval_hours,
-            recurring_end_date=recurring_end_date,
-            recurring_count=recurring_count
-        )
-        
-        interval_text = f"{interval_hours} hours"
-        if interval_hours == 24:
-            interval_text = "24 hours (daily)"
-        elif interval_hours == 48:
-            interval_text = "48 hours (every 2 days)"
-        elif interval_hours == 168:
-            interval_text = "168 hours (weekly)"
-        
-        end_info = ""
-        if recurring_count:
-            end_info = f"• *Repetitions:* {recurring_count} times\n"
-        elif recurring_end_date:
-            end_info = f"• *End Date:* {recurring_end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-        else:
-            end_info = f"• *Duration:* Infinite (manual stop required)\n"
-        
-        keyboard = [[InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
-        await update.message.reply_text(
-            f"✅ *Individual Recurring Post Activated!*\n\n"
-            f"*📺 Channel:* {target_channel['channel_name']}\n"
-            f"*⏰ Interval:* Every {interval_text}\n"
-            f"*🚀 First post:* {first_post_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-            f"{end_info}\n"
-            f"Use /stats to monitor your recurring posts.",
-            reply_markup=reply_markup,
-            parse_mode='Markdown'
-        )
-        
-        Database.update_user_session(user.id, BotStates.IDLE)
-        return
     
     await update.message.reply_text("❌ Error: Unknown recurring mode. Please try again.")
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -1523,11 +1047,12 @@ async def handle_recurring_hours_input(update: Update, user, text: str, session_
         if hours < 1 or hours > 168:
             await update.message.reply_text(
                 "❌ Invalid hours. Please enter a number between 1 and 168 hours.\n\n"
-                "**Examples:**\n"
+                "*Examples:*\n"
                 "• `6` - Every 6 hours\n"
                 "• `24` - Daily\n"
                 "• `168` - Weekly\n\n"
-                "Try again:"
+                "Try again:",
+                parse_mode='Markdown'
             )
             return
         
@@ -1570,37 +1095,6 @@ Choose end condition:
                 "post_id": post_id,
                 "interval_hours": hours
             })
-        elif session_data.get('action') == 'recur_custom':
-            # Show end condition options for individual post (no post_id yet)
-            keyboard = [
-                [
-                    InlineKeyboardButton("🔢 End after X posts", callback_data=f"recur_count_{hours}"),
-                    InlineKeyboardButton("📅 End on date", callback_data=f"recur_date_{hours}")
-                ],
-                [
-                    InlineKeyboardButton("∞ Never end", callback_data=f"recur_never_{hours}")
-                ],
-                [InlineKeyboardButton("🔙 Back", callback_data="recurring_schedule")]
-            ]
-            reply_markup = InlineKeyboardMarkup(keyboard)
-            
-            message = f"""
-🔄 *Individual Post Recurring Schedule*
-
-*Interval:* Every {hours} hours
-*Post:* Your uploaded content will repeat automatically
-
-*How should it end?*
-
-• *Count:* Stop after a specific number of posts
-• *Date:* Stop on a specific date  
-• *Never:* Continue until manually stopped
-
-Choose end condition:
-"""
-            
-            await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
-            Database.update_user_session(user.id, BotStates.IDLE)
         else:
             # Show end condition options for bulk posts
             keyboard = [
@@ -1616,21 +1110,21 @@ Choose end condition:
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             message = f"""
-🔄 **Recurring Schedule Setup**
+🔄 *Recurring Schedule Setup*
 
-**Interval:** Every {hours} hours
-**Posts:** Will repeat infinitely until stopped
+*Interval:* Every {hours} hours
+*Posts:* Your queued posts, each repeating on this interval
 
-**How should it end?**
+*How should it end?*
 
-• **Count:** Stop after a specific number of posts
-• **Date:** Stop on a specific date  
-• **Never:** Continue until manually stopped
+• *Count:* Stop after a specific number of posts
+• *Date:* Stop on a specific date  
+• *Never:* Continue until manually stopped
 
 Choose end condition:
 """
             
-            await update.message.reply_text(message, reply_markup=reply_markup)
+            await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
             Database.update_user_session(user.id, BotStates.IDLE)
         
     except ValueError:
@@ -1644,199 +1138,113 @@ async def handle_recurring_count_input(update: Update, user, text: str, session_
     """Handle recurring count input"""
     try:
         count = int(text.strip())
-        if count < 1 or count > 1000:
-            await update.message.reply_text(
-                "❌ Invalid count. Please enter a number between 1 and 1000.\n\n"
-                "**Examples:**\n"
-                "• `5` - Each post shared 5 times\n"
-                "• `10` - Each post shared 10 times\n"
-                "• `30` - Each post shared 30 times\n\n"
-                "Try again:"
-            )
-            return
-        
-        interval_hours = session_data.get('interval_hours')
-        
-        # Check if this is for individual recurring post
-        if session_data.get('mode') == 'individual':
-            # Show start time options instead of directly setting up
-            await show_recurring_start_time_options_from_message(update, user, {
-                'interval_hours': interval_hours,
-                'end_type': 'count',
-                'recurring_count': count,
-                'recurring_end_date': None,
-                'mode': 'individual'
-            })
-            return
-        elif session_data.get('mode') == 'individual_with_id':
-            # Set up specific recurring post with count
-            post_id = session_data.get('post_id')
-            if post_id:
-                try:
-                    from bot.utils import get_current_kyiv_time
-                    from datetime import timedelta
-                    
-                    # Update the post to be recurring with count limit
-                    conn = Database.get_connection()
-                    cursor = conn.cursor()
-                    cursor.execute('''
-                        UPDATE posts SET
-                            is_recurring = TRUE,
-                            recurring_interval_hours = ?,
-                            recurring_count = ?,
-                            recurring_end_date = NULL
-                        WHERE id = ? AND user_id = ?
-                    ''', (interval_hours, count, post_id, user.id))
-                    conn.commit()
-                    conn.close()
-                    
-                    # Schedule the first occurrence
-                    next_time = get_current_kyiv_time() + timedelta(minutes=1)
-                    Database.update_post_schedule(post_id, next_time, user_id=user.id)
-                    
-                    # Post will be picked up by the monitoring system within 5 minutes
-                    logger.info(f"Recurring post {post_id} saved to database with count={count}, will be picked up by monitor")
-                    
-                    await update.message.reply_text(
-                        f"✅ *Recurring Post Scheduled!*\n\n"
-                        f"*Post ID:* {post_id}\n"
-                        f"*Interval:* Every {interval_hours} hours\n"
-                        f"*Count Limit:* {count} repetitions\n"
-                        f"*First Post:* {next_time.strftime('%Y-%m-%d %H:%M')} (Kyiv time)\n\n"
-                        f"Your recurring post will start shortly!",
-                        parse_mode='Markdown'
-                    )
-                    
-                    # Reset user session
-                    Database.update_user_session(user.id, BotStates.IDLE)
-                    return
-                    
-                except Exception as e:
-                    logger.error(f"Failed to set up recurring post {post_id}: {e}")
-                    await update.message.reply_text(
-                        f"❌ *Error Setting Up Recurring Post*\n\n"
-                        f"Failed to configure the recurring schedule. Please try again.",
-                        parse_mode='Markdown'
-                    )
-                    return
-            await update.message.reply_text(
-                f"✅ *Individual recurring post setup complete!*\n\n"
-                f"Post will be repeated {count} times every {interval_hours} hours.",
-                parse_mode='Markdown'
-            )
-        else:
-            # Set up bulk recurring posts (synchronous helper - do not await)
-            success = setup_recurring_posts_direct(user, interval_hours, count, None)
-            
-            if success:
-                # Send confirmation message
-                await update.message.reply_text(
-                    f"✅ **Recurring posts setup complete!**\n\n"
-                    f"Each post will be repeated {count} times every {interval_hours} hours."
-                )
-            else:
-                await update.message.reply_text(
-                    "❌ Failed to set up recurring posts. Please try again."
-                )
-        
     except ValueError:
         await update.message.reply_text(
             "❌ Please enter a valid number.\n\n"
             "Examples: 5, 10, 20, 30\n\n"
             "Try again:"
         )
+        return
+
+    if count < 1 or count > 1000:
+        await update.message.reply_text(
+            "❌ Invalid count. Please enter a number between 1 and 1000.\n\n"
+            "*Examples:*\n"
+            "• `5` - Each post shared 5 times\n"
+            "• `10` - Each post shared 10 times\n"
+            "• `30` - Each post shared 30 times\n\n"
+            "Try again:",
+            parse_mode='Markdown'
+        )
+        return
+
+    interval_hours = session_data.get('interval_hours')
+    mode = session_data.get('mode')
+
+    if mode == 'individual_with_id':
+        # One post: ask when it should start (it is scheduled from that button)
+        config = {
+            'interval_hours': interval_hours,
+            'end_type': 'count',
+            'recurring_count': count,
+            'recurring_end_date': None,
+            'mode': mode,
+            'post_id': session_data.get('post_id'),
+        }
+        await show_recurring_start_time_options_from_message(update, user, config)
+    else:
+        # Bulk recurring for the queue: pick the channel next
+        await show_bulk_recurring_channel_choice(update.message.reply_text, user, interval_hours, count, None)
 
 async def handle_recurring_date_input(update: Update, user, text: str, session_data: dict):
     """Handle recurring end date input"""
-    try:
-        from datetime import datetime
-        from bot.utils import get_kyiv_timezone
-        
-        # Parse the date string
-        date_str = text.strip()
-        
-        # Try different date formats
-        date_formats = [
-            "%Y-%m-%d %H:%M",
-            "%Y-%m-%d %H:%M:%S",
-            "%Y-%m-%d",
-            "%m/%d/%Y %H:%M",
-            "%d.%m.%Y %H:%M"
-        ]
-        
-        end_date = None
-        for fmt in date_formats:
-            try:
-                end_date = datetime.strptime(date_str, fmt)
-                break
-            except ValueError:
-                continue
-        
-        if not end_date:
-            await update.message.reply_text(
-                "❌ Invalid date format. Please use one of these formats:\n\n"
-                "• `YYYY-MM-DD HH:MM` (recommended)\n"
-                "• `YYYY-MM-DD` (will use 00:00)\n"
-                "• `MM/DD/YYYY HH:MM`\n\n"
-                "**Examples:**\n"
-                "• `2025-08-01 12:00`\n"
-                "• `2025-12-31 23:59`\n\n"
-                "Try again:"
-            )
-            return
-        
-        # Add timezone info
-        kyiv_tz = get_kyiv_timezone()
-        end_date = kyiv_tz.localize(end_date)
-        
-        # Check if date is in the future
-        current_time = get_current_kyiv_time()
-        if end_date <= current_time:
-            await update.message.reply_text(
-                "❌ End date must be in the future.\n\n"
-                f"Current time: {current_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
-                f"Your date: {end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n\n"
-                "Please enter a future date:"
-            )
-            return
-        
-        interval_hours = session_data.get('interval_hours')
-        
-        # Check if this is for individual recurring post
-        if session_data.get('mode') == 'individual':
-            # Show start time options instead of directly setting up
-            await show_recurring_start_time_options_from_message(update, user, {
-                'interval_hours': interval_hours,
-                'end_type': 'date',
-                'recurring_count': None,
-                'recurring_end_date': end_date.isoformat(),
-                'mode': 'individual'
-            })
-            return
-        else:
-            # Set up bulk recurring posts (synchronous helper - do not await)
-            success = setup_recurring_posts_direct(user, interval_hours, None, end_date)
-            
-            if success:
-                # Send confirmation message  
-                await update.message.reply_text(
-                    f"✅ **Recurring posts setup complete!**\n\n"
-                    f"Posts will repeat every {interval_hours} hours until {end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv time)."
-                )
-            else:
-                await update.message.reply_text(
-                    "❌ Failed to set up recurring posts. Please try again."
-                )
-        
-    except Exception as e:
+    from datetime import datetime
+
+    # Parse the date string
+    date_str = text.strip()
+
+    # Try different date formats
+    date_formats = [
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
+        "%m/%d/%Y %H:%M",
+        "%d.%m.%Y %H:%M"
+    ]
+
+    end_date = None
+    for fmt in date_formats:
+        try:
+            end_date = datetime.strptime(date_str, fmt)
+            break
+        except ValueError:
+            continue
+
+    if not end_date:
         await update.message.reply_text(
-            "❌ Error processing date. Please use this format:\n\n"
-            "`YYYY-MM-DD HH:MM`\n\n"
-            "**Examples:**\n"
+            "❌ Invalid date format. Please use one of these formats:\n\n"
+            "• `YYYY-MM-DD HH:MM` (recommended)\n"
+            "• `YYYY-MM-DD` (will use 00:00)\n"
+            "• `MM/DD/YYYY HH:MM`\n\n"
+            "*Examples:*\n"
             "• `2025-08-01 12:00`\n"
             "• `2025-12-31 23:59`\n\n"
-            "Try again:"
+            "Try again:",
+            parse_mode='Markdown'
         )
+        return
+
+    # Add timezone info
+    end_date = get_kyiv_timezone().localize(end_date)
+
+    # Check if date is in the future
+    current_time = get_current_kyiv_time()
+    if end_date <= current_time:
+        await update.message.reply_text(
+            "❌ End date must be in the future.\n\n"
+            f"Current time: {current_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n"
+            f"Your date: {end_date.strftime('%Y-%m-%d %H:%M')} (Kyiv)\n\n"
+            "Please enter a future date:"
+        )
+        return
+
+    interval_hours = session_data.get('interval_hours')
+    mode = session_data.get('mode')
+
+    if mode == 'individual_with_id':
+        # One post: ask when it should start (it is scheduled from that button)
+        config = {
+            'interval_hours': interval_hours,
+            'end_type': 'date',
+            'recurring_count': None,
+            'recurring_end_date': end_date.isoformat(),
+            'mode': mode,
+            'post_id': session_data.get('post_id'),
+        }
+        await show_recurring_start_time_options_from_message(update, user, config)
+    else:
+        # Bulk recurring for the queue: pick the channel next
+        await show_bulk_recurring_channel_choice(update.message.reply_text, user, interval_hours, None, end_date)
 
 
 # ==================== RECURRING POSTS MANAGEMENT ====================
@@ -2303,8 +1711,6 @@ async def handle_recurring_confirm_delete(query, user, post_id: int, context=Non
             await query.answer("Post not found")
             return
         
-        file_path = post.get('file_path')
-        
         if context and context.application.bot_data.get('scheduler'):
             try:
                 scheduler = context.application.bot_data['scheduler']
@@ -2315,12 +1721,8 @@ async def handle_recurring_confirm_delete(query, user, post_id: int, context=Non
         success = Database.delete_post(post_id, user.id)
         
         if success:
-            if file_path and os.path.exists(file_path):
-                try:
-                    os.remove(file_path)
-                except:
-                    pass
-            
+            # The row is only marked deleted: its media file stays until the daily
+            # purge, which also keeps files that another post still uses
             await query.answer("Recurring post deleted!")
             await show_recurring_posts_menu(query, user)
         else:
@@ -2363,6 +1765,10 @@ async def handle_recurring_caption_input(update: Update, user, text: str, sessio
         new_caption = None
         caption_entities_json = None
     else:
+        too_long = caption_length_error(text)
+        if too_long:
+            await update.message.reply_text(too_long, parse_mode='Markdown')
+            return True
         new_caption = text
         caption_entities = update.message.entities
         caption_entities_json = None
@@ -2394,10 +1800,14 @@ async def handle_recurring_caption_input(update: Update, user, text: str, sessio
     return True
 
 
+def _escape_markdown_v2(text: str) -> str:
+    """Escape text for parse_mode='MarkdownV2' (escape_markdown is for legacy Markdown)."""
+    return re.sub(r'([_*\[\]()~`>#+\-=|{}.!\\])', r'\\\1', text)
+
+
 async def handle_recurring_end_date_input(update: Update, user, text: str, session_data: dict):
     """Handle end date input for recurring post editing"""
     from datetime import datetime
-    from bot.utils import get_kyiv_timezone
     
     post_id = session_data.get('editing_recurring_id')
     
@@ -2438,7 +1848,7 @@ async def handle_recurring_end_date_input(update: Update, user, text: str, sessi
     if end_date <= current_time:
         await update.message.reply_text(
             f"❌ End date must be in the future\\.\n\n"
-            f"Current time: {escape_markdown(current_time.strftime('%Y-%m-%d %H:%M'))} \\(Kyiv\\)",
+            f"Current time: {_escape_markdown_v2(current_time.strftime('%Y-%m-%d %H:%M'))} \\(Kyiv\\)",
             parse_mode='MarkdownV2'
         )
         return True
@@ -2454,7 +1864,7 @@ async def handle_recurring_end_date_input(update: Update, user, text: str, sessi
         await update.message.reply_text(
             f"✅ *End Date Updated\\!*\n\n"
             f"Recurring post \\#{post_id} will now end on:\n"
-            f"*{escape_markdown(end_date.strftime('%Y-%m-%d %H:%M'))}* \\(Kyiv time\\)",
+            f"*{_escape_markdown_v2(end_date.strftime('%Y-%m-%d %H:%M'))}* \\(Kyiv time\\)",
             reply_markup=reply_markup,
             parse_mode='MarkdownV2'
         )

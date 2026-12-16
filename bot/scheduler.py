@@ -12,11 +12,12 @@ from apscheduler.triggers.date import DateTrigger
 import pytz
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.error import TelegramError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
 from telegram.request import HTTPXRequest
 
 from .database import Database
-from .utils import get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files, cleanup_empty_directories
+from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
+                    cleanup_empty_directories, escape_markdown)
 from .web.housekeeping import purge_web_data
 from config import BOT_TOKEN, DATA_DIR
 
@@ -35,6 +36,88 @@ def _failure_keyboard(post_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton("✏️ Manage posts", callback_data="main_editposts"),
          InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")],
     ])
+
+# Why a post whose send may have reached Telegram is not sent again
+UNCERTAIN_DELIVERY_REASON = (
+    "Sending timed out or the connection broke, so the post may already be in the channel "
+    "- check, then press Retry"
+)
+
+
+# Why a post found stuck in 'sending' is marked failed instead of being sent again
+STUCK_SENDING_REASON = (
+    "Sending was interrupted and the post may already be in the channel "
+    "- check, then press Retry"
+)
+
+
+def _request_never_sent(error: Exception) -> bool:
+    """Whether a network error certainly happened before the request reached Telegram.
+
+    python-telegram-bot's HTTPXRequest (20.x and 22.x) turns httpx.PoolTimeout and
+    httpx.ConnectTimeout into TimedOut, and httpx.ConnectError into NetworkError,
+    keeping the httpx error as __cause__. In all three no connection to Telegram
+    carried the request. Read/write timeouts and errors on an open connection mean
+    the request may have arrived, so they are not "never sent".
+    """
+    try:
+        import httpx
+    except ImportError:  # pragma: no cover - httpx is a python-telegram-bot dependency
+        httpx = None
+    cause = error.__cause__
+    if httpx is not None and isinstance(cause, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)):
+        return True
+    # The pool-timeout TimedOut says so itself
+    return 'request was *not* sent' in str(error).lower()
+
+
+def _retry_after_seconds(error: RetryAfter) -> float:
+    """RetryAfter.retry_after is an int (20.x) or, with PTB_TIMEDELTA set, a timedelta (22.x)."""
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # 22.x warns that the int form is deprecated
+        value = error.retry_after
+    return value.total_seconds() if isinstance(value, timedelta) else float(value)
+
+
+def _uncertain_delivery_diagnosis(error: Exception) -> dict:
+    """Diagnosis for a send whose outcome is unknown: not retried automatically."""
+    return {
+        'retry_possible': False,
+        'wait_time': 0,
+        'error_message': f"{UNCERTAIN_DELIVERY_REASON} ({error or type(error).__name__})",
+        'solution': (
+            "Sending was interrupted, so the post may already be in the channel. "
+            "It was not sent again automatically. Check the channel, then press Retry only if it's missing."
+        ),
+        'user_action_required': True,
+        'error_type': 'delivery_uncertain'
+    }
+
+
+def _next_recurring_time(last_time: Optional[datetime], interval_hours: int, now: datetime) -> datetime:
+    """The next run of a recurring post: interval_hours after its last scheduled
+    time on the Kyiv wall clock, so a daily 10:00 post stays at 10:00 across DST
+    changes (adding a timedelta to a pytz datetime keeps the old UTC offset).
+    A run that is already past moves on to the first slot of the same grid
+    after now, so a late send neither drifts nor causes a burst of catch-up posts.
+    """
+    tz = get_kyiv_timezone()
+    step = timedelta(hours=interval_hours)
+    if last_time is None:
+        last_time = now
+    elif last_time.tzinfo is None:
+        last_time = tz.localize(last_time)
+    wall = last_time.astimezone(tz).replace(tzinfo=None) + step
+    now_wall = now.astimezone(tz).replace(tzinfo=None)
+    if wall <= now_wall:
+        wall += step * ((now_wall - wall) // step + 1)
+    next_time = tz.normalize(tz.localize(wall))
+    while next_time <= now:  # only around the autumn overlap
+        wall += step
+        next_time = tz.normalize(tz.localize(wall))
+    return next_time
+
 
 class PostScheduler:
     def __init__(self, bot: Optional[Bot] = None):
@@ -109,10 +192,40 @@ class PostScheduler:
         self.scheduler.shutdown()
         logger.info("Post scheduler stopped")
     
+    def _fail_stuck_sending_posts(self, max_age_minutes: int):
+        """Mark posts stuck in 'sending' failed (never resent); returns their (post_id, user_id)."""
+        return Database.fail_stale_sending_posts(STUCK_SENDING_REASON, max_age_minutes=max_age_minutes)
+
+    async def _notify_stuck_posts(self, stuck):
+        """Tell each owner that a post stuck in 'sending' needs a check before Retry."""
+        diagnosis = {
+            'retry_possible': False,
+            'wait_time': 0,
+            'error_message': STUCK_SENDING_REASON,
+            'solution': (
+                "Sending this post was interrupted, so it may already be in the channel. "
+                "It was not sent again automatically. Check the channel, then press Retry only if it's missing."
+            ),
+            'user_action_required': True,
+            'error_type': 'delivery_uncertain'
+        }
+        for post_id, user_id in stuck:
+            await self._notify_post_failure(post_id, user_id, diagnosis)
+
     def _schedule_existing_posts(self):
         """Schedule all existing pending posts from database"""
-        # A crash mid-send can leave posts stuck in 'sending' - rescue them first
-        Database.reset_stale_sending_posts(max_age_minutes=0)
+        # A crash mid-send leaves posts in 'sending': they may be in the channel
+        # already, so they are marked failed (not resent) and their owners told
+        stuck = self._fail_stuck_sending_posts(max_age_minutes=0)
+        if stuck:
+            self.scheduler.add_job(
+                self._notify_stuck_posts,
+                trigger=DateTrigger(run_date=get_current_kyiv_time() + timedelta(seconds=10)),
+                args=[stuck],
+                id='notify_stuck_sending',
+                replace_existing=True,
+                misfire_grace_time=MISFIRE_GRACE_SECONDS
+            )
 
         pending_posts = Database.get_pending_posts()
 
@@ -129,9 +242,13 @@ class PostScheduler:
 
                 if scheduled_time <= current_time:
                     # Post came due while the bot was down - send it shortly after
-                    # startup (staggered) instead of waiting for the monitor
+                    # startup (staggered) instead of waiting for the monitor. The new
+                    # time is stored first, so the job's time and the row agree.
                     scheduled_time = current_time + timedelta(seconds=15 + overdue_index * 3)
                     overdue_index += 1
+                    if not Database.reschedule_overdue_post(post['id'], scheduled_time):
+                        logger.info(f"Post {post['id']} changed since it was read at startup - not rescheduled")
+                        continue
                     logger.info(f"Post {post['id']} was overdue at startup; rescheduled for {scheduled_time}")
 
                 self._schedule_single_post(post['id'], scheduled_time)
@@ -173,65 +290,85 @@ class PostScheduler:
         conn.close()
         logger.info(f"Scheduled {len(post_ids)} posts")
     
-    def _schedule_single_post(self, post_id: int, scheduled_time: datetime):
-        """Schedule a single post with proper timezone handling"""
+    def _arm_job(self, post_id: int, scheduled_time: datetime):
+        """Add (or replace) the post's job. The job carries the time it was armed
+        for, so it sends nothing if the post was moved after that."""
+        self.scheduler.add_job(
+            self._post_to_channel,
+            trigger=DateTrigger(run_date=scheduled_time),
+            args=[post_id],
+            kwargs={'scheduled_for': scheduled_time},
+            id=f"post_{post_id}",
+            replace_existing=True,
+            misfire_grace_time=MISFIRE_GRACE_SECONDS
+        )
+
+    def _schedule_single_post(self, post_id: int, scheduled_time: datetime) -> bool:
+        """Schedule a single post with proper timezone handling.
+
+        Returns False (and leaves the post without a job) for a time that has
+        already passed.
+        """
         job_id = f"post_{post_id}"
-        
+
         # Ensure scheduled_time is timezone-aware
         if scheduled_time.tzinfo is None:
             # If timezone-naive, assume it's in Kyiv timezone
             kyiv_tz = get_kyiv_timezone()
             scheduled_time = kyiv_tz.localize(scheduled_time)
-        
+
+        # Remove the existing job first: a post moved into the past must not
+        # still go out at its old time
+        if self.scheduler.get_job(job_id):
+            self.scheduler.remove_job(job_id)
+
         # Check if the time is in the past
         current_time = get_current_kyiv_time()
         if scheduled_time <= current_time:
-            logger.warning(f"Post {post_id} scheduled for past time {scheduled_time}, skipping")
-            return
-        
-        # Remove existing job if it exists
-        if self.scheduler.get_job(job_id):
-            self.scheduler.remove_job(job_id)
-        
+            logger.warning(f"Post {post_id} scheduled for past time {scheduled_time}, no job armed")
+            return False
+
         # Add new job with timezone-aware datetime
-        self.scheduler.add_job(
-            self._post_to_channel,
-            trigger=DateTrigger(run_date=scheduled_time),
-            args=[post_id],
-            id=job_id,
-            replace_existing=True,
-            misfire_grace_time=MISFIRE_GRACE_SECONDS
-        )
-        
+        self._arm_job(post_id, scheduled_time)
+
         logger.info(f"Scheduled post {post_id} for {scheduled_time}")
-    
-    async def _post_to_channel(self, post_id: int):
-        """Post a single message to the channel with enhanced error handling and recovery"""
-        retry_count = 0
+        return True
+
+    async def _post_to_channel(self, post_id: int, scheduled_for: Optional[datetime] = None):
+        """Publish one post to its channel.
+
+        scheduled_for is the time the post's job was armed for (None for a manual
+        send). A send is repeated only when the request certainly never reached
+        Telegram (connection not made, pool timeout) or Telegram asked to wait
+        (flood control). When the outcome is unknown - e.g. a large upload whose
+        response timed out - the post is marked failed instead, because a second
+        send would put it in the channel twice. Nothing after a successful send
+        leads back to sending.
+        """
+        # Atomically claim the post (pending -> sending). This prevents the monitor
+        # from scheduling a second send while a slow upload is still in flight, and
+        # a job whose post was moved after it was armed from sending it now.
+        if not Database.claim_post_for_sending(post_id, scheduled_for):
+            logger.warning(f"Post {post_id} not found, already being processed or moved - skipping")
+            return
+
+        # Small pause so a burst of posts doesn't hit the Telegram API at once
+        await asyncio.sleep(1.0)
+
         max_retries = 3
         user_id = None
         file_path = None
-        channel_id = None
 
-        while retry_count <= max_retries:
+        for attempt in range(max_retries + 1):
+            send_started = False
             try:
-                # Add a small delay at the start to prevent overwhelming Telegram API
-                await asyncio.sleep(1.0)  # 1 second delay before each post
-                
-                # Atomically claim the post (pending -> sending) on the first
-                # attempt. This prevents the monitor from scheduling a second
-                # send while a slow upload is still in flight.
-                if retry_count == 0 and not Database.claim_post_for_sending(post_id):
-                    logger.warning(f"Post {post_id} not found or already being processed - skipping")
-                    return
-
                 # Get complete post details from database using new get_post_by_id method
                 post_data = Database.get_post_by_id(post_id)
 
                 if not post_data or post_data['status'] not in ('pending', 'sending'):
                     logger.warning(f"Post {post_id} not found or already processed")
                     return
-                
+
                 file_path = post_data['file_path']
                 media_type = post_data['media_type'] or 'photo'  # Default to photo for backward compatibility
                 description = post_data['description']
@@ -239,7 +376,7 @@ class PostScheduler:
                 channel_id = post_data['channel_id']
                 media_bundle_json = post_data['media_bundle_json']
                 caption_entities_json = post_data.get('caption_entities')
-                
+
                 # Convert stored caption entities JSON back to MessageEntity objects
                 caption_entities = None
                 if caption_entities_json:
@@ -262,10 +399,10 @@ class PostScheduler:
                     except Exception as e:
                         logger.warning(f"Post {post_id}: Failed to parse caption_entities: {e}")
                         caption_entities = None
-                
+
                 # Debug logging for caption handling
                 logger.info(f"Post {post_id}: Retrieved description='{description}', entities={len(caption_entities) if caption_entities else 0}")
-                
+
                 # Check if channel_id is provided
                 if not channel_id:
                     logger.error(f"No channel specified for post {post_id}")
@@ -275,7 +412,7 @@ class PostScheduler:
                         text=f"❌ Post #{post_id} failed: No channel specified. Please set up channels first."
                     )
                     return
-                
+
                 # SECURITY CHECK: Verify user owns the channel before posting
                 if not Database.user_has_channel(user_id, channel_id):
                     error_msg = f"Security violation: User {user_id} does not own channel {channel_id}"
@@ -286,7 +423,7 @@ class PostScheduler:
                         text=f"❌ Post #{post_id} failed: You don't have permission to post to this channel. Security violation detected."
                     )
                     return
-                    
+
                 target_channel = channel_id
 
                 # Append the channel's caption signature (if configured).
@@ -302,12 +439,18 @@ class PostScheduler:
                     else:
                         logger.warning(f"Post {post_id}: signature skipped (caption would exceed 1024 chars)")
 
-                # Handle album posts separately
+                # Albums go out with sendMediaGroup; failures before the send are
+                # recorded there, a failed send is handled below like a single post's
                 if media_type == 'album' and media_bundle_json:
-                    await self._post_album_to_channel(post_id, media_bundle_json, description,
-                                                      target_channel, user_id, caption_entities)
-                    return
-                
+                    media_group = await self._prepare_album(post_id, media_bundle_json, description,
+                                                            user_id, caption_entities)
+                    if media_group is None:
+                        return
+                    logger.info(f"Post {post_id}: Sending album with {len(media_group)} items to {target_channel}")
+                    send_started = True
+                    await self.bot.send_media_group(chat_id=target_channel, media=media_group)
+                    break  # sent: record it below, like a single post
+
                 # Convert stored relative paths to absolute data paths
                 # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
                 if not os.path.isabs(file_path):
@@ -324,11 +467,12 @@ class PostScheduler:
                         text=f"❌ Post #{post_id} failed: Media file not found."
                     )
                     return
-                
+
                 # Send media to channel based on type
                 # Use caption_entities for native Telegram formatting (bold/italic from menu)
                 # No parse_mode when entities are absent to avoid HTML parsing issues with special chars like </3
                 with open(actual_file_path, 'rb') as media_file:
+                    send_started = True
                     if media_type == 'photo':
                         logger.info(f"Post {post_id}: Sending photo with caption='{description}' to {target_channel}")
                         await self.bot.send_photo(
@@ -376,114 +520,146 @@ class PostScheduler:
                             caption=description,
                             caption_entities=caption_entities
                         )
-                
-                # Check if this is a recurring post by querying the specific post
-                conn = Database.get_connection()
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT is_recurring, recurring_interval_hours, recurring_end_date, 
-                           recurring_count, recurring_posted_count
-                    FROM posts 
-                    WHERE id = ?
-                ''', (post_id,))
-                
-                recurring_row = cursor.fetchone()
-                conn.close()
-                
-                if recurring_row and recurring_row[0]:  # is_recurring is True
-                    is_recurring, interval_hours, end_date, total_count, posted_count = recurring_row
-                    current_post = {
-                        'id': post_id,
-                        'is_recurring': is_recurring,
-                        'recurring_interval_hours': interval_hours,
-                        'recurring_end_date': end_date,
-                        'recurring_count': total_count,
-                        'recurring_posted_count': posted_count,
-                        'user_id': user_id,
-                        'file_path': file_path,
-                        'media_type': media_type,
-                        'description': description,
-                        'channel_id': channel_id
-                    }
-                    await self._handle_recurring_post(current_post)
-                else:
-                    # Mark as posted for non-recurring posts
-                    try:
-                        Database.mark_post_as_posted(post_id)
-                        logger.info(f"Post {post_id} marked as posted in DB")
-                    except Exception as db_err:
-                        logger.error(
-                            f"CRITICAL: Post {post_id} was sent to channel but could not be "
-                            f"marked as posted in DB: {db_err}. Retrying mark..."
-                        )
-                        try:
-                            Database.mark_post_as_posted(post_id)
-                            logger.info(f"Post {post_id} marked as posted on second attempt")
-                        except Exception as db_err2:
-                            logger.error(
-                                f"Post {post_id} mark_as_posted failed twice: {db_err2}. "
-                                f"Post was sent but will appear stuck as pending."
-                            )
-                
-                logger.info(f"Successfully posted {post_id} to channel")
-                
-                # Notify user (only in 'all' mode - digest/errors-only users
-                # get their summary from the daily digest instead)
-                try:
-                    if Database.get_notify_mode(user_id) == 'all':
-                        recurring_text = " (recurring)" if recurring_row and recurring_row[0] else ""
-                        await self.bot.send_message(
-                            chat_id=user_id,
-                            text=f"✅ Post #{post_id} has been successfully published to the channel!{recurring_text}"
-                        )
-                except Exception as e:
-                    logger.warning(f"Could not notify user {user_id}: {e}")
-                    
-                # Success - break out of retry loop
-                break
-                
+
             except TelegramError as e:
                 error_msg = str(e)
-                logger.error(f"Telegram error posting {post_id} (attempt {retry_count + 1}/{max_retries + 1}): {error_msg}")
-                
+                logger.error(f"Telegram error posting {post_id} (attempt {attempt + 1}/{max_retries + 1}): {error_msg}")
+
+                if not send_started:
+                    # Before the send only the failure notices above call Telegram,
+                    # and the post's outcome is already stored
+                    return
+
                 # Diagnose the error and determine if retry is needed
                 diagnosis = await self._diagnose_telegram_error(e, post_id)
-                
-                if diagnosis['retry_possible'] and retry_count < max_retries:
-                    retry_count += 1
-                    wait_time = diagnosis.get('wait_time', 2 ** retry_count)
+
+                if diagnosis['retry_possible'] and attempt < max_retries:
+                    wait_time = diagnosis.get('wait_time', 2 ** (attempt + 1))
                     logger.info(f"Will retry post {post_id} in {wait_time} seconds...")
                     await asyncio.sleep(wait_time)
                     continue
-                else:
-                    # Final failure - notify user with diagnosis
-                    if user_id is not None:
-                        await self._notify_post_failure(post_id, user_id, diagnosis)
-                    Database.mark_post_as_failed(post_id, diagnosis['error_message'])
-                    break
+                # Final failure - notify user with diagnosis
+                Database.mark_post_as_failed(post_id, diagnosis['error_message'])
+                if user_id is not None:
+                    await self._notify_post_failure(post_id, user_id, diagnosis)
+                return
 
             except FileNotFoundError as e:
                 logger.error(f"File not found for post {post_id}: {e}")
+                Database.mark_post_as_failed(post_id, "File not found")
                 if user_id is not None:
                     await self._notify_file_error(post_id, user_id, file_path)
-                Database.mark_post_as_failed(post_id, "File not found")
-                break
+                return
 
             except Exception as e:
-                logger.error(f"Unexpected error posting {post_id} (attempt {retry_count + 1}/{max_retries + 1}): {e}")
-                
-                if retry_count < max_retries:
-                    retry_count += 1
-                    wait_time = 2 ** retry_count  # Exponential backoff
+                logger.error(f"Unexpected error posting {post_id} (attempt {attempt + 1}/{max_retries + 1}): {e}")
+
+                if send_started:
+                    # The send itself failed in an unexpected way: the post may be in
+                    # the channel already, so it is not sent again
+                    diagnosis = _uncertain_delivery_diagnosis(e)
+                    Database.mark_post_as_failed(post_id, diagnosis['error_message'])
+                    if user_id is not None:
+                        await self._notify_post_failure(post_id, user_id, diagnosis)
+                    return
+                if attempt < max_retries:
+                    wait_time = 2 ** (attempt + 1)  # Exponential backoff
                     logger.info(f"Will retry post {post_id} in {wait_time} seconds...")
                     await asyncio.sleep(wait_time)
                     continue
-                else:
-                    if user_id is not None:
-                        await self._notify_unexpected_error(post_id, user_id, str(e))
-                    Database.mark_post_as_failed(post_id, f"Unexpected error: {e}")
-                    break
-    
+                Database.mark_post_as_failed(post_id, f"Unexpected error: {e}")
+                if user_id is not None:
+                    await self._notify_unexpected_error(post_id, user_id, str(e))
+                return
+
+            else:
+                break
+
+        # The post is in the channel. From here on nothing may send it again.
+        logger.info(f"Successfully posted {post_id} to channel")
+        try:
+            is_recurring = await self._record_published_post(post_id, post_data, description)
+        except Exception as e:
+            logger.error(f"CRITICAL: Post {post_id} was sent to the channel but recording it failed: {e}")
+            try:
+                Database.mark_post_as_failed(
+                    post_id,
+                    f"Published to the channel, but saving the result failed ({e}). "
+                    f"Check the channel before pressing Retry."
+                )
+            except Exception as db_err:
+                logger.error(f"Post {post_id}: could not record the publish failure either: {db_err}")
+            return
+
+        if media_type == 'album' and not is_recurring:
+            # As before: a published album's files are left out of the daily file cleanup
+            try:
+                Database.set_post_cleanup_date(post_id, get_current_kyiv_time() + timedelta(days=7))
+            except Exception as e:
+                logger.warning(f"Post {post_id}: could not set the cleanup date: {e}")
+
+        # Notify user (only in 'all' mode - digest/errors-only users
+        # get their summary from the daily digest instead)
+        try:
+            if Database.get_notify_mode(user_id) == 'all':
+                recurring_text = " (recurring)" if is_recurring else ""
+                await self.bot.send_message(
+                    chat_id=user_id,
+                    text=f"✅ Post #{post_id} has been successfully published to the channel!{recurring_text}"
+                )
+        except Exception as e:
+            logger.warning(f"Could not notify user {user_id}: {e}")
+
+    async def _record_published_post(self, post_id: int, post_data: dict, description) -> bool:
+        """Store a successful send: the next run of a recurring post, or 'posted'.
+
+        Returns whether the post is recurring.
+        """
+        # Check if this is a recurring post by querying the specific post
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT is_recurring, recurring_interval_hours, recurring_end_date,
+                   recurring_count, recurring_posted_count
+            FROM posts
+            WHERE id = ?
+        ''', (post_id,))
+
+        recurring_row = cursor.fetchone()
+        conn.close()
+
+        if recurring_row and recurring_row[0]:  # is_recurring is True
+            is_recurring, interval_hours, end_date, total_count, posted_count = recurring_row
+            current_post = {
+                'id': post_id,
+                'is_recurring': is_recurring,
+                'recurring_interval_hours': interval_hours,
+                'recurring_end_date': end_date,
+                'recurring_count': total_count,
+                'recurring_posted_count': posted_count,
+                'scheduled_time': post_data['scheduled_time'],
+                'user_id': post_data['user_id'],
+                'file_path': post_data['file_path'],
+                'media_type': post_data['media_type'],
+                'description': description,
+                'channel_id': post_data['channel_id']
+            }
+            await self._handle_recurring_post(current_post)
+            return True
+
+        # Mark as posted for non-recurring posts
+        try:
+            Database.mark_post_as_posted(post_id)
+            logger.info(f"Post {post_id} marked as posted in DB")
+        except Exception as db_err:
+            logger.error(
+                f"CRITICAL: Post {post_id} was sent to channel but could not be "
+                f"marked as posted in DB: {db_err}. Retrying mark..."
+            )
+            Database.mark_post_as_posted(post_id)
+            logger.info(f"Post {post_id} marked as posted on second attempt")
+        return False
+
     def cancel_user_posts(self, user_id: int, clear_queue: bool = True):
         """Cancel all scheduled jobs for a user's posts.
 
@@ -537,8 +713,11 @@ class PostScheduler:
         try:
             logger.info("Running scheduled post monitoring...")
 
-            # Rescue posts stuck in 'sending' (e.g. process died mid-upload)
-            Database.reset_stale_sending_posts(max_age_minutes=30)
+            # Posts stuck in 'sending' (the upload died, or its result could not be
+            # saved) may be in the channel: fail them instead of sending again
+            stuck = self._fail_stuck_sending_posts(max_age_minutes=30)
+            if stuck:
+                await self._notify_stuck_posts(stuck)
 
             # Get posts that should have been posted but weren't
             overdue_posts = []
@@ -796,160 +975,103 @@ class PostScheduler:
         
         if should_continue and post['recurring_interval_hours']:
             # Schedule next occurrence
-            next_time = get_current_kyiv_time() + timedelta(hours=post['recurring_interval_hours'])
+            next_time = _next_recurring_time(
+                post.get('scheduled_time'), post['recurring_interval_hours'], get_current_kyiv_time()
+            )
 
             # Set the next occurrence and return the post to 'pending'
             # (it was claimed as 'sending' for this send)
             Database.reschedule_recurring_post(post_id, next_time)
-            
+
             # Create new job for next occurrence
-            job_id = f"post_{post_id}"
-            self.scheduler.add_job(
-                self._post_to_channel,
-                'date',
-                run_date=next_time,
-                args=[post_id],
-                id=job_id,
-                replace_existing=True,
-                misfire_grace_time=MISFIRE_GRACE_SECONDS
-            )
-            
+            self._arm_job(post_id, next_time)
+
             logger.info(f"Scheduled next recurring post {post_id} for {next_time}")
         else:
             # Mark as completed
             Database.mark_post_as_posted(post_id)
             logger.info(f"Recurring post {post_id} completed")
 
-    async def _post_album_to_channel(self, post_id: int, media_bundle_json: str, description: str,
-                                   target_channel: str, user_id: int, caption_entities=None):
-        """Post an album (multiple media) to channel using sendMediaGroup"""
-        open_files = []  # Track open file handles
-        
+    async def _prepare_album(self, post_id: int, media_bundle_json: str, description: str,
+                             user_id: int, caption_entities=None):
+        """The InputMedia list for an album post, or None after recording why it can't be sent.
+
+        The files' contents are read into the InputMedia objects here, so the
+        same list can be sent again when a send is retried.
+        """
+        import json
+        from telegram import InputMediaPhoto, InputMediaVideo
+
         try:
-            import json
-            from telegram import InputMediaPhoto, InputMediaVideo
-            
-            # Parse media bundle
             media_bundle = json.loads(media_bundle_json)
-            
-            if not media_bundle or len(media_bundle) == 0:
-                logger.error(f"Empty media bundle for album post {post_id}")
-                Database.mark_post_as_failed(post_id, "Empty media bundle")
-                return
-            
-            if len(media_bundle) > 10:
-                logger.error(f"Album post {post_id} has {len(media_bundle)} items, exceeding Telegram's 10-item limit")
-                Database.mark_post_as_failed(post_id, "Album too large (>10 items)")
-                return
-            
-            # Prepare media group for Telegram
-            media_group = []
-            missing_files = []
-            
-            for i, media_item in enumerate(media_bundle):
-                file_path = media_item['file_path']
-                media_type = media_item['media_type']
+        except (ValueError, TypeError) as e:
+            logger.error(f"Album post {post_id} has an unreadable media bundle: {e}")
+            Database.mark_post_as_failed(post_id, "Unreadable media bundle")
+            return None
 
-                # Convert stored relative paths to absolute data paths
-                # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
-                if not os.path.isabs(file_path):
-                    actual_file_path = os.path.join(DATA_DIR, file_path)
-                else:
-                    actual_file_path = file_path
+        if not media_bundle:
+            logger.error(f"Empty media bundle for album post {post_id}")
+            Database.mark_post_as_failed(post_id, "Empty media bundle")
+            return None
 
-                # Check if file exists
-                if not os.path.exists(actual_file_path):
-                    missing_files.append(actual_file_path)
-                    continue
+        if len(media_bundle) > 10:
+            logger.error(f"Album post {post_id} has {len(media_bundle)} items, exceeding Telegram's 10-item limit")
+            Database.mark_post_as_failed(post_id, "Album too large (>10 items)")
+            return None
 
-                # Open file and keep it open until after send_media_group
-                f = open(actual_file_path, 'rb')
-                open_files.append(f)
-                
-                # Determine InputMedia type for Telegram
-                # No parse_mode to avoid HTML parsing issues with special chars like </3
-                if media_type in ['photo', 'document_image']:
-                    media_obj = InputMediaPhoto(
-                        media=f,
-                        caption=description if i == 0 else None,  # Caption only on first item
-                        caption_entities=caption_entities if i == 0 else None
-                    )
-                elif media_type in ['video', 'document_video']:
-                    media_obj = InputMediaVideo(
-                        media=f,
-                        caption=description if i == 0 else None,  # Caption only on first item
-                        caption_entities=caption_entities if i == 0 else None
-                    )
-                else:
-                    logger.warning(f"Unsupported media type for album: {media_type}, skipping")
-                    f.close()  # Close the file since we're not using it
-                    open_files.pop()  # Remove from tracking
-                    continue
-                
-                media_group.append(media_obj)
-            
-            # Check for missing files
-            if missing_files:
-                error_msg = f"Missing files: {', '.join(missing_files)}"
-                logger.error(f"Album post {post_id}: {error_msg}")
-                Database.mark_post_as_failed(post_id, error_msg)
-                await self.bot.send_message(
-                    chat_id=user_id,
-                    text=f"❌ Album post #{post_id} failed: Some media files not found."
-                )
-                return
-            
-            # Check if we have any valid media
-            if not media_group:
-                logger.error(f"No valid media found for album post {post_id}")
-                Database.mark_post_as_failed(post_id, "No valid media files")
-                await self.bot.send_message(
-                    chat_id=user_id,
-                    text=f"❌ Album post #{post_id} failed: No valid media files found."
-                )
-                return
-            
-            # Send media group to channel
-            logger.info(f"Post {post_id}: Sending album with {len(media_group)} items to {target_channel}")
-            logger.info(f"Post {post_id}: Album caption='{description}' on first media")
-            
-            await self.bot.send_media_group(
-                chat_id=target_channel,
-                media=media_group
-            )
-            
-            # Mark post as successfully posted
-            Database.mark_post_as_posted(post_id)
+        media_group = []
+        missing_files = []
+        for media_item in media_bundle:
+            file_path = media_item['file_path']
+            media_type = media_item['media_type']
 
-            # Set cleanup date for media files (7 days from now, Kyiv-aware)
-            Database.set_post_cleanup_date(post_id, get_current_kyiv_time() + timedelta(days=7))
+            # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
+            if not os.path.isabs(file_path):
+                actual_file_path = os.path.join(DATA_DIR, file_path)
+            else:
+                actual_file_path = file_path
 
-            logger.info(f"Album post {post_id} sent successfully with {len(media_group)} items")
+            if not os.path.exists(actual_file_path):
+                missing_files.append(actual_file_path)
+                continue
 
-            # Notify user (same as the single-post path; respects notify mode)
-            try:
-                if Database.get_notify_mode(user_id) == 'all':
-                    await self.bot.send_message(
-                        chat_id=user_id,
-                        text=f"✅ Album post #{post_id} ({len(media_group)} items) has been successfully published to the channel!"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not notify user {user_id}: {e}")
-            
-        except Exception as e:
-            logger.error(f"Failed to post album {post_id}: {e}")
-            Database.mark_post_as_failed(post_id, f"Album posting error: {str(e)}")
+            # Caption only on the first item; no parse_mode, so text like </3 is sent as is
+            first = not media_group
+            if media_type in ['photo', 'document_image']:
+                media_cls = InputMediaPhoto
+            elif media_type in ['video', 'document_video']:
+                media_cls = InputMediaVideo
+            else:
+                logger.warning(f"Unsupported media type for album: {media_type}, skipping")
+                continue
+            with open(actual_file_path, 'rb') as f:
+                media_group.append(media_cls(
+                    media=f,  # read here, with its file name
+                    caption=description if first else None,
+                    caption_entities=caption_entities if first else None
+                ))
+
+        if missing_files:
+            error_msg = f"Missing files: {', '.join(missing_files)}"
+            logger.error(f"Album post {post_id}: {error_msg}")
+            Database.mark_post_as_failed(post_id, error_msg)
             await self.bot.send_message(
                 chat_id=user_id,
-                text=f"❌ Album post #{post_id} failed: {str(e)}"
+                text=f"❌ Album post #{post_id} failed: Some media files not found."
             )
-        finally:
-            # Always close all opened files
-            for f in open_files:
-                try:
-                    f.close()
-                except Exception as e:
-                    logger.warning(f"Error closing file {f.name}: {e}")
+            return None
+
+        if not media_group:
+            logger.error(f"No valid media found for album post {post_id}")
+            Database.mark_post_as_failed(post_id, "No valid media files")
+            await self.bot.send_message(
+                chat_id=user_id,
+                text=f"❌ Album post #{post_id} failed: No valid media files found."
+            )
+            return None
+
+        logger.info(f"Post {post_id}: Album caption='{description}' on first media")
+        return media_group
 
     async def cancel_post_job(self, post_id: int):
         """Cancel a scheduled job for a specific post"""
@@ -963,11 +1085,12 @@ class PostScheduler:
         except Exception as e:
             logger.error(f"Error cancelling job for post {post_id}: {e}")
 
-    async def schedule_single_post(self, post_id: int, scheduled_time: datetime):
-        """Schedule a single post for a specific time"""
+    async def schedule_single_post(self, post_id: int, scheduled_time: datetime) -> bool:
+        """Schedule a single post for a specific time; False if the time has passed (no job)"""
         try:
-            self._schedule_single_post(post_id, scheduled_time)
+            armed = self._schedule_single_post(post_id, scheduled_time)
             logger.info(f"Scheduled single post {post_id} for {scheduled_time}")
+            return armed
         except Exception as e:
             logger.error(f"Error scheduling single post {post_id}: {e}")
             raise
@@ -984,8 +1107,31 @@ class PostScheduler:
             'user_action_required': False
         }
         
+        # Flood control: Telegram refused the request and says when to try again
+        if isinstance(error, RetryAfter):
+            diagnosis.update({
+                'retry_possible': True,
+                'wait_time': _retry_after_seconds(error) + 1,  # Add 1 second buffer
+                'solution': 'Telegram API rate limit reached. Will automatically retry.',
+                'error_type': 'rate_limit'
+            })
+
+        # Network errors (BadRequest is a NetworkError subclass but is Telegram's answer).
+        # Retry only when the request never reached Telegram - otherwise the post may
+        # already be in the channel and a retry would publish it twice.
+        elif isinstance(error, NetworkError) and not isinstance(error, BadRequest):
+            if _request_never_sent(error):
+                diagnosis.update({
+                    'retry_possible': True,
+                    'wait_time': 10,
+                    'solution': 'Could not connect to Telegram. Will automatically retry.',
+                    'error_type': 'network_error'
+                })
+            else:
+                diagnosis = _uncertain_delivery_diagnosis(error)
+
         # Rate limiting errors
-        if 'too many requests' in error_msg or 'retry after' in error_msg:
+        elif 'too many requests' in error_msg or 'retry after' in error_msg:
             # Extract wait time from error message if available
             import re
             match = re.search(r'retry after (\d+)', error_msg)
@@ -1025,7 +1171,7 @@ class PostScheduler:
                 'error_type': 'file_too_large'
             })
             
-        # Network errors
+        # Other errors mentioning the network: Telegram answered, so nothing was posted
         elif 'network' in error_msg or 'timeout' in error_msg or 'connection' in error_msg:
             diagnosis.update({
                 'retry_possible': True,
@@ -1069,7 +1215,7 @@ class PostScheduler:
 🚨 **Post #{post_id} Failed to Publish**
 
 **Error Type:** {diagnosis.get('error_type', 'Unknown').replace('_', ' ').title()}
-**Error:** {diagnosis['error_message'][:200]}
+**Error:** {escape_markdown(diagnosis['error_message'][:200])}
 
 **📋 Diagnosis:**
 {diagnosis.get('solution', 'An unexpected error occurred.')}
@@ -1144,7 +1290,7 @@ Use /mode1 or /mode2 to upload new content.
 
 An unexpected error occurred while trying to publish your post.
 
-**Error Details:** {error[:200]}
+**Error Details:** {escape_markdown(error[:200])}
 
 **🔄 What We Did:**
 • Attempted automatic retry 3 times

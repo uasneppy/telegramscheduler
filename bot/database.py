@@ -360,6 +360,10 @@ def _migrate_datetime_formats(cursor):
     logger.info(f"Normalized {rewritten} legacy timestamp values to Kyiv ISO format")
 
 class Database:
+    # A job may still claim a post whose stored time is this close (or past) even when
+    # it was armed for another time: the post is due anyway.
+    CLAIM_DUE_TOLERANCE = timedelta(seconds=5)
+
     @staticmethod
     def get_connection():
         """Get database connection (WAL, busy timeout, enforced foreign keys)"""
@@ -523,21 +527,44 @@ class Database:
         return posts
     
     @staticmethod
-    def claim_post_for_sending(post_id: int) -> bool:
+    def claim_post_for_sending(post_id: int, scheduled_for: Optional[datetime] = None) -> bool:
         """Atomically move a post from 'pending' to 'sending'.
 
         Returns False if the post was already claimed/processed - this is what
         prevents the monitor job and a slow in-flight upload from publishing
         the same post twice.
+
+        scheduled_for is the time the firing job was armed for. A post the board
+        or a Telegram edit has moved since (to another time, or unscheduled) is
+        not claimed: its new job sends it. A post whose stored time is due anyway
+        (within CLAIM_DUE_TOLERANCE of now) is still claimed.
         """
         conn = Database.get_connection()
         cursor = conn.cursor()
 
-        cursor.execute('''
+        condition = "id = ? AND status = 'pending'"
+        params = [post_id]
+        if scheduled_for is not None:
+            cursor.execute("SELECT status, scheduled_time FROM posts WHERE id = ?", (post_id,))
+            row = cursor.fetchone()
+            stored = parse_dt(row[1]) if row and row[1] else None
+            if row is None or row[0] != 'pending' or stored is None:
+                conn.close()
+                return False
+            due_by = datetime.now(get_kyiv_timezone()) + Database.CLAIM_DUE_TOLERANCE
+            if stored != parse_dt(scheduled_for) and stored > due_by:
+                conn.close()
+                logger.info(f"Post {post_id} was moved to {stored} after its job for {scheduled_for} was armed")
+                return False
+            # Claim only the row as read: a change committed in between wins
+            condition += " AND scheduled_time = ?"
+            params.append(row[1])
+
+        cursor.execute(f'''
             UPDATE posts
             SET status = 'sending', last_retry_at = ?
-            WHERE id = ? AND status = 'pending'
-        ''', (kyiv_now_iso(), post_id))
+            WHERE {condition}
+        ''', (kyiv_now_iso(), *params))
 
         conn.commit()
         claimed = cursor.rowcount > 0
@@ -545,27 +572,36 @@ class Database:
         return claimed
 
     @staticmethod
-    def reset_stale_sending_posts(max_age_minutes: int = 30) -> int:
-        """Return posts stuck in 'sending' (e.g. after a crash mid-upload) to 'pending'."""
+    def fail_stale_sending_posts(reason: str, max_age_minutes: int = 30) -> List[Tuple[int, int]]:
+        """Mark posts stuck in 'sending' as failed; returns their (post_id, user_id).
+
+        A post stays in 'sending' when the process died during the upload, or
+        when the result of a send could not be saved. Either way it may already
+        be in the channel, so it is never sent again on its own: the user checks
+        the channel and presses Retry.
+        """
         conn = Database.get_connection()
         cursor = conn.cursor()
 
         cutoff = (datetime.now(get_kyiv_timezone()) - timedelta(minutes=max_age_minutes)).isoformat()
         # last_retry_at doubles as the claim timestamp; fall back to scheduled_time
-        cursor.execute('''
-            UPDATE posts
-            SET status = 'pending'
-            WHERE status = 'sending'
-              AND COALESCE(last_retry_at, scheduled_time) < ?
-        ''', (cutoff,))
-
+        condition = "status = 'sending' AND COALESCE(last_retry_at, scheduled_time) < ?"
+        # One write transaction, so the posts reported are exactly the posts changed
+        cursor.execute('BEGIN IMMEDIATE')
+        cursor.execute(f'SELECT id, user_id FROM posts WHERE {condition}', (cutoff,))
+        stuck = [(row[0], row[1]) for row in cursor.fetchall()]
+        if stuck:
+            placeholders = ','.join('?' * len(stuck))
+            cursor.execute(f'''
+                UPDATE posts SET status = 'failed', failure_reason = ?
+                WHERE {condition} AND id IN ({placeholders})
+            ''', (reason, cutoff, *[post_id for post_id, _ in stuck]))
         conn.commit()
-        count = cursor.rowcount
         conn.close()
 
-        if count:
-            logger.warning(f"Reset {count} stale 'sending' posts back to pending")
-        return count
+        if stuck:
+            logger.warning(f"Marked {len(stuck)} posts stuck in 'sending' as failed: {[p for p, _ in stuck]}")
+        return stuck
 
     @staticmethod
     def reschedule_recurring_post(post_id: int, next_time: datetime):
@@ -584,8 +620,93 @@ class Database:
         logger.info(f"Rescheduled recurring post {post_id} for {next_time}")
 
     @staticmethod
+    def _media_path_on_disk(file_path) -> Optional[str]:
+        """Where a stored media path is on disk: legacy rows are relative to DATA_DIR, as the scheduler reads them."""
+        from config import DATA_DIR
+        if not isinstance(file_path, str) or not file_path:
+            return None
+        return file_path if os.path.isabs(file_path) else os.path.join(DATA_DIR, file_path)
+
+    @staticmethod
+    def _media_path_key(file_path) -> Optional[str]:
+        """A stored media path as one comparable real path, so two spellings of a file match."""
+        path = Database._media_path_on_disk(file_path)
+        try:
+            return os.path.realpath(path) if path is not None else None
+        except (OSError, ValueError):  # NUL byte or an unreadable component
+            return None
+
+    @staticmethod
+    def _post_media_paths(file_path, bundle_json) -> List[str]:
+        """Every media path one post row references: its file_path and each album item's."""
+        paths = [file_path] if isinstance(file_path, str) and file_path else []
+        if bundle_json:
+            try:
+                items = json.loads(bundle_json)
+            except (ValueError, TypeError):
+                items = []
+            for item in items if isinstance(items, list) else []:
+                path = item.get('file_path') if isinstance(item, dict) else None
+                if isinstance(path, str) and path:
+                    paths.append(path)
+        return paths
+
+    @staticmethod
+    def media_paths_in_use(conn=None, exclude_post_id: Optional[int] = None) -> set:
+        """Real paths of every media file a post row references (deleted rows included).
+
+        Rows can share a file (a backup restored without replace_existing copies
+        pending posts with the same file_path), so a file may only be removed when
+        its path is not in this set. A board-deleted post still counts: it can be
+        restored until it is purged. Pass `conn` to read inside that transaction.
+        """
+        own_conn = conn is None
+        if own_conn:
+            conn = Database.get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT id, file_path, media_bundle_json FROM posts"
+            ).fetchall()
+        finally:
+            if own_conn:
+                conn.close()
+        in_use = set()
+        for post_id, file_path, bundle_json in rows:
+            if post_id == exclude_post_id:
+                continue
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is not None:
+                    in_use.add(key)
+        return in_use
+
+    @staticmethod
+    def media_file_in_use(file_path: str, exclude_post_id: Optional[int] = None) -> bool:
+        """True when any post row (but `exclude_post_id`) still references this media file."""
+        key = Database._media_path_key(file_path)
+        return key is not None and key in Database.media_paths_in_use(exclude_post_id=exclude_post_id)
+
+    @staticmethod
+    def _delete_unused_media(rows, in_use: set) -> int:
+        """Remove the media files of deleted post rows, except those in `in_use`.
+
+        rows are (file_path, media_bundle_json) of rows that are gone; in_use is
+        media_paths_in_use() read after they were deleted, so a file another row
+        still references (shared after a backup restore) is kept. Returns how
+        many files were removed.
+        """
+        from .utils import delete_media_file
+        to_delete = {}  # real path -> path on disk, so a shared file is tried once
+        for file_path, bundle_json in rows:
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is not None and key not in in_use:
+                    to_delete.setdefault(key, Database._media_path_on_disk(path))
+        return sum(1 for path in to_delete.values() if delete_media_file(path))
+
+    @staticmethod
     def purge_deleted_posts() -> int:
-        """Hard-delete soft-deleted posts and their media files."""
+        """Hard-delete soft-deleted posts and the media files no other post uses."""
         from .utils import delete_media_file
         conn = Database.get_connection()
         cursor = conn.cursor()
@@ -596,28 +717,33 @@ class Database:
             conn.close()
             return 0
 
-        file_paths = []
-        for _post_id, file_path, bundle_json in rows:
-            if file_path:
-                file_paths.append(file_path)
-            if bundle_json:
-                try:
-                    for item in json.loads(bundle_json):
-                        if item.get('file_path'):
-                            file_paths.append(item['file_path'])
-                except (ValueError, TypeError):
-                    pass
-
         cursor.execute("DELETE FROM posts WHERE status = 'deleted'")
+        # Read in the same transaction: every row left is one that still needs its files.
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
 
+        file_paths = {}  # real path -> path to delete, so a shared file is tried once
+        kept = 0
+        for _post_id, file_path, bundle_json in rows:
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is None or key in file_paths:
+                    continue
+                if key in in_use:
+                    kept += 1
+                    continue
+                file_paths[key] = Database._media_path_on_disk(path)
+
         # Delete files only after the rows are gone so a failure never leaves
         # rows pointing at missing files
-        for path in file_paths:
+        for path in file_paths.values():
             delete_media_file(path)
 
-        logger.info(f"Purged {len(rows)} soft-deleted posts and {len(file_paths)} media files")
+        logger.info(
+            f"Purged {len(rows)} soft-deleted posts and {len(file_paths)} media files"
+            f" ({kept} kept: still used by other posts)"
+        )
         return len(rows)
 
     @staticmethod
@@ -1208,8 +1334,6 @@ class Database:
         can never leave rows pointing at missing files. Album bundle files are
         removed as well.
         """
-        from .utils import delete_media_file
-
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -1231,20 +1355,13 @@ class Database:
         count = len(rows)
 
         cursor.execute(f'DELETE FROM posts WHERE {where_clause}', params)
+        # Read in the same transaction: files other rows still use are kept
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
 
         # Now that the rows are gone, remove the files (including album bundles)
-        for _post_id, file_path, bundle_json in rows:
-            if file_path:
-                delete_media_file(file_path)
-            if bundle_json:
-                try:
-                    for item in json.loads(bundle_json):
-                        if item.get('file_path'):
-                            delete_media_file(item['file_path'])
-                except (ValueError, TypeError):
-                    pass
+        Database._delete_unused_media([(file_path, bundle_json) for _id, file_path, bundle_json in rows], in_use)
 
         kind = "scheduled" if scheduled else "unscheduled"
         filter_info = [f"mode {mode}"] if mode else []
@@ -1253,6 +1370,7 @@ class Database:
         filter_str = f" ({', '.join(filter_info)})" if filter_info else ""
         logger.info(f"Cleared {count} {kind} pending posts for user {user_id}{filter_str}")
         return count
+
 
     @staticmethod
     def clear_user_posts(user_id: int, mode: Optional[int] = None, channel_id: Optional[str] = None):
@@ -1277,8 +1395,6 @@ class Database:
     @staticmethod
     def delete_scheduled_post(user_id: int, post_id: int) -> bool:
         """Delete a single scheduled post for a user"""
-        from .utils import delete_media_file
-
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -1297,26 +1413,13 @@ class Database:
 
         file_path, media_bundle_json = row
 
-        file_paths = set()
-        if file_path:
-            file_paths.add(file_path)
-
-        if media_bundle_json:
-            try:
-                bundle = json.loads(media_bundle_json)
-                for item in bundle:
-                    bundle_path = item.get('file_path') if isinstance(item, dict) else None
-                    if bundle_path:
-                        file_paths.add(bundle_path)
-            except json.JSONDecodeError as e:
-                logger.error(f"Failed to decode media bundle for post {post_id}: {e}")
-
-        for path in file_paths:
-            delete_media_file(path)
-
+        # Rows go first, files after: a failure never leaves a row pointing at nothing,
+        # and a file another post still uses is kept
         cursor.execute('DELETE FROM posts WHERE id = ? AND user_id = ?', (post_id, user_id))
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
+        Database._delete_unused_media([(file_path, media_bundle_json)], in_use)
 
         logger.info(f"Deleted scheduled post {post_id} for user {user_id}")
         return True
@@ -1778,6 +1881,52 @@ class Database:
             conn.close()
             return False
     
+    @staticmethod
+    def count_channel_pending_posts(user_id: int, channel_id: str) -> Dict[str, int]:
+        """Counts of a user's pending posts for one channel: scheduled, queued and recurring.
+
+        recurring is a subset of scheduled + queued. Shown before the channel is removed.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT
+                COALESCE(SUM(CASE WHEN scheduled_time IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN scheduled_time IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_recurring THEN 1 ELSE 0 END), 0)
+            FROM posts
+            WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        scheduled, queued, recurring = cursor.fetchone()
+        conn.close()
+        return {'scheduled': scheduled, 'queued': queued, 'recurring': recurring}
+
+    @staticmethod
+    def delete_channel_pending_posts(user_id: int, channel_id: str) -> List[int]:
+        """Soft-delete a user's pending (scheduled and queued) posts for one channel.
+
+        Used when the channel is removed, so its posts are not published (and
+        do not fail) later; like the bot's other deletes they cannot be restored
+        from the web board, since the channel is gone. Returns the ids of the deleted posts so their jobs
+        can be cancelled; purge_deleted_posts removes rows and files later.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT id FROM posts WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        post_ids = [row[0] for row in cursor.fetchall()]
+        if post_ids:
+            placeholders = ','.join('?' * len(post_ids))
+            cursor.execute(f'''
+                UPDATE posts SET status = 'deleted', deleted_from_status = NULL
+                WHERE user_id = ? AND status = 'pending' AND id IN ({placeholders})
+            ''', [user_id] + post_ids)
+            conn.commit()
+        conn.close()
+        logger.info(f"Deleted {len(post_ids)} pending posts of channel {channel_id} for user {user_id}")
+        return post_ids
+
     @staticmethod
     def remove_user_channel(user_id: int, channel_id: str) -> bool:
         """Remove a channel for a user"""
@@ -2590,7 +2739,6 @@ class Database:
     @staticmethod
     def delete_batch(batch_id: int, user_id: int) -> bool:
         """Delete a batch and all its posts (only if owned by user_id)"""
-        from .utils import delete_media_file
         conn = Database.get_connection()
         cursor = conn.cursor()
 
@@ -2601,17 +2749,13 @@ class Database:
             logger.warning(f"User {user_id} attempted to delete batch {batch_id} they don't own")
             return False
 
-        # Get file paths of posts in the batch
+        # Media of the batch's pending posts (published ones are left to the media cleanup)
         cursor.execute('''
-            SELECT file_path FROM posts
+            SELECT file_path, media_bundle_json FROM posts
             WHERE batch_id = ? AND user_id = ? AND status = 'pending'
         ''', (batch_id, user_id))
 
-        file_paths = [row[0] for row in cursor.fetchall()]
-
-        # Delete the physical files
-        for file_path in file_paths:
-            delete_media_file(file_path)
+        rows = cursor.fetchall()
 
         # Delete posts in the batch
         cursor.execute('DELETE FROM posts WHERE batch_id = ? AND user_id = ?', (batch_id, user_id))
@@ -2620,8 +2764,12 @@ class Database:
         cursor.execute('DELETE FROM post_batches WHERE id = ? AND user_id = ?', (batch_id, user_id))
         
         success = cursor.rowcount > 0
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
+
+        # Files go after the rows, and only those no other post uses
+        Database._delete_unused_media(rows, in_use)
         
         if success:
             logger.info(f"Deleted batch {batch_id}")
@@ -2668,7 +2816,15 @@ class Database:
 
     @staticmethod
     def get_posts_by_date_range(user_id: int, start_date: datetime, end_date: datetime) -> Dict[str, List[Dict]]:
-        """Get scheduled posts grouped by date for calendar view"""
+        """Get scheduled posts grouped by their Kyiv calendar date for the calendar view.
+
+        start_date/end_date are inclusive calendar days. SQLite's DATE() would
+        convert offset-bearing ISO strings to UTC and move night posts to the
+        previous day, so the day is decided in Python from the Kyiv time; the
+        SQL only pre-filters on the stored date text, padded by a day.
+        """
+        first_day = start_date.date()
+        last_day = end_date.date()
         conn = Database.get_connection()
         cursor = conn.cursor()
         
@@ -2678,13 +2834,18 @@ class Database:
             FROM posts p
             LEFT JOIN user_channels uc ON p.channel_id = uc.channel_id AND p.user_id = uc.user_id
             WHERE p.user_id = ? AND p.status = 'pending' AND p.scheduled_time IS NOT NULL
-            AND DATE(p.scheduled_time) BETWEEN DATE(?) AND DATE(?)
-            ORDER BY p.scheduled_time ASC
-        ''', (user_id, start_date.isoformat(), end_date.isoformat()))
+            AND substr(p.scheduled_time, 1, 10) BETWEEN ? AND ?
+        ''', (user_id, (first_day - timedelta(days=1)).isoformat(), (last_day + timedelta(days=1)).isoformat()))
         
-        posts_by_date = {}
+        rows = []
         for row in cursor.fetchall():
-            scheduled_time = datetime.fromisoformat(row[1])
+            scheduled_time = parse_dt(row[1])
+            if scheduled_time is not None and first_day <= scheduled_time.date() <= last_day:
+                rows.append((scheduled_time, row))
+        rows.sort(key=lambda item: item[0])
+
+        posts_by_date = {}
+        for scheduled_time, row in rows:
             date_key = scheduled_time.strftime('%Y-%m-%d')
             
             if date_key not in posts_by_date:
@@ -2759,17 +2920,19 @@ class Database:
         
         where_clause = " AND ".join(conditions)
         
+        # Compared as instants in Python: MAX() over the stored strings misorders
+        # times whose UTC offsets differ (inside the autumn DST hour, 03:30+03:00
+        # sorts after the later 03:15+02:00)
         cursor.execute(f'''
-            SELECT MAX(scheduled_time) FROM posts 
+            SELECT scheduled_time FROM posts 
             WHERE {where_clause}
         ''', params)
         
-        result = cursor.fetchone()[0]
+        times = [parse_dt(row[0]) for row in cursor.fetchall()]
         conn.close()
         
-        if result:
-            return datetime.fromisoformat(result)
-        return None
+        times = [t for t in times if t is not None]
+        return max(times) if times else None
 
     @staticmethod
     def bulk_update_post_schedules(post_schedules: List[tuple]) -> int:

@@ -5,8 +5,10 @@ validates the whole input, then writes with one conditional UPDATE scoped to
 the user and the statuses the action may start from. If the publish job
 claimed the post in the meantime, nothing changes and the caller gets 409 with
 the post's current status. Only after the commit is the post's APScheduler job
-brought in line with the stored row. SQLite work and caption parsing run
-through asyncio.to_thread; scheduler calls stay on the event loop.
+brought in line with the stored row; if that fails the change still counts as
+saved (it is logged, and the scheduler's monitor re-arms jobs from the
+database). SQLite work and caption parsing run through asyncio.to_thread;
+scheduler calls stay on the event loop.
 
 Bulk actions (spec 6.7) loop over these same single-post functions, so every
 status rule and scheduler sync is the one the single-post path already has.
@@ -150,6 +152,19 @@ def _store_delete(user_id: int, post_id: int) -> None:
     raise _changed(user_id, post_id, "delete")
 
 
+async def _sync_job(post_id: int, call, *args) -> None:
+    """Bring a post's job in line with its committed row; a failure is logged, never raised.
+
+    The change is already saved, so an error page would tell the user it was
+    not. The scheduler's monitor re-arms missing jobs from the database every
+    few minutes.
+    """
+    try:
+        await call(post_id, *args)
+    except Exception:
+        logger.exception("Post %s was saved, but its scheduler job could not be updated", post_id)
+
+
 # --- edits -----------------------------------------------------------------------------
 
 
@@ -165,9 +180,9 @@ async def _edit(user_id: int, post_id: int, fields: dict, scheduler: SchedulerLi
     status = await asyncio.to_thread(_store_edit, user_id, post_id, fields)
     if status == "pending" and "scheduled_time" in fields:
         if new_time is None:
-            await scheduler.cancel_post_job(post_id)
+            await _sync_job(post_id, scheduler.cancel_post_job)
         else:
-            await scheduler.schedule_single_post(post_id, new_time)
+            await _sync_job(post_id, scheduler.schedule_single_post, new_time)
     _log(user_id, "edit", post_id, f" ({', '.join(fields)})")
 
 
@@ -243,7 +258,7 @@ async def delete_post(user_id: int, post_id: int, scheduler: SchedulerLike) -> d
     row = await asyncio.to_thread(get_owned_post, user_id, post_id)
     _require("delete", "delete", row)
     await asyncio.to_thread(_store_delete, user_id, post_id)
-    await scheduler.cancel_post_job(post_id)
+    await _sync_job(post_id, scheduler.cancel_post_job)
     _log(user_id, "delete", post_id)
     return {"id": post_id, "status": "deleted"}
 
@@ -276,7 +291,7 @@ async def restore_post(
         fields["scheduled_time"] = rearm
     await asyncio.to_thread(_store, user_id, post_id, fields, "deleted", "restore", True)
     if rearm is not None:
-        await scheduler.schedule_single_post(post_id, rearm)
+        await _sync_job(post_id, scheduler.schedule_single_post, rearm)
     _log(user_id, "restore", post_id)
     return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
 
@@ -292,7 +307,7 @@ async def post_now(user_id: int, post_id: int, scheduler: SchedulerLike, now: da
     _require("post now", "post_now", row)
     when = now + POST_NOW_DELAY
     await asyncio.to_thread(_store, user_id, post_id, {"scheduled_time": when}, "pending", "post now")
-    await scheduler.schedule_single_post(post_id, when)
+    await _sync_job(post_id, scheduler.schedule_single_post, when)
     _log(user_id, "post now", post_id)
     return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
 
@@ -310,7 +325,7 @@ async def retry_post(user_id: int, post_id: int, scheduler: SchedulerLike, now: 
     when = kept if kept is not None and kept > now else now + RETRY_DELAY
     fields = {"status": "pending", "retry_count": 0, "failure_reason": None, "scheduled_time": when}
     await asyncio.to_thread(_store, user_id, post_id, fields, "failed", "retry")
-    await scheduler.schedule_single_post(post_id, when)
+    await _sync_job(post_id, scheduler.schedule_single_post, when)
     _log(user_id, "retry", post_id)
     return await asyncio.to_thread(get_post_detail, user_id, post_id, now)
 
@@ -347,10 +362,11 @@ def _remove_replaced_file(old_path: str, new_path: str) -> None:
 
     The stored value is resolved against DATA_DIR first (legacy rows are
     relative to it), so the file removed is the one the scheduler would have
-    read. The new file is never removed here, whatever the old row said.
+    read. The new file is never removed here, whatever the old row said, and
+    neither is a file another post (even a deleted, restorable one) still uses.
     """
     real = resolve_media_path(old_path)
-    if real is not None and real != os.path.realpath(new_path):
+    if real is not None and real != os.path.realpath(new_path) and not Database.media_file_in_use(real):
         delete_media_file(real)
 
 

@@ -4,10 +4,38 @@ from .common import *  # noqa: F401,F403
 from .common import logger  # noqa: F401
 
 
+class _AnswerOnce:
+    """Wraps a CallbackQuery so that it is answered exactly once.
+
+    Telegram accepts a single answer per callback query; a second one fails with
+    "query is too old". Handlers answer with their own toast or alert, so the
+    first answer() call wins and later ones are ignored, and if a handler never
+    answers, callback_query_handler answers with no text when it is done.
+    Everything else is passed through to the real query.
+    """
+
+    def __init__(self, query):
+        object.__setattr__(self, '_query', query)
+        object.__setattr__(self, 'answered', False)
+
+    async def answer(self, *args, **kwargs):
+        if self.answered:
+            return True
+        object.__setattr__(self, 'answered', True)
+        try:
+            return await self._query.answer(*args, **kwargs)
+        except Exception as e:
+            # An expired query cannot be answered; the action itself still ran
+            logger.warning(f"Could not answer callback query: {e}")
+            return False
+
+    def __getattr__(self, name):
+        return getattr(self._query, name)
+
+
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle inline keyboard callbacks"""
-    query = update.callback_query
-    await query.answer()
+    query = _AnswerOnce(update.callback_query)
 
     user = query.from_user
     data = query.data
@@ -26,10 +54,22 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.message.reply_text("❌ Something went wrong handling that button. Please try again.")
         except Exception:
             pass
+    finally:
+        # Stops the button's loading spinner if the handler gave no toast of its own
+        await query.answer()
+
+def _leave_current_step(user):
+    """Reset the session to idle, as /cancel does: uploads the step never saved as a post are removed."""
+    _mode, session_data = Database.get_user_session(user.id)
+    Database.update_user_session(user.id, BotStates.IDLE)
+    discard_session_uploads(session_data)
+
 
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
-    if data == "schedule_current":
+    if data in ("schedule_current", "schedule_select_channel"):
+        # schedule_select_channel: button on older "Schedule Updated" messages.
+        # Posts already carry their channel, so it confirms like schedule_current.
         await execute_scheduling(query, user, context)
     elif data == "schedule_next_slot":
         await execute_next_slot_scheduling(query, user, context)
@@ -73,12 +113,12 @@ async def _dispatch_callback(query, user, data, context):
         )
     elif data == "cancel":
         # Generic cancel button used by several menus
-        Database.update_user_session(user.id, BotStates.IDLE)
+        _leave_current_step(user)
         await show_main_menu(query, user)
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
         await handle_channel_callback(query, user, data)
-    elif data.startswith("select_channel_") or data.startswith("remove_channel_"):
+    elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
         await handle_reset_callback(query, user)
@@ -86,13 +126,22 @@ async def _dispatch_callback(query, user, data, context):
         await handle_main_menu_callback(query, user, data)
     elif data == "back_to_main":
         # Reset user state when going back to main menu
-        Database.update_user_session(user.id, BotStates.IDLE)
+        _leave_current_step(user)
         await show_main_menu(query, user)
     elif data.startswith("help_"):
         await handle_help_callback(query, user, data)
+    elif data == "recurring_manage_menu":
+        # Must come before the generic "recurring_" prefix below
+        await show_recurring_posts_menu(query, user)
     elif data.startswith("recurring_channel_"):
-        channel_id = data.replace("recurring_channel_", "")
-        await handle_recurring_channel_selection(query, user, channel_id)
+        rest = data[len("recurring_channel_"):]
+        owned = {ch['channel_id'] for ch in Database.get_user_channels(user.id)}
+        if rest not in owned and BULK_RECURRING_CHANNEL_RE.fullmatch(rest):
+            # Bulk recurring from /schedule: recurring_channel_<id>_<hours>_<end>
+            await handle_recurring_callback(query, user, data, context)
+        else:
+            # Recurring mode channel picker: recurring_channel_<id>
+            await handle_recurring_channel_selection(query, user, rest)
     elif data.startswith("recurring_"):
         await handle_recurring_callback(query, user, data, context)
     elif data.startswith("clearqueue_"):
@@ -238,12 +287,6 @@ async def _dispatch_callback(query, user, data, context):
         post_id = int(data.replace("editposts_cancel_", ""))
         await handle_editposts_cancel(query, user, post_id)
     # Recurring posts management callbacks
-    elif data.startswith("recur_count_") or data.startswith("recur_date_") or data.startswith("recur_never_") or data.startswith("recur_channel_"):
-        # End-condition / channel buttons emit bare "recur_*" data; handle_recurring_callback
-        # strips a "recurring_" prefix before matching, so re-add it here
-        await handle_recurring_callback(query, user, "recurring_" + data, context)
-    elif data == "recurring_manage_menu":
-        await show_recurring_posts_menu(query, user)
     elif data.startswith("recur_manage_ch_"):
         channel_id = data.replace("recur_manage_ch_", "")
         await handle_recurring_channel_posts(query, user, channel_id)

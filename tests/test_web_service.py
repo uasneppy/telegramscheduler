@@ -463,6 +463,55 @@ def test_retry():
     assert len(scheduler.calls) == 3
 
 
+# --- scheduler failures after the commit --------------------------------------------------
+
+
+class BrokenScheduler(FakeScheduler):
+    """Records each call, then raises: the job could not be brought in line with the row."""
+
+    async def schedule_single_post(self, post_id, scheduled_time):
+        await super().schedule_single_post(post_id, scheduled_time)
+        raise RuntimeError("scheduler is broken")
+
+    async def cancel_post_job(self, post_id):
+        await super().cancel_post_job(post_id)
+        raise RuntimeError("scheduler is broken")
+
+
+def test_saved_change_succeeds_even_if_the_scheduler_call_fails(caplog):
+    """The row is committed first; a failing job sync is logged, not reported as a failed change.
+
+    The scheduler's monitor re-arms jobs from the database every few minutes.
+    """
+    scheduler = BrokenScheduler()
+    timed = insert_post(scheduled=FUTURE)
+    unschedule = insert_post(scheduled=FUTURE)
+    now_post = insert_post()
+    failed = insert_post(status="failed", scheduled=FUTURE)
+    deleted = insert_post(scheduled=FUTURE)
+    restored = _deleted("pending", scheduled=FUTURE)
+
+    with caplog.at_level(logging.ERROR, logger="bot.web.service"):
+        detail = asyncio.run(_update(timed, {"scheduled_time": LATER_INPUT}, scheduler))
+        assert detail["scheduled_time"] == serialize_dt(LATER)
+        asyncio.run(_update(unschedule, {"scheduled_time": None}, scheduler))
+        asyncio.run(service.post_now(1, now_post, scheduler, now=NOW))
+        asyncio.run(service.retry_post(1, failed, scheduler, now=NOW))
+        assert asyncio.run(service.delete_post(1, deleted, scheduler)) == {"id": deleted, "status": "deleted"}
+        asyncio.run(service.restore_post(1, restored, scheduler, now=NOW))
+
+    assert _row(timed)["scheduled_time"] == LATER
+    assert _row(unschedule)["scheduled_time"] is None
+    assert _row(now_post)["scheduled_time"] == NOW + timedelta(seconds=60)
+    assert _row(failed)["status"] == "pending"
+    assert _row(deleted)["status"] == "deleted"
+    assert _row(restored)["status"] == "pending"
+    assert len(scheduler.calls) == 6
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 6
+    assert all(r.exc_info is not None for r in errors)
+
+
 # --- errors ----------------------------------------------------------------------------
 
 

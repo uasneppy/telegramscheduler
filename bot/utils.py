@@ -76,12 +76,27 @@ def cleanup_old_media_files():
     cleaned_count = 0
     now_iso = serialize_dt(current_time)
 
+    # Files that a post not yet published (or a deleted one that can be restored)
+    # still uses stay: rows can share a file after a backup restore
+    cursor.execute("SELECT file_path, media_bundle_json FROM posts WHERE status != 'posted'")
+    still_needed = {
+        Database._media_path_key(path)
+        for row in cursor.fetchall()
+        for path in Database._post_media_paths(*row)
+    }
+
     for post_id, file_path, user_id, media_type, posted_at in cleanup_candidates:
         try:
             # Resolve legacy relative paths against DATA_DIR (same rule as the scheduler)
             actual_path = file_path if os.path.isabs(file_path) else os.path.join(DATA_DIR, file_path)
 
             # Delete the file; a missing file also counts as handled
+            if Database._media_path_key(file_path) in still_needed:
+                # Leave cleanup_date unset so a later run removes the file once
+                # the other post no longer needs it (purge keeps it while this
+                # row still points at it)
+                logger.info(f"Kept media file {actual_path}: another post still uses it")
+                continue
             if os.path.exists(actual_path):
                 os.remove(actual_path)
                 logger.info(f"Cleaned up media file: {actual_path}")
@@ -252,9 +267,36 @@ def get_media_type_from_extension(filename: str) -> str:
     else:
         return 'document'
 
+def _to_kyiv_wall_clock(dt: datetime) -> datetime:
+    """Return dt as a naive Kyiv wall-clock datetime (naive input is taken as Kyiv)."""
+    if dt.tzinfo is not None:
+        return dt.astimezone(get_kyiv_timezone()).replace(tzinfo=None)
+    return dt
+
+def _window_slots(start_hour: int, end_hour: int, interval_hours: int, first_day: datetime):
+    """Yield naive Kyiv slots on the daily grid, starting on first_day's date.
+
+    The one window rule every scheduling path uses: slots are
+    start_hour, start_hour + interval, ... while the hour is < end_hour,
+    then the next day starts again at start_hour.
+    """
+    day = first_day.replace(hour=0, minute=0, second=0, microsecond=0)
+    step = max(1, interval_hours)
+    while True:
+        hour = start_hour
+        while hour < end_hour:
+            yield day.replace(hour=hour)
+            hour += step
+        day += timedelta(days=1)
+
 def calculate_schedule_times(start_hour: int, end_hour: int, interval_hours: int,
                            num_posts: int, start_date: Optional[datetime] = None) -> List[datetime]:
     """Calculate schedule times for posts with proper timezone handling.
+
+    Slots follow the daily grid (see _window_slots). The first slot is the
+    first grid slot at or after start_date - pass a midnight to start at that
+    day's window start, or a time of day to start at the next slot from there.
+    Without start_date the schedule starts tomorrow.
 
     Arithmetic runs on naive Kyiv wall-clock times and each result is
     localized at the end - replace()/timedelta on pytz-localized datetimes
@@ -263,31 +305,43 @@ def calculate_schedule_times(start_hour: int, end_hour: int, interval_hours: int
     kyiv_tz = get_kyiv_timezone()
 
     if start_date is None:
-        start_date = get_current_kyiv_time().replace(hour=0, minute=0, second=0, microsecond=0)
+        start_date = get_current_kyiv_time().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         start_date += timedelta(days=1)  # Start from tomorrow
 
     # Work in naive Kyiv wall-clock time
-    if start_date.tzinfo is not None:
-        start_date = start_date.astimezone(kyiv_tz).replace(tzinfo=None)
+    start_date = _to_kyiv_wall_clock(start_date)
 
     schedule_times = []
-    current_time = start_date.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+    if num_posts <= 0:
+        return schedule_times
 
-    posts_scheduled = 0
-
-    while posts_scheduled < num_posts:
-        # Check if current time is within the daily window
-        if start_hour <= current_time.hour < end_hour:
-            schedule_times.append(current_time)
-            posts_scheduled += 1
-            current_time += timedelta(hours=interval_hours)
-        else:
-            # Move to the next day at start hour
-            next_day = current_time + timedelta(days=1)
-            current_time = next_day.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+    for slot in _window_slots(start_hour, end_hour, interval_hours, start_date):
+        if slot < start_date:
+            continue
+        schedule_times.append(slot)
+        if len(schedule_times) >= num_posts:
+            break
 
     # Localize each wall-clock time with its correct DST offset
     return [kyiv_tz.localize(t) for t in schedule_times]
+
+def calculate_next_slot_times(start_hour: int, end_hour: int, interval_hours: int, num_posts: int,
+                              after: Optional[datetime] = None,
+                              not_before: Optional[datetime] = None) -> List[datetime]:
+    """Schedule times starting at the first free grid slot.
+
+    The first slot is strictly after both the current time and `after`
+    (typically the latest already-scheduled post, so new posts never land on
+    or before it), and no earlier than `not_before` when given.
+    """
+    threshold = _to_kyiv_wall_clock(get_current_kyiv_time())
+    if after is not None:
+        threshold = max(threshold, _to_kyiv_wall_clock(after))
+    # Slots are on the hour, so one second past the threshold means "strictly after"
+    start = threshold.replace(microsecond=0) + timedelta(seconds=1)
+    if not_before is not None:
+        start = max(start, _to_kyiv_wall_clock(not_before))
+    return calculate_schedule_times(start_hour, end_hour, interval_hours, num_posts, start)
 
 def format_schedule_summary(schedule_times: List[datetime], max_days: int = 7) -> str:
     """Format schedule times as a compact per-day grid.
@@ -371,195 +425,151 @@ def parse_date_input(text: str) -> Tuple[bool, Optional[datetime], int, str]:
     except Exception as e:
         return False, None, 0, f"Error parsing input: {str(e)}"
 
-def calculate_custom_date_schedule(start_datetime: datetime, interval_hours: int, num_posts: int) -> List[datetime]:
-    """Calculate schedule times starting from a custom date"""
+def calculate_custom_date_schedule(start_datetime: datetime, interval_hours: int, num_posts: int,
+                                   start_hour: Optional[int] = None,
+                                   end_hour: Optional[int] = None) -> List[datetime]:
+    """Calculate schedule times starting from a custom date.
+
+    Posts are interval_hours apart in Kyiv wall-clock time. With a daily
+    window, a slot that falls outside start_hour <= hour < end_hour moves to
+    the next day's start_hour and the sequence continues from there.
+    Arithmetic is done on naive wall-clock times and localized at the end so
+    each slot keeps its own DST offset.
+    """
+    kyiv_tz = get_kyiv_timezone()
+    current_time = _to_kyiv_wall_clock(start_datetime)
+    has_window = start_hour is not None and end_hour is not None
     schedule_times = []
-    current_time = start_datetime
-    
-    for i in range(num_posts):
+
+    while len(schedule_times) < num_posts:
+        if has_window and not (start_hour <= current_time.hour < end_hour):
+            next_day = current_time if current_time.hour < start_hour else current_time + timedelta(days=1)
+            current_time = next_day.replace(hour=start_hour, minute=0, second=0, microsecond=0)
+            continue
         schedule_times.append(current_time)
         current_time += timedelta(hours=interval_hours)
-    
-    return schedule_times
 
-def calculate_evenly_distributed_schedule(start_hour: int, end_hour: int, num_posts: int, start_date: Optional[datetime] = None, interval_hours: Optional[int] = None) -> List[datetime]:
-    """Calculate evenly distributed schedule times for posts within daily time window"""
+    return [kyiv_tz.localize(t) for t in schedule_times]
+
+def calculate_evenly_distributed_schedule(start_hour: int, end_hour: int, num_posts: int,
+                                          start_date: Optional[datetime] = None,
+                                          interval_hours: Optional[int] = None,
+                                          not_before: Optional[datetime] = None) -> List[datetime]:
+    """Calculate evenly distributed schedule times for posts within the daily window.
+
+    All slots satisfy start_hour <= hour < end_hour. Slots at or before
+    not_before (normally "now") are skipped, so a start date of today never
+    produces times in the past.
+    """
     kyiv_tz = get_kyiv_timezone()
 
     if start_date is None:
-        start_date = get_current_kyiv_time().replace(hour=0, minute=0, second=0, microsecond=0)
+        start_date = get_current_kyiv_time().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         start_date += timedelta(days=1)  # Start from tomorrow
 
     # Work in naive Kyiv wall-clock time; localize at the end so each slot
     # gets its correct DST offset (see calculate_schedule_times)
-    if start_date.tzinfo is not None:
-        start_date = start_date.astimezone(kyiv_tz).replace(tzinfo=None)
+    start_date = _to_kyiv_wall_clock(start_date).replace(hour=0, minute=0, second=0, microsecond=0)
+    cutoff = _to_kyiv_wall_clock(not_before) if not_before is not None else None
 
     schedule_times = []
 
     if num_posts <= 0:
         return schedule_times
-    
-    # Calculate daily window in hours
-    daily_window_hours = end_hour - start_hour
-    
-    # If interval is specified, use it; otherwise auto-calculate
+
     if interval_hours and interval_hours > 0:
-        # Use fixed interval scheduling while allowing a slot exactly at end_hour
-        current_date = start_date
-        posts_scheduled = 0
-        current_hour = start_hour
-
-        while posts_scheduled < num_posts:
-            if current_hour > end_hour:
-                # Reset to start of next day once we go past the end hour window
-                current_date += timedelta(days=1)
-                current_hour = start_hour
+        # Fixed interval: the same grid as normal scheduling
+        for slot in _window_slots(start_hour, end_hour, interval_hours, start_date):
+            if cutoff is not None and slot <= cutoff:
                 continue
-
-            schedule_time = current_date.replace(hour=current_hour, minute=0, second=0, microsecond=0)
-            schedule_times.append(schedule_time)
-            posts_scheduled += 1
-            current_hour += interval_hours
+            schedule_times.append(slot)
+            if len(schedule_times) >= num_posts:
+                break
     else:
-        # Auto-distribute evenly
-        daily_window_minutes = daily_window_hours * 60
+        # Auto-distribute: fill each day's window with up to one post per
+        # hour, spaced evenly so the last one is still before end_hour
         current_date = start_date
-        posts_scheduled = 0
-        
-        while posts_scheduled < num_posts:
-            # Calculate how many posts can fit in this day
-            remaining_posts = num_posts - posts_scheduled
-            
-            if remaining_posts == 1:
-                # If only one post left, schedule at start hour
-                schedule_time = current_date.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-                schedule_times.append(schedule_time)
-                posts_scheduled += 1
-            else:
-                # Calculate posts to schedule today (maximize posts per day)
-                posts_today = min(remaining_posts, daily_window_hours + 1)  # +1 because we can post at end_hour too
-                
-                if posts_today == 1:
-                    # Schedule single post at start time
-                    schedule_time = current_date.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-                    schedule_times.append(schedule_time)
-                    posts_scheduled += 1
-                else:
-                    # Distribute posts evenly across the day
-                    interval_minutes = daily_window_minutes / (posts_today - 1) if posts_today > 1 else 0
-                    
-                    for i in range(posts_today):
-                        minutes_from_start = int(i * interval_minutes)
-                        total_minutes = start_hour * 60 + minutes_from_start
-                        
-                        # Convert back to hours and minutes
-                        schedule_hour = total_minutes // 60
-                        schedule_minute = total_minutes % 60
-                        
-                        # Ensure we don't exceed end_hour
-                        if schedule_hour >= end_hour:
-                            schedule_hour = end_hour - 1
-                            schedule_minute = 59
-                        
-                        schedule_time = current_date.replace(hour=schedule_hour, minute=schedule_minute, second=0, microsecond=0)
-                        schedule_times.append(schedule_time)
-                        posts_scheduled += 1
-            
-            # Move to next day
+        while len(schedule_times) < num_posts:
+            window_start = start_hour * 60
+            if cutoff is not None and current_date.date() == cutoff.date():
+                # Today: only whole hours after now
+                minutes_now = cutoff.hour * 60 + cutoff.minute
+                window_start = max(window_start, (minutes_now // 60 + 1) * 60)
+            elif cutoff is not None and current_date.date() < cutoff.date():
+                current_date += timedelta(days=1)
+                continue
+            window_minutes = end_hour * 60 - window_start
+            if window_minutes > 0:
+                remaining = num_posts - len(schedule_times)
+                posts_today = min(remaining, window_minutes // 60)
+                spacing = window_minutes / posts_today
+                for i in range(posts_today):
+                    total_minutes = window_start + int(i * spacing)
+                    schedule_times.append(current_date.replace(hour=total_minutes // 60,
+                                                               minute=total_minutes % 60))
             current_date += timedelta(days=1)
 
     # Localize each wall-clock time with its correct DST offset
-    return [kyiv_tz.localize(t) if t.tzinfo is None else t for t in schedule_times]
+    return [kyiv_tz.localize(t) for t in schedule_times]
 
-def parse_bulk_edit_input(text: str) -> Tuple[bool, int, int, int, str, Optional[datetime], str]:
-    """Parse bulk edit input for time redistribution with optional interval and start date"""
+def parse_bulk_edit_input(text: str) -> Tuple[bool, int, int, int, Optional[datetime], str]:
+    """Parse bulk edit input: (valid, start_hour, end_hour, interval_hours, start_date, message).
+
+    interval_hours is 0 for auto intervals; start_date is None for tomorrow.
+    Formats: "10 20", "10 20 2", "10 20 2025-07-25", "10 20 2 2025-07-25".
+    """
+    usage = ("Please provide start hour, end hour, and optionally interval and date.\nExamples:\n"
+             "• 10 20 (auto interval, tomorrow)\n• 10 20 2 (2 hour intervals, tomorrow)\n"
+             "• 10 20 2 2025-07-25 (2 hour intervals, specific date)")
+
+    def parse_date(date_str, bad_format_message):
+        """Return (start_date, error_message)."""
+        try:
+            start_date = datetime.strptime(date_str, '%Y-%m-%d')
+        except ValueError:
+            return None, bad_format_message
+        today = get_current_kyiv_time().replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        if start_date < today:
+            return None, "Start date cannot be in the past"
+        return get_kyiv_timezone().localize(start_date), ""
+
     try:
-        # Expected formats:
-        # "10 20" - 10am to 8pm, auto interval, starting tomorrow  
-        # "10 20 2" - 10am to 8pm, 2 hour intervals, starting tomorrow
-        # "10 20 2 2025-07-25" - 10am to 8pm, 2 hour intervals, starting specific date
-        # "10 20 @channel" - for specific channel starting tomorrow
-        # "10 20 2 2025-07-25 @channel" - specific date and channel with interval
         parts = text.strip().split()
-        channel_id = ""
-        start_date = None
-        interval_hours = None  # Auto-calculate if not provided
-        
-        # Check for channel specification
-        if any(part.startswith('@') for part in parts):
-            channel_parts = [p for p in parts if p.startswith('@')]
-            channel_id = channel_parts[0]
-            parts = [p for p in parts if not p.startswith('@')]
-        
         if len(parts) < 2 or len(parts) > 4:
-            return False, 0, 0, 0, "", None, "Please provide start hour, end hour, and optionally interval and date.\nExamples:\n• 10 20 (auto interval, tomorrow)\n• 10 20 2 (2 hour intervals, tomorrow)\n• 10 20 2 2025-07-25 (2 hour intervals, specific date)"
-        
+            return False, 0, 0, 0, None, usage
+
         start_hour = int(parts[0])
         end_hour = int(parts[1])
-        
-        # Parse optional interval (3rd parameter)
+        interval_hours = None  # auto
+        start_date = None
+        error = ""
+
         if len(parts) >= 3:
-            try:
-                # Try to parse as interval first
+            if parts[2].isdigit():
                 interval_hours = int(parts[2])
-                if not (1 <= interval_hours <= 24):
-                    return False, 0, 0, 0, "", None, "Interval must be between 1 and 24 hours"
-                
-                # Parse optional date (4th parameter if interval was provided)
                 if len(parts) == 4:
-                    date_str = parts[3]
-                    try:
-                        start_date = datetime.strptime(date_str, '%Y-%m-%d')
-                        start_date = get_kyiv_timezone().localize(start_date)
-                        
-                        # Check if date is not in the past
-                        current_kyiv = get_current_kyiv_time().replace(hour=0, minute=0, second=0, microsecond=0)
-                        if start_date < current_kyiv:
-                            return False, 0, 0, 0, "", None, "Start date cannot be in the past"
-                            
-                    except ValueError:
-                        return False, 0, 0, 0, "", None, "Invalid date format. Use YYYY-MM-DD format.\nExample: 2025-07-25"
-                        
-            except ValueError:
-                # If 3rd parameter isn't a valid integer, try parsing as date
-                try:
-                    date_str = parts[2]
-                    start_date = datetime.strptime(date_str, '%Y-%m-%d')
-                    start_date = get_kyiv_timezone().localize(start_date)
-                    interval_hours = None  # Auto-calculate
-                    
-                    # Check if date is not in the past
-                    current_kyiv = get_current_kyiv_time().replace(hour=0, minute=0, second=0, microsecond=0)
-                    if start_date < current_kyiv:
-                        return False, 0, 0, 0, "", None, "Start date cannot be in the past"
-                        
-                except ValueError:
-                    return False, 0, 0, 0, "", None, "Third parameter must be either interval (1-24) or date (YYYY-MM-DD)"
-        
-        # Validate time range
-        if not (0 <= start_hour <= 23):
-            return False, 0, 0, 0, "", None, "Start hour must be between 0 and 23"
-        
-        if not (0 <= end_hour <= 23):
-            return False, 0, 0, 0, "", None, "End hour must be between 0 and 23"
-        
-        if start_hour >= end_hour:
-            return False, 0, 0, 0, "", None, "Start hour must be less than end hour"
-        
-        if end_hour - start_hour < 1:
-            return False, 0, 0, 0, "", None, "Time range must be at least 1 hour"
-        
-        # Validate interval if provided
-        if interval_hours and interval_hours > (end_hour - start_hour):
-            return False, 0, 0, 0, "", None, f"Interval ({interval_hours}h) cannot be longer than time range ({end_hour - start_hour}h)"
-        
-        return True, start_hour, end_hour, interval_hours or 0, channel_id or "", start_date, ""
-        
+                    start_date, error = parse_date(
+                        parts[3], "Invalid date format. Use YYYY-MM-DD format.\nExample: 2025-07-25")
+            elif len(parts) == 3:
+                start_date, error = parse_date(
+                    parts[2], "Third parameter must be either interval (1-24) or date (YYYY-MM-DD)")
+            else:
+                error = usage
+        if error:
+            return False, 0, 0, 0, None, error
+
+        # Same window/interval rules as the schedule settings; auto interval checks as 1h
+        valid, message = validate_schedule_params(start_hour, end_hour,
+                                                  1 if interval_hours is None else interval_hours)
+        if not valid:
+            return False, 0, 0, 0, None, message
+
+        return True, start_hour, end_hour, interval_hours or 0, start_date, ""
+
     except ValueError:
-        return False, 0, 0, 0, "", None, "Invalid format. Use numbers for hours/interval and YYYY-MM-DD for date.\nExample: 10 20 2 2025-07-25"
+        return False, 0, 0, 0, None, "Invalid format. Use numbers for hours/interval and YYYY-MM-DD for date.\nExample: 10 20 2 2025-07-25"
     except Exception as e:
-        return False, 0, 0, 0, "", None, f"Error parsing input: {str(e)}"
+        return False, 0, 0, 0, None, f"Error parsing input: {str(e)}"
 
 def validate_schedule_params(start_hour: int, end_hour: int, interval_hours: int) -> Tuple[bool, str]:
     """Validate scheduling parameters"""
