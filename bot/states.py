@@ -67,6 +67,10 @@ class BotStates:
     # Settings and backups
     WAITING_BACKUP_NAME = "waiting_backup_name"
 
+    # Content (round 3): link buttons for one post, picking several channels for an upload
+    WAITING_POST_BUTTONS = "waiting_post_buttons"
+    PICKING_UPLOAD_CHANNELS = "picking_upload_channels"
+
 
 class RecurringSetup:
     """Values of session_data['mode'] / recurring_config['mode'] while a recurring post is set up."""

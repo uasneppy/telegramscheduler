@@ -353,7 +353,7 @@ async def show_batch_details(query, user, batch_id):
         
         post_summary = "\n\n<b>Contents:</b>\n"
         for media_type, count in media_types.items():
-            icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+            icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
             post_summary += f"• {icon} {count} {media_type}{'s' if count > 1 else ''}\n"
     
     await query.edit_message_text(
@@ -563,7 +563,7 @@ async def handle_batch_mode1_media(update: Update, user, file_path: str, media_t
     Database.update_user_session(user.id, BotStates.BATCH_MODE1_PHOTOS, session_data)
     
     # Format media type for display
-    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
     
     await update.message.reply_text(
         f"✅ {media_icon} {media_type.title()} {len(media_items)} added to batch!\n"
@@ -580,7 +580,7 @@ async def handle_batch_mode2_media(update: Update, user, file_path: str, media_t
     Database.update_user_session(user.id, BotStates.BATCH_MODE2_DESCRIPTION, session_data)
     
     # Format media type for display
-    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
     
     await update.message.reply_text(
         f"📝 {media_icon} {media_type.title()} received! Please send a description (or 'skip'):"
@@ -623,7 +623,7 @@ async def handle_batch_mode2_description(update: Update, user, description: str,
     Database.update_user_session(user.id, BotStates.BATCH_MODE2_PHOTOS, session_data)
     
     # Format media type for display
-    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+    media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
     desc_text = f'"{final_description}"' if final_description else "no description"
     
     await update.message.reply_text(

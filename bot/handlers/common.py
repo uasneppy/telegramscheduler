@@ -4,6 +4,7 @@ import json
 import logging
 from datetime import datetime
 
+from ..content import TEXT_MEDIA_TYPE, text_limit, text_post_length_error
 from ..database import Database
 from ..utils import delete_media_file
 
@@ -43,25 +44,28 @@ def caption_length_error(text):
     return _caption_length_message(text, "<b>", "</b>")
 
 
-def signature_fits(caption, signature):
+def signature_fits(caption, signature, limit=CAPTION_MAX_LENGTH):
     """True if the channel signature can be appended to caption within the caption limit.
 
     Mirrors the publisher (PostScheduler), which appends "\n\n" + signature to
-    the caption and skips the signature when the result would be too long.
+    the caption and skips the signature when the result would be too long
+    (limit: 1024 for a caption, 4096 for a text post).
     """
     if not signature:
         return True
     combined = f"{caption}\n\n{signature}" if caption else signature
-    return len(combined) <= CAPTION_MAX_LENGTH
+    return len(combined) <= limit
 
 
-def signature_skip_note(user_id, channel_id, caption):
+def signature_skip_note(user_id, channel_id, caption, media_type=None):
     """An HTML line for a caption saved for a channel whose signature it leaves no room for, else ""."""
     signature = Database.get_channel_signature(user_id, channel_id) if channel_id else None
-    if signature_fits(caption, signature):
+    limit = text_limit(media_type)
+    if signature_fits(caption, signature, limit):
         return ""
-    room = CAPTION_MAX_LENGTH - len(signature) - 2
-    return (f"\n\n⚠️ With the channel's signature this caption would be over {CAPTION_MAX_LENGTH} "
+    room = limit - len(signature) - 2
+    what = "text" if media_type == TEXT_MEDIA_TYPE else "caption"
+    return (f"\n\n⚠️ With the channel's signature this {what} would be over {limit} "
             f"characters, so the post will be published without the signature. "
             f"Keep it to {room} characters to include it.")
 
@@ -69,7 +73,20 @@ def signature_skip_note(user_id, channel_id, caption):
 def signature_skip_note_for_post(user_id, post_id, caption):
     """signature_skip_note for a saved post's channel."""
     post = Database.get_post_by_id(post_id)
-    return signature_skip_note(user_id, post.get('channel_id'), caption) if post else ""
+    return signature_skip_note(user_id, post.get('channel_id'), caption, post.get('media_type')) if post else ""
+
+
+def post_text_error(post, text):
+    """None if text may be the saved post's new caption (or a text post's new text), else an HTML reply.
+
+    A media caption is at most 1024 characters and may be removed (text None/empty);
+    a text post's text is at most 4096 characters and can't be removed.
+    """
+    if post and post.get('media_type') == TEXT_MEDIA_TYPE:
+        if not text or not text.strip():
+            return "❌ A text post needs its text. Send the new text instead."
+        return text_post_length_error(text)
+    return caption_length_error(text)
 
 
 def entities_to_json(entities):

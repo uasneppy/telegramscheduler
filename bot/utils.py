@@ -95,6 +95,10 @@ def cleanup_old_media_files():
 
     for post_id, file_path, user_id, media_type, posted_at in cleanup_candidates:
         try:
+            if not file_path:
+                # A text post, or a file kept only on Telegram: nothing on disk
+                cursor.execute('UPDATE posts SET cleanup_date = ? WHERE id = ?', (now_iso, post_id))
+                continue
             # Resolve legacy relative paths against DATA_DIR (same rule as the scheduler)
             actual_path = file_path if os.path.isabs(file_path) else os.path.join(DATA_DIR, file_path)
 
@@ -675,7 +679,8 @@ def get_media_icon(media_type: str) -> str:
         'animation': '🎬',
         'document': '📄',
         'document_image': '🖼️',  # Uncompressed image
-        'document_video': '🎬'   # Uncompressed video
+        'document_video': '🎬',  # Uncompressed video
+        'text': '📝',
     }
     return icons.get(media_type, '📎')
 

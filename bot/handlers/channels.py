@@ -6,6 +6,7 @@ from datetime import datetime
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
+from ..content import text_limit
 from ..database import Database
 from ..utils import get_media_icon
 from ..states import BotStates
@@ -131,6 +132,8 @@ async def show_post_preview_for_channel(query, user_id: int, post_index: int, po
         keyboard.append(nav_row)
     
     # Editing options
+    if post.get('media_type') != 'album':  # Telegram allows no link buttons under an album
+        keyboard.append([InlineKeyboardButton(buttons_label(post), callback_data=f"pbtn_set_{post['id']}")])
     keyboard.extend([
         [InlineKeyboardButton("✏️ Edit Caption", callback_data=f"edit_caption_{post['id']}")],
         [InlineKeyboardButton("🗑️ Delete Post", callback_data=f"delete_post_{post['id']}")],
@@ -375,7 +378,7 @@ async def handle_channel_signature_input(update: Update, user, text: str, sessio
         # Captions with no room left for it are published without it: say how many are queued
         too_long = sum(1 for post in Database.get_pending_posts(user.id, channel_id=channel_id,
                                                                  unscheduled_only=False)
-                       if not signature_fits(post.get('description'), signature))
+                       if not signature_fits(post.get('description'), signature, text_limit(post.get('media_type'))))
         note = ""
         if too_long:
             note = (f"\n\n⚠️ {too_long} queued post{'s have captions' if too_long != 1 else ' has a caption'} "
@@ -811,7 +814,7 @@ async def stats_channel_details_handler(query, user, channel_id):
                 from datetime import datetime
                 scheduled_dt = datetime.fromisoformat(post['scheduled_time'])
                 time_str = scheduled_dt.strftime("%m/%d %H:%M")
-                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(post['media_type'], '📁')
+                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(post['media_type'], '📁')
 
                 desc = html.escape((post['description'] or "No description")[:60])
 
@@ -895,7 +898,8 @@ Use /mode1 or /mode2 to upload and schedule content.
             'video': '🎥',
             'audio': '🎵',
             'animation': '🎬',
-            'document': '📄'
+            'document': '📄',
+            'text': '📝',
         }
         media_icon = media_icons.get(post['media_type'], '📁')
 
@@ -950,6 +954,7 @@ async def prompt_channel_selection_for_mode(update, user_id: int, channels: list
             f"📺 {channel['channel_name']}", 
             callback_data=f"mode{mode}_channel_{channel['channel_id']}"
         )])
+    keyboard.extend(several_channels_row(channels, mode))
     
     keyboard.append([InlineKeyboardButton("❌ Cancel", callback_data="cancel")])
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -970,6 +975,7 @@ async def prompt_channel_selection_for_mode_inline(query, user_id: int, channels
             f"📺 {channel['channel_name']}", 
             callback_data=f"mode{mode}_channel_{channel['channel_id']}"
         )])
+    keyboard.extend(several_channels_row(channels, mode))
     
     keyboard.append([InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")])
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -982,8 +988,12 @@ async def prompt_channel_selection_for_mode_inline(query, user_id: int, channels
     
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='HTML')
 
-async def handle_mode_channel_selection(query, user, mode, channel_id):
-    """Handle channel selection for mode setup"""
+async def handle_mode_channel_selection(query, user, mode, channel_id, extra_channel_ids=()):
+    """Handle channel selection for mode setup.
+
+    extra_channel_ids (Bulk and With captions only): more channels every upload of
+    this session is also queued for, one post per channel sharing the same files.
+    """
     try:
         logger.info(f"handle_mode_channel_selection called - User: {user.id}, Mode: {mode}, Channel: {channel_id}")
         
@@ -1016,13 +1026,19 @@ async def handle_mode_channel_selection(query, user, mode, channel_id):
             queued_note = (f"\n📦 This channel already has {queued_count} queued post{'s' if queued_count != 1 else ''} - "
                            f"new uploads are added to them and scheduled together.\n")
         channel_label = f"{html.escape(selected_channel['channel_name'])} ({html.escape(selected_channel['channel_id'])})"
+        extras = [ch for ch in channels if ch['channel_id'] in set(extra_channel_ids) and ch['channel_id'] != channel_id]
+        if extras and mode in (1, 2):
+            channel_label += ("\n<b>Also queued for:</b> " + ", ".join(html.escape(ch['channel_name']) for ch in extras)
+                              + "\n📢 Each upload becomes one post per channel.")
+        extra_ids = [ch['channel_id'] for ch in extras] if mode in (1, 2) else []
         
         # Set up the mode with the selected channel
         if mode == 1:
             Database.update_user_session(user.id, BotStates.MODE1_PHOTOS, {
                 'media_items': [],
                 'start_time': datetime.now().isoformat(),
-                'selected_channel_id': selected_channel['channel_id']
+                'selected_channel_id': selected_channel['channel_id'],
+                'extra_channel_ids': extra_ids,
             })
             
             message = f"""📸 <b>Bulk Upload</b>
@@ -1034,6 +1050,8 @@ Please send me all the photos you want to schedule. You can:
 • Send multiple photos as an album
 • Send as many as you need
 
+📝 Plain text you send can be queued as a text-only post.
+
 When you're done uploading, use /schedule to set your posting schedule.
 Use /cancel to abort this mode.
 
@@ -1044,7 +1062,8 @@ Use /cancel to abort this mode.
                 'media_items': [],
                 'current_media_path': None,
                 'start_time': datetime.now().isoformat(),
-                'selected_channel_id': selected_channel['channel_id']
+                'selected_channel_id': selected_channel['channel_id'],
+                'extra_channel_ids': extra_ids,
             })
             
             message = f"""📝 <b>Upload with Captions</b>
@@ -1058,6 +1077,8 @@ Upload photos one by one with custom descriptions:
 3. Repeat for each photo
 4. Use /finish when done
 5. Then /schedule to set posting times
+
+📝 Plain text you send can be queued as a text-only post.
 
 Use /cancel to abort this mode.
 
@@ -1319,5 +1340,6 @@ async def handle_editposts_channel_selection(query, user, channel_id):
 
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
+from .content import buttons_label, several_channels_row
 from .editing import show_edit_post_details, show_post_for_caption_editing
 from .scheduling import prompt_bulk_edit_settings

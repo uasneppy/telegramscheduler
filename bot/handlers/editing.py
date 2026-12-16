@@ -3,7 +3,6 @@
 import asyncio
 import html
 import json
-import os
 import zlib
 from datetime import datetime, timedelta
 
@@ -11,11 +10,12 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
+from ..content import TEXT_MEDIA_TYPE, PreviewUnavailable, button_count, reply_with_post
 from ..database import Database, serialize_dt
 from ..utils import get_current_kyiv_time, get_kyiv_timezone, get_media_icon
 from ..states import BotStates
 from .common import (
-    caption_length_error, discard_unused_upload, entities_to_json, logger, signature_skip_note,
+    caption_length_error, discard_unused_upload, entities_to_json, logger, post_text_error, signature_skip_note,
     signature_skip_note_for_post,
 )
 
@@ -65,11 +65,14 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
         return
     
     # The typed caption replaces any caption (and its formatting) the album came with
-    Database.update_post_description(pending_album_post_id, text,
-                                     _typed_caption_entities(update.message, text), user_id=user.id)
+    entities = _typed_caption_entities(update.message, text)
+    # The album's copies for other channels (several channels picked) get it too
+    for post_id in [pending_album_post_id] + list(session_data.get('pending_album_copy_ids') or []):
+        Database.update_post_description(post_id, text, entities, user_id=user.id)
     
     # Clear pending album from session
     session_data.pop('pending_album_post_id', None)
+    session_data.pop('pending_album_copy_ids', None)
     session_data.pop('pending_album_items', None)
     
     # Update the media_items in session to reflect the caption
@@ -204,95 +207,19 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
             )
 
 async def send_post_preview_to_user(update_or_query, post_id: int, user_id: int):
-    """Send the actual media preview to user"""
-    
-    # Get post details
-    conn = Database.get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute('''
-        SELECT file_path, media_type, description, media_bundle_json
-        FROM posts
-        WHERE id = ? AND user_id = ?
-    ''', (post_id, user_id))
-
-    row = cursor.fetchone()
-    conn.close()
-
-    if not row:
+    """Send the actual post (media, text post, link buttons) to the user as a preview"""
+    post = Database.get_post_by_id(post_id)
+    if not post or post['user_id'] != user_id:
         await update_or_query.answer("❌ Post not found!", show_alert=True)
         return
 
-    file_path, media_type, description, media_bundle_json = row
-
-    # Albums: preview as a media group
-    if media_type == 'album' and media_bundle_json:
-        try:
-            from telegram import InputMediaPhoto, InputMediaVideo
-            bundle = json.loads(media_bundle_json)
-            open_files = []
-            media_group = []
-            try:
-                for i, item in enumerate(bundle[:10]):
-                    if not os.path.exists(item['file_path']):
-                        continue
-                    f = open(item['file_path'], 'rb')
-                    open_files.append(f)
-                    caption = f"🔍 Preview\n\n{description or 'No caption'}" if i == 0 else None
-                    if item['media_type'] in ('photo', 'document_image'):
-                        media_group.append(InputMediaPhoto(media=f, caption=caption))
-                    elif item['media_type'] in ('video', 'document_video'):
-                        media_group.append(InputMediaVideo(media=f, caption=caption))
-                if media_group:
-                    await update_or_query.message.reply_media_group(media=media_group)
-                    await update_or_query.answer("✅ Preview sent!")
-                else:
-                    await update_or_query.answer("❌ Album media files not found!", show_alert=True)
-            finally:
-                for f in open_files:
-                    f.close()
-        except Exception as e:
-            logger.error(f"Error sending album preview for post {post_id}: {e}")
-            await update_or_query.answer("❌ Error sending preview!", show_alert=True)
-        return
-
-    if not os.path.exists(file_path):
-        await update_or_query.answer("❌ Media file not found!", show_alert=True)
-        return
-
+    description = post['description']
+    caption = f"🔍 Preview\n\n{description}" if description else "🔍 Preview\n\nNo caption"
     try:
-        # Send the actual media as preview
-        with open(file_path, 'rb') as media_file:
-            if media_type in ('photo', 'document_image'):
-                await update_or_query.message.reply_photo(
-                    photo=media_file,
-                    caption=f"🔍 Preview\n\n{description or 'No caption'}" if description else "🔍 Preview\n\nNo caption"
-                )
-            elif media_type in ('video', 'document_video'):
-                await update_or_query.message.reply_video(
-                    video=media_file,
-                    caption=f"🔍 Preview\n\n{description or 'No caption'}" if description else "🔍 Preview\n\nNo caption"
-                )
-            elif media_type == 'audio':
-                await update_or_query.message.reply_audio(
-                    audio=media_file,
-                    caption=f"🔍 Preview\n\n{description or 'No caption'}" if description else "🔍 Preview\n\nNo caption"
-                )
-            elif media_type == 'animation':
-                await update_or_query.message.reply_animation(
-                    animation=media_file,
-                    caption=f"🔍 Preview\n\n{description or 'No caption'}" if description else "🔍 Preview\n\nNo caption"
-                )
-            else:
-                # 'document' and any unknown media type: send as a document so
-                # the preview never silently sends nothing
-                await update_or_query.message.reply_document(
-                    document=media_file,
-                    caption=f"🔍 Preview\n\n{description or 'No caption'}" if description else "🔍 Preview\n\nNo caption"
-                )
-
+        await reply_with_post(update_or_query.message, post, caption=caption, header="🔍 Preview")
         await update_or_query.answer("✅ Preview sent!")
-        
+    except PreviewUnavailable as e:
+        await update_or_query.answer(f"❌ {e}", show_alert=True)
     except Exception as e:
         logger.error(f"Error sending preview for post {post_id}: {e}")
         await update_or_query.answer("❌ Error sending preview!", show_alert=True)
@@ -306,7 +233,7 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
         return
     
     new_caption = text.strip()
-    too_long = caption_length_error(new_caption)
+    too_long = post_text_error(Database.get_post_by_id(post_id), new_caption)
     if too_long:
         # Keep waiting for a shorter caption
         await update.message.reply_text(too_long, parse_mode='HTML')
@@ -1086,11 +1013,11 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
     else:
         new_caption = text
         action_text = "updated"
-        too_long = caption_length_error(new_caption)
-        if too_long:
-            # Keep waiting for a shorter caption
-            await update.message.reply_text(too_long, parse_mode='HTML')
-            return
+    too_long = post_text_error(Database.get_post_by_id(post_id), new_caption)
+    if too_long:
+        # Keep waiting for a shorter caption (a text post's text can't be removed)
+        await update.message.reply_text(too_long, parse_mode='HTML')
+        return
     
     # Update the caption in database, only while the post is still queued
     if not update_pending_post(user.id, post_id, description=new_caption, caption_entities=None):
@@ -1261,6 +1188,8 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
     """Show detailed edit interface for a single post with navigation"""
     try:
         post_id = post['id']
+        if 'buttons_json' not in post:  # the edit list's rows don't carry the link buttons
+            post = dict(post, buttons_json=(Database.get_post_by_id(post_id) or {}).get('buttons_json'))
         media_type = post.get('media_type', 'photo')
         description = post.get('description') or 'No caption'
         scheduled_time = post.get('scheduled_time')
@@ -1275,8 +1204,8 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
         else:
             time_str = "Not scheduled"
         
-        media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 
-                      'document_image': '📸', 'document_video': '🎥'}.get(media_type, '📁')
+        media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄',
+                      'document_image': '📸', 'document_video': '🎥', 'text': '📝'}.get(media_type, '📁')
         
         # Truncate long descriptions for display
         display_desc = description[:100] + "..." if len(description) > 100 else description
@@ -1284,7 +1213,11 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
         message = f"✏️ <b>Edit Post {current_index + 1}/{total_posts}</b>\n\n"
         message += f"<b>📺 Channel:</b> {html.escape(channel_name)}\n"
         message += f"<b>📁 Type:</b> {media_icon} {media_type.replace('document_', '').title()}\n"
-        message += f"<b>📝 Caption:</b> {html.escape(display_desc)}\n"
+        message += f"<b>📝 {'Text' if media_type == TEXT_MEDIA_TYPE else 'Caption'}:</b> {html.escape(display_desc)}\n"
+        if button_count(post.get('buttons_json')):
+            message += f"<b>🔗 Buttons:</b> {button_count(post.get('buttons_json'))}\n"
+        elif media_type == 'album':
+            message += "<i>Albums can't have link buttons (a Telegram limit).</i>\n"
         message += f"<b>⏰ Scheduled:</b> {time_str}\n\n"
         message += "<b>Select an action:</b>"
         
@@ -1304,9 +1237,16 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
         # Edit options
         keyboard.append([InlineKeyboardButton("👁️ Preview Media", callback_data=f"editposts_preview_{post_id}"),
                          InlineKeyboardButton("📝 Edit Caption", callback_data=f"editposts_caption_{post_id}")])
-        keyboard.append([InlineKeyboardButton("🖼️ Replace Media", callback_data=f"editposts_media_{post_id}"),
-                         InlineKeyboardButton("⏰ Reschedule", callback_data=f"editposts_schedule_{post_id}")])
-        keyboard.append([InlineKeyboardButton("📌 Post next (in 1 min)", callback_data=f"editposts_postnext_{post_id}")])
+        if media_type == TEXT_MEDIA_TYPE:
+            keyboard.append([InlineKeyboardButton("⏰ Reschedule", callback_data=f"editposts_schedule_{post_id}")])
+        else:
+            keyboard.append([InlineKeyboardButton("🖼️ Replace Media", callback_data=f"editposts_media_{post_id}"),
+                             InlineKeyboardButton("⏰ Reschedule", callback_data=f"editposts_schedule_{post_id}")])
+        if media_type != 'album':
+            keyboard.append([InlineKeyboardButton(buttons_label(post), callback_data=f"pbtn_set_{post_id}"),
+                             InlineKeyboardButton("📌 Post next (in 1 min)", callback_data=f"editposts_postnext_{post_id}")])
+        else:
+            keyboard.append([InlineKeyboardButton("📌 Post next (in 1 min)", callback_data=f"editposts_postnext_{post_id}")])
         keyboard.append([InlineKeyboardButton("🗑️ Delete Post", callback_data=f"editposts_delete_{post_id}"),
                          InlineKeyboardButton("🔙 Back", callback_data="editposts_menu")])
         
@@ -1358,7 +1298,7 @@ async def handle_editposts_navigation(query, user, new_index):
 
 
 async def handle_editposts_preview(query, user, post_id):
-    """Send media preview to user"""
+    """Send the post to the user as a preview"""
     try:
         post = Database.get_post_by_id(post_id)
         
@@ -1366,29 +1306,15 @@ async def handle_editposts_preview(query, user, post_id):
             await query.answer("Post not found or access denied", show_alert=True)
             return
         
-        file_path = post['file_path']
-        media_type = post['media_type'] or 'photo'
         description = post['description'] or 'No caption'
-        
-        if not os.path.exists(file_path):
-            await query.answer("Media file not found on server", show_alert=True)
+        # Escape the user's description for HTML
+        preview_caption = f"<b>Preview Post #{post_id}</b>\n{html.escape(description)}"
+        try:
+            await reply_with_post(query.message, post, caption=preview_caption, parse_mode='HTML',
+                                  header=f"<b>Preview Post #{post_id}</b>")
+        except PreviewUnavailable as e:
+            await query.answer(str(e), show_alert=True)
             return
-        
-        # Send the media as a preview - escape user description for HTML
-        escaped_description = html.escape(description)
-        preview_caption = f"<b>Preview Post #{post_id}</b>\n{escaped_description}"
-        
-        with open(file_path, 'rb') as media_file:
-            if media_type == 'photo':
-                await query.message.reply_photo(photo=media_file, caption=preview_caption, parse_mode='HTML')
-            elif media_type == 'video':
-                await query.message.reply_video(video=media_file, caption=preview_caption, parse_mode='HTML')
-            elif media_type == 'audio':
-                await query.message.reply_audio(audio=media_file, caption=preview_caption, parse_mode='HTML')
-            elif media_type == 'animation':
-                await query.message.reply_animation(animation=media_file, caption=preview_caption, parse_mode='HTML')
-            else:
-                await query.message.reply_document(document=media_file, caption=preview_caption, parse_mode='HTML')
         
         await query.answer("Preview sent!")
         
@@ -1942,9 +1868,9 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                     for e in caption_entities
                 ])
         
-        too_long = caption_length_error(new_caption)
+        too_long = post_text_error(Database.get_post_by_id(editing_post_id), new_caption)
         if too_long:
-            # Keep waiting for a shorter caption
+            # Keep waiting for a shorter caption (a text post's text can't be removed)
             await update.message.reply_text(too_long, parse_mode='HTML')
             return True
         
@@ -2380,5 +2306,6 @@ async def handle_editposts_media_input(update: Update, user, file_path: str, med
 
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
+from .content import buttons_label
 from .channels import show_preview_channel_selection, start_caption_editing_for_channel
 from .scheduling import get_shared_scheduler

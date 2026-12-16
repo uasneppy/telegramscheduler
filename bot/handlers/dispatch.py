@@ -72,7 +72,10 @@ def _leave_current_step(user):
 
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
-    if data in ("schedule_current", "schedule_select_channel"):
+    if data.startswith(CONTENT_CALLBACK_PREFIXES):
+        # Text posts, link buttons, several channels (handlers/content.py)
+        await handle_content_callback(query, user, data, context)
+    elif data in ("schedule_current", "schedule_select_channel"):
         # schedule_select_channel: button on older "Schedule Updated" messages.
         # Posts already carry their channel, so it confirms like schedule_current.
         await execute_scheduling(query, user, context)
@@ -334,6 +337,7 @@ async def _dispatch_callback(query, user, data, context):
 
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
+from .content import CALLBACK_PREFIXES as CONTENT_CALLBACK_PREFIXES, handle_content_callback
 from .batches import handle_batch_callback, handle_batch_mode_callback
 from .channels import (
     handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,

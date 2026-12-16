@@ -2814,6 +2814,7 @@ class Database:
             cursor.execute('''
                 SELECT COUNT(*) FROM posts 
                 WHERE user_id = ? AND description IS NOT NULL AND description != ''
+                  AND COALESCE(media_type, '') != 'text'  -- a text post's text is its content
             ''', (user_id,))
             
             posts_with_captions = cursor.fetchone()[0]
@@ -2827,6 +2828,7 @@ class Database:
                 UPDATE posts 
                 SET description = NULL
                 WHERE user_id = ? AND description IS NOT NULL AND description != ''
+                  AND COALESCE(media_type, '') != 'text'  -- a text post's text is its content
             ''', (user_id,))
             
             conn.commit()

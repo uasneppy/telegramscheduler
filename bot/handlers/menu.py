@@ -269,7 +269,7 @@ async def stats_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 from datetime import datetime
                 dt = datetime.fromisoformat(scheduled_time)
                 time_str = dt.strftime("%m/%d %H:%M")
-                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
                 channel_display = channel_name if channel_name != 'Unknown Channel' else channel_id
                 next_posts_text += f"• {time_str} - {media_icon} {channel_display}\n"
             except (ValueError, TypeError, AttributeError):
@@ -471,7 +471,7 @@ async def stats_handler_inline(query, user):
                 from datetime import datetime
                 dt = datetime.fromisoformat(scheduled_time)
                 time_str = dt.strftime("%m/%d %H:%M")
-                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
+                media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄', 'text': '📝'}.get(media_type, '📁')
                 channel_display = channel_name if channel_name != 'Unknown Channel' else channel_id
                 next_posts_text += f"• {time_str} - {media_icon} {channel_display}\n"
             except (ValueError, TypeError, AttributeError):

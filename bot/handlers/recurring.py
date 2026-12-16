@@ -1,18 +1,18 @@
 """Auto-split from the former bot/handlers.py - see __init__.py."""
 
 import html
-import os
 import re
 from datetime import datetime, timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 
+from ..content import PreviewUnavailable, entities_from_json, reply_with_post
 from ..database import Database, serialize_dt
 from ..utils import (
     TOO_FAR_AHEAD_MESSAGE, explain_bad_date, get_current_kyiv_time, get_kyiv_timezone, is_too_far_ahead,
 )
 from ..states import BotStates, RecurringSetup
-from .common import caption_length_error, logger
+from .common import caption_length_error, logger, post_text_error
 
 
 async def recurring_mode_handler(query, user):
@@ -1479,80 +1479,26 @@ async def handle_recurring_navigation(query, user, new_index: int):
 
 
 async def handle_recurring_preview(query, user, post_id: int):
-    """Preview the media of a recurring post"""
+    """Preview a recurring post as it is published (media or text, formatting, link buttons)"""
     try:
         posts = Database.get_user_recurring_posts(user.id)
-        post = next((p for p in posts if p['id'] == post_id), None)
-        
+        if not any(p['id'] == post_id for p in posts):
+            await query.answer("Post not found")
+            return
+        post = Database.get_post_by_id(post_id)
         if not post:
             await query.answer("Post not found")
             return
         
-        file_path = post.get('file_path')
-        media_type = post.get('media_type', 'photo')
-        description = post.get('description', '')
-        caption_entities_json = post.get('caption_entities')
-        
-        if not file_path or not os.path.exists(file_path):
-            await query.answer("Media file not found")
+        description = post.get('description') or None
+        back = [[InlineKeyboardButton("🔙 Back", callback_data=f"recur_back_{post_id}")]]
+        try:
+            await reply_with_post(query.message, post, caption=description,
+                                  caption_entities=entities_from_json(post.get('caption_entities')),
+                                  extra_rows=back)
+        except PreviewUnavailable as e:
+            await query.answer(str(e))
             return
-        
-        caption_entities = None
-        if caption_entities_json:
-            import json
-            try:
-                entities_data = json.loads(caption_entities_json)
-                caption_entities = [
-                    MessageEntity(
-                        type=e['type'],
-                        offset=e['offset'],
-                        length=e['length'],
-                        url=e.get('url'),
-                        language=e.get('language')
-                    ) for e in entities_data
-                ]
-            except:
-                pass
-        
-        keyboard = [[InlineKeyboardButton("🔙 Back", callback_data=f"recur_back_{post_id}")]]
-        reply_markup = InlineKeyboardMarkup(keyboard)
-        
-        with open(file_path, 'rb') as f:
-            if media_type == 'photo':
-                await query.message.chat.send_photo(
-                    photo=f,
-                    caption=description if description else None,
-                    caption_entities=caption_entities,
-                    reply_markup=reply_markup
-                )
-            elif media_type == 'video':
-                await query.message.chat.send_video(
-                    video=f,
-                    caption=description if description else None,
-                    caption_entities=caption_entities,
-                    reply_markup=reply_markup
-                )
-            elif media_type == 'audio':
-                await query.message.chat.send_audio(
-                    audio=f,
-                    caption=description if description else None,
-                    caption_entities=caption_entities,
-                    reply_markup=reply_markup
-                )
-            elif media_type == 'animation':
-                await query.message.chat.send_animation(
-                    animation=f,
-                    caption=description if description else None,
-                    caption_entities=caption_entities,
-                    reply_markup=reply_markup
-                )
-            else:
-                await query.message.chat.send_document(
-                    document=f,
-                    caption=description if description else None,
-                    caption_entities=caption_entities,
-                    reply_markup=reply_markup
-                )
         
         await query.answer("Preview sent!")
         
@@ -1805,8 +1751,12 @@ async def handle_recurring_caption_input(update: Update, user, text: str, sessio
     if text.lower() == 'skip':
         new_caption = None
         caption_entities_json = None
+        too_long = post_text_error(Database.get_post_by_id(post_id), None)
+        if too_long:
+            await update.message.reply_text(too_long, parse_mode='HTML')
+            return True
     else:
-        too_long = caption_length_error(text)
+        too_long = post_text_error(Database.get_post_by_id(post_id), text)
         if too_long:
             await update.message.reply_text(too_long, parse_mode='HTML')
             return True

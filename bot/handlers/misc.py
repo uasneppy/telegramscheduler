@@ -11,7 +11,8 @@ from ..database import Database
 from ..utils import get_current_kyiv_time
 from ..states import BotStates
 from .common import (
-    caption_length_error, discard_session_uploads, logger, NOTIFY_MODE_LABELS, signature_skip_note,
+    discard_session_uploads, logger, NOTIFY_MODE_LABELS, post_text_error,
+    signature_skip_note,
 )
 
 
@@ -99,11 +100,11 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif mode == BotStates.MODE3_CAPTIONING:
         # Handle Mode 3 caption input
         await handle_mode3_caption_input(update, user, session_data, context)
-    elif mode == BotStates.MODE2_PHOTOS:
-        await update.message.reply_text(
-            "📝 To caption a photo or video, send the caption together with it (in the media's caption field).\n"
-            "For an album, send the album first and then type its caption."
-        )
+    elif mode in (BotStates.MODE1_PHOTOS, BotStates.MODE2_PHOTOS):
+        # Offer to queue the message as a text post (one tap; nothing is queued yet)
+        await offer_text_post(update, user, mode, session_data)
+    elif mode == BotStates.WAITING_POST_BUTTONS:
+        await handle_buttons_input(update, user, text, session_data)
     else:
         await update.message.reply_text(
             "I'm not sure what to do with this message. Use /help for available commands."
@@ -378,7 +379,7 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
         # Process description input
         new_description = text.strip() if text.strip().lower() != 'skip' else None
         
-        too_long = caption_length_error(new_description)
+        too_long = post_text_error(Database.get_post_by_id(post_id), new_description)
         if too_long:
             # Keep waiting for a shorter description
             await update.message.reply_text(too_long, parse_mode='HTML')
@@ -1336,6 +1337,7 @@ async def handle_settings_callback(query, user, data):
 
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
+from .content import handle_buttons_input, offer_text_post
 from .batches import handle_batch_mode2_description, handle_batch_name_input
 from .channels import handle_channel_input, handle_channel_signature_input
 from .editing import (
