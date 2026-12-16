@@ -32,7 +32,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     
     # MODE2_DESCRIPTION is no longer used since we do instant saving with captions
     # However, we need to handle album captions in MODE2_PHOTOS state
-    if mode == BotStates.MODE2_PHOTOS and session_data.get('pending_album_post_id'):
+    if mode == BotStates.MODE2_PHOTOS and album_upload_in_progress(context):
+        # The caption arrived before the album finished downloading
+        await handle_early_album_caption(update, context, text)
+    elif mode == BotStates.MODE2_PHOTOS and session_data.get('pending_album_post_id'):
         await handle_album_caption_input(update, user, text, session_data)
     elif mode == BotStates.BATCH_MODE2_DESCRIPTION:
         await handle_batch_mode2_description(update, user, text, session_data)
@@ -88,6 +91,11 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif mode == BotStates.MODE3_CAPTIONING:
         # Handle Mode 3 caption input
         await handle_mode3_caption_input(update, user, session_data, context)
+    elif mode == BotStates.MODE2_PHOTOS:
+        await update.message.reply_text(
+            "📝 To caption a photo or video, send the caption together with it (in the media's caption field).\n"
+            "For an album, send the album first and then type its caption."
+        )
     else:
         await update.message.reply_text(
             "I'm not sure what to do with this message. Use /help for available commands."

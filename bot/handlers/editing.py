@@ -4,6 +4,34 @@ from .common import *  # noqa: F401,F403
 from .common import logger  # noqa: F401
 
 
+def _typed_caption_entities(message, text):
+    """The typed message's formatting as caption entities for `text` (its stripped text)."""
+    entities = getattr(message, 'entities', None)
+    raw = message.text or ''
+    lead = len(raw) - len(raw.lstrip())
+    if not entities or not text:
+        return None
+    if lead:
+        # Offsets count from the start of the message; the caption starts after the stripped spaces
+        data = json.loads(entities_to_json(entities))
+        data = [dict(e, offset=e['offset'] - lead) for e in data if e['offset'] >= lead]
+        return json.dumps(data) if data else None
+    return entities_to_json(entities)
+
+
+async def handle_early_album_caption(update: Update, context, text: str):
+    """Keep a caption typed while an album is still downloading; the album post takes it."""
+    too_long = caption_length_error(text)
+    if too_long:
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
+    context.user_data['pending_album_caption'] = {
+        'text': text,
+        'entities': _typed_caption_entities(update.message, text),
+    }
+    await update.message.reply_text("📝 Got it - this caption will be used for the album that is still uploading.")
+
+
 async def handle_album_caption_input(update: Update, user, text: str, session_data: dict):
     """Handle caption input for album posts"""
     
@@ -15,28 +43,14 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
         return
     
     # Validate caption length (Telegram limit is 1024 characters)
-    if len(text) > 1024:
-        await update.message.reply_text(
-            "❌ *Caption too long!*\n\n"
-            f"Telegram captions support maximum 1024 characters.\n"
-            f"Your caption is {len(text)} characters.\n\n"
-            "Please send a shorter caption.",
-            parse_mode='Markdown'
-        )
+    too_long = caption_length_error(text)
+    if too_long:
+        await update.message.reply_text(too_long, parse_mode='Markdown')
         return
     
-    # Update the album post with the caption
-    conn = Database.get_connection()
-    cursor = conn.cursor()
-    
-    cursor.execute('''
-        UPDATE posts 
-        SET description = ?
-        WHERE id = ? AND user_id = ?
-    ''', (text, pending_album_post_id, user.id))
-    
-    conn.commit()
-    conn.close()
+    # The typed caption replaces any caption (and its formatting) the album came with
+    Database.update_post_description(pending_album_post_id, text,
+                                     _typed_caption_entities(update.message, text), user_id=user.id)
     
     # Clear pending album from session
     session_data.pop('pending_album_post_id', None)
@@ -56,10 +70,11 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
     
     # Send confirmation - escape user-provided caption to prevent Markdown parsing errors
     escaped_text = escape_markdown(text)
+    size_line = f"📱 Album size: {album_items_count} items\n" if album_items_count > 1 else ""
     await update.message.reply_text(
-        f"✅ *Album caption saved!*\n\n"
+        f"✅ *Caption saved!*\n\n"
         f'📝 Caption: "{escaped_text}"\n'
-        f"📱 Album size: {album_items_count} items\n\n"
+        f"{size_line}\n"
         f"📤 Send more media or use /schedule when ready.",
         parse_mode='Markdown'
     )
@@ -1352,6 +1367,32 @@ async def handle_editposts_preview(query, user, post_id):
         await query.answer(f"Error sending preview: {e}", show_alert=True)
 
 
+_EDIT_MENU_KEYS = ('edit_channel_id', 'edit_post_ids', 'edit_current_index')
+
+
+def _edit_menu_context(session_data):
+    """The edit-posts menu's navigation keys from a session (empty if the menu is not open)."""
+    return {k: session_data[k] for k in _EDIT_MENU_KEYS if session_data and k in session_data}
+
+
+def _start_post_edit(user_id, post_id, editing_type, state):
+    """Wait for caption/media/time input for one post, keeping the menu's place if it is open."""
+    _, current = Database.get_user_session(user_id)
+    session_data = _edit_menu_context(current)
+    session_data.update({'editing_post_id': post_id, 'editing_type': editing_type})
+    Database.update_user_session(user_id, state, session_data)
+
+
+def _end_post_edit(user_id):
+    """Stop waiting for edit input: back to the edit-posts menu if the edit started there, else idle."""
+    _, current = Database.get_user_session(user_id)
+    menu = _edit_menu_context(current)
+    if menu.get('edit_post_ids'):
+        Database.update_user_session(user_id, BotStates.EDIT_POSTS_MENU, menu)
+    else:
+        Database.update_user_session(user_id, BotStates.IDLE)
+
+
 async def handle_editposts_caption(query, user, post_id):
     """Start caption editing for a post"""
     try:
@@ -1362,11 +1403,7 @@ async def handle_editposts_caption(query, user, post_id):
             return
         
         # Store editing context in session
-        session_data = {
-            'editing_post_id': post_id,
-            'editing_type': 'caption'
-        }
-        Database.update_user_session(user.id, BotStates.EDIT_POST_CAPTION, session_data)
+        _start_post_edit(user.id, post_id, 'caption', BotStates.EDIT_POST_CAPTION)
         
         current_caption = post['description'] or 'No caption'
         
@@ -1397,11 +1434,7 @@ async def handle_editposts_media(query, user, post_id):
             return
         
         # Store editing context in session
-        session_data = {
-            'editing_post_id': post_id,
-            'editing_type': 'media'
-        }
-        Database.update_user_session(user.id, BotStates.EDIT_POST_MEDIA, session_data)
+        _start_post_edit(user.id, post_id, 'media', BotStates.EDIT_POST_MEDIA)
         
         media_type = post['media_type'] or 'photo'
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
@@ -1556,11 +1589,7 @@ async def handle_editposts_schedule_custom(query, user, post_id):
     """Start custom schedule input for a post"""
     try:
         # Store editing context
-        session_data = {
-            'editing_post_id': post_id,
-            'editing_type': 'schedule'
-        }
-        Database.update_user_session(user.id, BotStates.EDIT_POST_SCHEDULE, session_data)
+        _start_post_edit(user.id, post_id, 'schedule', BotStates.EDIT_POST_SCHEDULE)
         
         message = f"📅 *Custom Schedule - Post #{post_id}*\n\n"
         message += "*Enter new date and time:*\n"
@@ -1684,11 +1713,11 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
 async def handle_editposts_cancel(query, user, post_id):
     """Cancel editing and return to post details"""
     try:
-        # Reset state to menu
+        # Stop waiting for edit input; back to the menu's place if it is open
+        _end_post_edit(user.id)
         mode, session_data = Database.get_user_session(user.id)
         
         if session_data and 'edit_post_ids' in session_data:
-            Database.update_user_session(user.id, BotStates.EDIT_POSTS_MENU, session_data)
             
             current_index = session_data.get('edit_current_index', 0)
             channel_id = session_data.get('edit_channel_id')
@@ -1778,14 +1807,18 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                     for e in caption_entities
                 ])
         
+        too_long = caption_length_error(new_caption)
+        if too_long:
+            # Keep waiting for a shorter caption
+            await update.message.reply_text(too_long, parse_mode='Markdown')
+            return True
+        
         # Update the post
         success = Database.update_post_description(editing_post_id, new_caption, caption_entities_json, user_id=user.id)
         
         if success:
-            # Reset session and confirm
-            mode, old_session = Database.get_user_session(user.id)
-            if 'edit_post_ids' in old_session:
-                Database.update_user_session(user.id, BotStates.EDIT_POSTS_MENU, old_session)
+            # Stop waiting for caption input before replying
+            _end_post_edit(user.id)
             
             await update.message.reply_text(
                 f"✅ *Caption Updated Successfully!*\n\n"
@@ -1808,20 +1841,28 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
             new_time = datetime.strptime(text, "%Y-%m-%d %H:%M")
             new_time = tz.localize(new_time)
             
+            if new_time <= get_current_kyiv_time():
+                # Keep waiting for a valid time
+                await update.message.reply_text(
+                    "❌ *That time is in the past.*\n\n"
+                    f"It is now {get_current_kyiv_time().strftime('%Y-%m-%d %H:%M')} (Kyiv time). "
+                    "Please enter a future date and time as `YYYY-MM-DD HH:MM`.",
+                    parse_mode='Markdown'
+                )
+                return True
+            
             # Update the post
             success = Database.update_post_schedule(editing_post_id, new_time, user_id=user.id)
             
             if success:
+                # Stop waiting for time input before anything else can fail
+                _end_post_edit(user.id)
+                
                 # Update scheduler
                 if context and context.application and context.application.bot_data:
                     scheduler = context.application.bot_data.get('scheduler')
                     if scheduler:
                         await scheduler.schedule_single_post(editing_post_id, new_time)
-                
-                # Reset session
-                mode, old_session = Database.get_user_session(user.id)
-                if 'edit_post_ids' in old_session:
-                    Database.update_user_session(user.id, BotStates.EDIT_POSTS_MENU, old_session)
                 
                 await update.message.reply_text(
                     f"✅ *Schedule Updated!*\n\n"
@@ -2098,41 +2139,60 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
 
 
 async def handle_editposts_media_input(update: Update, user, file_path: str, media_type: str, session_data: dict):
-    """Handle media replacement input"""
+    """Handle media replacement input.
+
+    The new file replaces the post's media; replacing an album's media turns it
+    into a single-media post. Files the post no longer uses are deleted unless
+    another post still uses them, and the new file is deleted if the post could
+    not be updated.
+    """
     editing_post_id = session_data.get('editing_post_id')
     
     if not editing_post_id or session_data.get('editing_type') != 'media':
         return False
     
-    # Get old file path for cleanup
+    # Files the post uses now, for cleanup once it points at the new one
     post = Database.get_post_by_id(editing_post_id)
-    old_file_path = post.get('file_path') if post else None
+    old_paths = []
+    if post and post.get('user_id') == user.id:
+        old_paths.append(post.get('file_path'))
+        if post.get('media_bundle_json'):
+            try:
+                old_paths.extend(item.get('file_path') for item in json.loads(post['media_bundle_json'])
+                                 if isinstance(item, dict))
+            except (ValueError, TypeError):
+                pass
     
     # Update the post with new media
-    success = Database.update_post_media(editing_post_id, file_path, media_type, user_id=user.id)
+    success = bool(post) and Database.update_post_media(editing_post_id, file_path, media_type, user_id=user.id)
     
     if success:
-        # Delete old file
-        if old_file_path and os.path.exists(old_file_path) and old_file_path != file_path:
-            try:
-                os.remove(old_file_path)
-            except:
-                pass
+        if post.get('media_bundle_json'):
+            # The post is a single media post now; the scheduler must not send the old album
+            conn = Database.get_connection()
+            conn.execute('UPDATE posts SET media_bundle_json = NULL WHERE id = ? AND user_id = ?',
+                         (editing_post_id, user.id))
+            conn.commit()
+            conn.close()
         
-        # Reset session
-        mode, old_session = Database.get_user_session(user.id)
-        if 'edit_post_ids' in old_session:
-            Database.update_user_session(user.id, BotStates.EDIT_POSTS_MENU, old_session)
+        # Delete the old files no post uses any more
+        for old_path in dict.fromkeys(p for p in old_paths if p and p != file_path):
+            discard_unused_upload(old_path)
+        
+        # Stop waiting for media before replying
+        _end_post_edit(user.id)
         
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
         
         await update.message.reply_text(
             f"✅ *Media Replaced Successfully!*\n\n"
-            f"*Post #{editing_post_id}* now has new {media_icon} {media_type}.\n\n"
+            f"*Post #{editing_post_id}* now has new {media_icon} {media_type.replace('_', ' ')}.\n\n"
             f"Use /editposts to continue editing.",
             parse_mode='Markdown'
         )
     else:
+        # The new file was never attached to a post
+        discard_unused_upload(file_path)
         await update.message.reply_text("❌ Failed to replace media. Please try again.")
     
     return True

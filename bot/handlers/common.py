@@ -75,6 +75,11 @@ def entities_to_json(entities):
     ])
 
 
+def is_storage_quota_error(error):
+    """True for the per-user storage quota rejection raised by save_media / save_media_streaming."""
+    return str(error).startswith("Storage quota reached")
+
+
 def discard_unused_upload(file_path):
     """Delete an uploaded file that no post uses, e.g. because its row was never created.
 

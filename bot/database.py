@@ -1269,13 +1269,18 @@ class Database:
             return os.path.realpath(path if os.path.isabs(path) else os.path.join(DATA_DIR, path))
 
         target = _real(file_path)
+        # Upload names are unique, so rows that can match contain the file's name;
+        # bundles are JSON, where the name appears JSON-escaped
+        name = os.path.basename(target)
         conn = Database.get_connection()
         cursor = conn.cursor()
         try:
-            cursor.execute('SELECT file_path FROM posts WHERE file_path IS NOT NULL')
+            cursor.execute('SELECT file_path FROM posts WHERE file_path = ? OR file_path LIKE ?',
+                           (file_path, f"%{name}"))
             if any(row[0] and _real(row[0]) == target for row in cursor.fetchall()):
                 return True
-            cursor.execute("SELECT media_bundle_json FROM posts WHERE media_bundle_json IS NOT NULL AND media_bundle_json != ''")
+            cursor.execute('SELECT media_bundle_json FROM posts WHERE media_bundle_json LIKE ?',
+                           (f"%{json.dumps(name)[1:-1]}%",))
             for (bundle_json,) in cursor.fetchall():
                 try:
                     items = json.loads(bundle_json)
