@@ -6,7 +6,7 @@ uploaded file may be written, so it is deliberately strict:
 * a stored path is served only when its real path (symlinks resolved) is a
   regular file inside the real uploads folder;
 * thumbnails decode only JPEG, PNG and WebP (Pillow sniffs the content, not the
-  extension) and refuse decompression bombs;
+  extension) and refuse decompression bombs and anything over THUMB_MAX_PIXELS;
 * Pillow is imported only when a thumbnail is made, so a bot that runs without
   the board (and the nightly cleanup) does not need it installed. With the board
   on and Pillow missing, the board still runs, without thumbnails: `start_web`
@@ -52,6 +52,11 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 THUMB_MIN_WIDTH = 32
 THUMB_MAX_WIDTH = 512
+# The most pixels a thumbnail decode may hold (checked on the header, before
+# decoding). Pillow's own bomb limit (~89.5 MP) still lets a 343 KB PNG declare
+# 9400x9400 and take ~700 MB to decode, inside the bot's own process. A JPEG is
+# first set to decode at a reduced scale (up to 1/8), so big phone photos fit.
+THUMB_MAX_PIXELS = 25_000_000
 # The only formats decoded for thumbnails. Pillow identifies a file by its
 # content, so without this a file named x.png could be an EPS (rendered through
 # Ghostscript) or any other exotic format.
@@ -195,6 +200,13 @@ def _write_thumbnail(real_path: str, width: int, temp: str) -> None:
 
     source = _open_image(real_path)
     try:
+        if source.format == "JPEG":
+            # Decode at the smallest scale (1/2 to 1/8) still at least twice the
+            # thumbnail, as Image.thumbnail would; this also shrinks source.size.
+            source.draft(None, (width * 2, width * 2))
+        if source.width * source.height > THUMB_MAX_PIXELS:
+            # Refused from the header alone; the caller turns this into "no thumbnail".
+            raise ValueError(f"image too large to thumbnail: {source.width}x{source.height}")
         source.thumbnail((width, width), Image.Resampling.LANCZOS)
         thumb = source
         if source.mode not in ("RGB", "RGBA"):
@@ -209,7 +221,8 @@ def get_thumbnail(file_path: str, width: int = 160) -> str | None:
     """Path of a cached WebP thumbnail for a stored image, or None.
 
     None means "no thumbnail": a missing or foreign file, something that is not
-    a JPEG/PNG/WebP, a corrupt or truncated image, or a decompression bomb.
+    a JPEG/PNG/WebP, a corrupt or truncated image, a decompression bomb, or an
+    image over THUMB_MAX_PIXELS (after a JPEG's reduced-scale decode).
     """
     real = resolve_media_path(file_path)
     if real is None:

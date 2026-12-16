@@ -379,6 +379,57 @@ def test_thumbnail_decompression_bomb(monkeypatch):
     assert warnings.filters == filters_before
 
 
+def _count_loads(monkeypatch, image_class):
+    """Record every pixel decode (load) of `image_class`, still doing it."""
+    loads = []
+    real_load = image_class.load
+
+    def load(self):
+        loads.append(self.size)
+        return real_load(self)
+
+    monkeypatch.setattr(image_class, "load", load)
+    return loads
+
+
+def test_thumbnail_refuses_huge_dimensions_without_decoding(monkeypatch):
+    """A tiny file can declare a huge image; it is refused from its header, before any decode."""
+    from PIL import PngImagePlugin as PngImageFile
+
+    # 9400 x 9400 is under Pillow's own bomb limit, yet would take hundreds of MB to decode.
+    path = _upload_path("huge.png")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    Image.new("1", (9400, 9400)).save(path, "PNG")
+    assert os.path.getsize(path) < 200_000
+    assert 9400 * 9400 < Image.MAX_IMAGE_PIXELS
+    assert 9400 * 9400 > media.THUMB_MAX_PIXELS
+
+    loads = _count_loads(monkeypatch, PngImageFile.PngImageFile)
+    assert get_thumbnail(path, 160) is None
+    assert loads == []
+    assert os.listdir(THUMBS_DIR) == []
+
+    # A normal image still gets its thumbnail.
+    assert get_thumbnail(_make_image(_upload_path("normal.png"), size=(2000, 1000)), 160) is not None
+    assert (2000, 1000) in loads and (9400, 9400) not in loads
+
+
+def test_thumbnail_decodes_large_jpeg_at_reduced_size(monkeypatch):
+    """A JPEG over the pixel limit is decoded at a fraction of its size (draft), not refused."""
+    from PIL import JpegImagePlugin
+
+    assert media.THUMB_MAX_PIXELS == 25_000_000
+    path = _make_image(_upload_path("phone.jpg"), size=(6400, 4800), fmt="JPEG")  # 30.7 MP
+    loads = _count_loads(monkeypatch, JpegImagePlugin.JpegImageFile)
+
+    thumb = get_thumbnail(path, 160)
+    assert thumb is not None
+    with Image.open(thumb) as img:
+        assert img.size == (160, 120)
+    assert loads  # decoded, never at full size: at 1/4 scale or smaller
+    assert all(width * height <= 6400 * 4800 // 16 for width, height in loads)
+
+
 def test_thumbnail_decoding_runs_at_most_two_at_once(monkeypatch):
     sources = [_make_image(_upload_path(f"p{i}.png"), size=(64, 64)) for i in range(6)]
     lock = threading.Lock()
