@@ -20,7 +20,7 @@ updates:
       github-actions:
         patterns: ["*"]
 
-  # The python:3.11-slim base image in the Dockerfile. A new Python minor version
+  # The python:3.11-slim base image in the Dockerfile (from public.ecr.aws/docker/library). A new Python minor version
   # (3.11 -> 3.12) also needs python-version in ci.yml and a test run: merge it on purpose.
   - package-ecosystem: docker
     directory: /
