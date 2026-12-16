@@ -4,10 +4,38 @@ from .common import *  # noqa: F401,F403
 from .common import logger  # noqa: F401
 
 
+class _AnswerOnce:
+    """Wraps a CallbackQuery so that it is answered exactly once.
+
+    Telegram accepts a single answer per callback query; a second one fails with
+    "query is too old". Handlers answer with their own toast or alert, so the
+    first answer() call wins and later ones are ignored, and if a handler never
+    answers, callback_query_handler answers with no text when it is done.
+    Everything else is passed through to the real query.
+    """
+
+    def __init__(self, query):
+        object.__setattr__(self, '_query', query)
+        object.__setattr__(self, 'answered', False)
+
+    async def answer(self, *args, **kwargs):
+        if self.answered:
+            return True
+        object.__setattr__(self, 'answered', True)
+        try:
+            return await self._query.answer(*args, **kwargs)
+        except Exception as e:
+            # An expired query cannot be answered; the action itself still ran
+            logger.warning(f"Could not answer callback query: {e}")
+            return False
+
+    def __getattr__(self, name):
+        return getattr(self._query, name)
+
+
 async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Handle inline keyboard callbacks"""
-    query = update.callback_query
-    await query.answer()
+    query = _AnswerOnce(update.callback_query)
 
     user = query.from_user
     data = query.data
@@ -26,6 +54,9 @@ async def callback_query_handler(update: Update, context: ContextTypes.DEFAULT_T
             await query.message.reply_text("❌ Something went wrong handling that button. Please try again.")
         except Exception:
             pass
+    finally:
+        # Stops the button's loading spinner if the handler gave no toast of its own
+        await query.answer()
 
 async def _dispatch_callback(query, user, data, context):
     """Route callback data to the matching handler"""
