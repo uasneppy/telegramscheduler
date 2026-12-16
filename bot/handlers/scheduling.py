@@ -2,6 +2,7 @@
 
 from .common import *  # noqa: F401,F403
 from .common import logger  # noqa: F401
+from ..utils import calculate_next_slot_times, get_kyiv_timezone
 
 
 # Scheduler will be accessed from application context
@@ -15,6 +16,33 @@ def get_shared_scheduler(context):
     if context and getattr(context, 'application', None) and context.application.bot_data:
         return context.application.bot_data.get('scheduler')
     return None
+
+def latest_scheduled_time_in_channels(user_id, channel_ids):
+    """Latest pending scheduled time across the given channels, or None."""
+    times = []
+    for channel_id in set(channel_ids):
+        latest = Database.get_latest_scheduled_time(user_id, channel_id)
+        if latest is not None:
+            times.append(latest if latest.tzinfo else get_kyiv_timezone().localize(latest))
+    return max(times) if times else None
+
+def schedule_all_times(user_id, posts, start_hour, end_hour, interval_hours):
+    """Slots for "Schedule all" and batch scheduling.
+
+    Starts at tomorrow's window at the earliest (the documented behaviour),
+    and after the latest post already scheduled in the same channels, so
+    separate runs continue the timeline instead of stacking on the same times.
+    """
+    tomorrow = get_current_kyiv_time().replace(tzinfo=None, hour=0, minute=0, second=0,
+                                               microsecond=0) + timedelta(days=1)
+    latest = latest_scheduled_time_in_channels(user_id, [post['channel_id'] for post in posts])
+    return calculate_next_slot_times(start_hour, end_hour, interval_hours, len(posts),
+                                     after=latest, not_before=tomorrow)
+
+def _channel_label(channels, channel_id):
+    """Markdown-safe display name for a channel id."""
+    channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
+    return escape_markdown(channel['channel_name'] if channel else f"Unknown ({channel_id})")
 
 async def execute_scheduled_shuffle(query, user, context):
     """Randomly swap times among the user's already-scheduled future posts."""
@@ -90,9 +118,7 @@ def build_schedule_options(user):
     # Build channel info text showing posts per channel
     channel_info = f"\n*Posts by Channel:*\n"
     for channel_id, posts in posts_by_channel.items():
-        channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-        channel_name = channel['channel_name'] if channel else f"Unknown ({channel_id})"
-        channel_info += f"• {channel_name}: {len(posts)} posts\n"
+        channel_info += f"• {_channel_label(channels, channel_id)}: {len(posts)} posts\n"
     
     keyboard = []
     
@@ -113,7 +139,7 @@ def build_schedule_options(user):
     if posts_by_channel:
         preview_text = "\n\n*Current scheduled posts:*\n"
         for channel_key, posts in posts_by_channel.items():
-            preview_text += f"• {channel_key}: {len(posts)} posts\n"
+            preview_text += f"• {_channel_label(channels, channel_key)}: {len(posts)} posts\n"
 
     message = f"""
 📅 *Schedule {len(pending_posts)} Posts*
@@ -125,7 +151,7 @@ def build_schedule_options(user):
 
 {channel_info}
 *Preview Schedule:*
-{format_schedule_summary(calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts)))}{preview_text}
+{format_schedule_summary(schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours))}{preview_text}
 
 Choose an option:
 """
@@ -161,8 +187,9 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
     # Get scheduling config
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
     
-    # Calculate schedule times for all posts together
-    schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts))
+    # Calculate schedule times for all posts together, continuing after
+    # whatever is already scheduled in these channels
+    schedule_times = schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours)
     
     # Schedule all posts
     post_ids = [post['id'] for post in pending_posts]
@@ -201,9 +228,7 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
     # Build summary message showing channels
     channel_summary = ""
     for channel_id, posts in posts_by_channel.items():
-        channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-        channel_name = channel['channel_name'] if channel else f"Unknown ({channel_id})"
-        channel_summary += f"• *{channel_name}*: {len(posts)} posts\n"
+        channel_summary += f"• *{_channel_label(channels, channel_id)}*: {len(posts)} posts\n"
     
     summary_text = format_schedule_summary(schedule_times)
     
@@ -271,79 +296,17 @@ async def execute_next_slot_scheduling(query, user, context=None):
     # Get scheduling config
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
     
-    # Find the latest scheduled post time to start from there
-    from bot.utils import get_current_kyiv_time
-    from datetime import timedelta
-    
+    # Start at the first free slot strictly after the latest scheduled post
+    # (and after now), inside the daily window
     now = get_current_kyiv_time()
-    
-    # Get the latest scheduled post time for this user
     latest_scheduled_time = Database.get_latest_scheduled_time(user.id)
-    
-    if latest_scheduled_time:
-        # Start from after the latest scheduled post
-        # Ensure timezone compatibility
-        if latest_scheduled_time.tzinfo is None:
-            from bot.utils import get_kyiv_timezone
-            kyiv_tz = get_kyiv_timezone()
-            latest_scheduled_time = kyiv_tz.localize(latest_scheduled_time)
-        
-        # Calculate next slot after the latest scheduled post
-        start_date = latest_scheduled_time + timedelta(hours=interval_hours)
-        
-        # If the next slot is outside the schedule window, move to next day's start
-        if start_date.hour < start_hour or start_date.hour >= end_hour:
-            # Move to next valid day at start_hour
-            next_day = start_date.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-            while next_day <= start_date:
-                next_day += timedelta(days=1)
-            start_date = next_day.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-        else:
-            # Align to schedule grid (start_hour + n * interval_hours)
-            hours_from_start = start_date.hour - start_hour
-            aligned_offset = ((hours_from_start + interval_hours - 1) // interval_hours) * interval_hours
-            aligned_hour = start_hour + aligned_offset
-            
-            if aligned_hour >= end_hour:
-                # Move to next day
-                start_date = start_date.replace(hour=start_hour, minute=0, second=0, microsecond=0) + timedelta(days=1)
-            else:
-                start_date = start_date.replace(hour=aligned_hour, minute=0, second=0, microsecond=0)
-        
-        # CRITICAL: If start_date is still in the past, fall through to current time logic
-        if start_date <= now:
-            logger.info(f"Calculated start_date {start_date} is in the past, using current time logic")
-            latest_scheduled_time = None  # Force fallback to current time logic
-    
-    if not latest_scheduled_time:
-        # No scheduled posts yet, use current time logic
-        current_hour = now.hour
-        current_minute = now.minute
-        
-        # Determine the starting date and hour
-        if current_hour >= end_hour or (current_hour == end_hour - 1 and current_minute > 0):
-            # Past today's schedule window, start tomorrow
-            start_date = now.replace(hour=start_hour, minute=0, second=0, microsecond=0) + timedelta(days=1)
-        elif current_hour < start_hour:
-            # Before today's schedule window, start today at start_hour
-            start_date = now.replace(hour=start_hour, minute=0, second=0, microsecond=0)
-        else:
-            # Within today's schedule window, find next slot
-            # Round up to the next interval
-            hours_since_start = current_hour - start_hour
-            next_slot_offset = ((hours_since_start // interval_hours) + 1) * interval_hours
-            next_hour = start_hour + next_slot_offset
-            
-            if next_hour >= end_hour:
-                # Next slot would be past today's window, start tomorrow
-                start_date = now.replace(hour=start_hour, minute=0, second=0, microsecond=0) + timedelta(days=1)
-            else:
-                # Use the next available slot today
-                start_date = now.replace(hour=next_hour, minute=0, second=0, microsecond=0)
-    
-    # Calculate schedule times from the determined start date
-    from bot.utils import calculate_schedule_times
-    schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts), start_date)
+    if latest_scheduled_time is not None and latest_scheduled_time.tzinfo is None:
+        latest_scheduled_time = get_kyiv_timezone().localize(latest_scheduled_time)
+    if latest_scheduled_time is not None and latest_scheduled_time <= now:
+        latest_scheduled_time = None  # only future posts push the start back
+
+    schedule_times = calculate_next_slot_times(start_hour, end_hour, interval_hours, len(pending_posts),
+                                               after=latest_scheduled_time)
     
     # Schedule all posts
     post_ids = [post['id'] for post in pending_posts]
@@ -384,9 +347,7 @@ async def execute_next_slot_scheduling(query, user, context=None):
     # Build summary message showing channels
     channel_summary = ""
     for channel_id, posts in posts_by_channel.items():
-        channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-        channel_name = channel['channel_name'] if channel else f"Unknown ({channel_id})"
-        channel_summary += f"• *{channel_name}*: {len(posts)} posts\n"
+        channel_summary += f"• *{_channel_label(channels, channel_id)}*: {len(posts)} posts\n"
     
     # Format first post time for clarity
     first_time_str = schedule_times[0].strftime("%B %d at %H:%M")
@@ -525,7 +486,7 @@ async def handle_schedule_config_callback(query, user, data):
         preview = ""
         keyboard = [[InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]]
         if pending_posts:
-            schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts))
+            schedule_times = schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours)
             preview = f"\n*Preview for your {len(pending_posts)} queued posts:*\n{format_schedule_summary(schedule_times)}\n"
             keyboard.insert(0, [InlineKeyboardButton("✅ Schedule posts now", callback_data="schedule_current")])
 
@@ -597,7 +558,9 @@ async def handle_date_input(update: Update, user, text: str, session_data: dict,
         return
     
     # Calculate schedule times starting from the custom date
-    schedule_times = calculate_custom_date_schedule(start_datetime, interval_hours, len(pending_posts))
+    # Later posts follow the same daily window rule as the first one
+    schedule_times = calculate_custom_date_schedule(start_datetime, interval_hours, len(pending_posts),
+                                                    default_start, default_end)
     
     # Execute the scheduling with custom dates
     await execute_custom_date_scheduling(update, user, pending_posts, schedule_times, context)
@@ -679,30 +642,24 @@ async def handle_schedule_input(update: Update, user, text: str, session_data: d
     # Update scheduling config
     Database.update_scheduling_config(user.id, start_hour, end_hour, interval_hours)
     
-    # Get pending posts
-    pending_posts = Database.get_pending_posts(user.id)
+    # Settings are saved - stop treating the next message as schedule input
+    Database.update_user_session(user.id, BotStates.IDLE)
+
+    # Only queued (not yet scheduled) posts are scheduled by the confirm button
+    pending_posts = Database.get_unscheduled_posts(user.id)
     
     if not pending_posts:
         await update.message.reply_text("❌ No posts to schedule.")
-        Database.update_user_session(user.id, BotStates.IDLE)
         return
     
-    # Calculate and show preview
-    schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(pending_posts))
+    # Calculate and show preview - the same slots "Confirm" will use
+    schedule_times = schedule_all_times(user.id, pending_posts, start_hour, end_hour, interval_hours)
     
-    # Check channels for confirmation
-    channels = Database.get_user_channels(user.id)
-    
-    if len(channels) > 1:
-        keyboard = [
-            [InlineKeyboardButton("📺 Select Channel & Confirm", callback_data="schedule_select_channel")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
-        ]
-    else:
-        keyboard = [
-            [InlineKeyboardButton("✅ Confirm Schedule", callback_data="schedule_current")],
-            [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
-        ]
+    # Posts already carry their channel, so confirming schedules them directly
+    keyboard = [
+        [InlineKeyboardButton("✅ Confirm Schedule", callback_data="schedule_current")],
+        [InlineKeyboardButton("❌ Cancel", callback_data="schedule_cancel")]
+    ]
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
@@ -741,7 +698,7 @@ async def clearscheduled_handler(update: Update, context: ContextTypes.DEFAULT_T
             # Get channel name
             channels = Database.get_user_channels(user.id)
             channel_name = next((ch['channel_name'] for ch in channels if ch['channel_id'] == channel_id), channel_id)
-            channel_breakdown += f"• {channel_name}: {len(posts)} posts\n"
+            channel_breakdown += f"• {escape_markdown(channel_name)}: {len(posts)} posts\n"
     
     # Show options: clear all or select channel
     keyboard = [
@@ -904,7 +861,7 @@ async def handle_clearscheduled_callback(query, user, data, context=None):
         await query.edit_message_text(
             f"✅ *Channel Scheduled Posts Cleared*\n\n"
             f"Successfully cleared *{cleared_count} scheduled posts* from channel:\n"
-            f"*{channel['channel_name']}* ({channel_id})\n\n"
+            f"*{escape_markdown(channel['channel_name'])}* ({escape_markdown(channel_id)})\n\n"
             f"Media files have been removed. Other channels' schedules remain intact.",
             parse_mode='Markdown'
         )
@@ -1022,7 +979,7 @@ async def show_calendar_day(query, user, date_str: str):
         
         schedule_text += "\n*📊 Channels Summary:*\n"
         for channel, count in channel_counts.items():
-            schedule_text += f"• {channel}: {count} posts\n"
+            schedule_text += f"• {escape_markdown(channel)}: {count} posts\n"
     
     # Navigation buttons
     keyboard = [
@@ -1066,7 +1023,7 @@ async def show_calendar_week(query, user):
             for post in day_posts[:3]:
                 time_str = post['scheduled_time'].strftime('%H:%M')
                 icon = get_media_icon(post['media_type'])
-                week_text += f"  🕐 {time_str} {icon} → {post['channel_name'][:20]}\n"
+                week_text += f"  🕐 {time_str} {icon} → {escape_markdown(post['channel_name'][:20])}\n"
             
             if len(day_posts) > 3:
                 week_text += f"  ... and {len(day_posts) - 3} more\n"
@@ -1141,9 +1098,7 @@ async def bulkedit_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Channel breakdown
     info_text += "*📺 By Channel:*\n"
     for channel_id, channel_posts in posts_by_channel.items():
-        channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-        channel_name = channel['channel_name'] if channel else f"Unknown ({channel_id})"
-        info_text += f"• {channel_name}: {len(channel_posts)} posts\n"
+        info_text += f"• {_channel_label(channels, channel_id)}: {len(channel_posts)} posts\n"
     
     # Mode breakdown
     info_text += "\n*📱 By Upload Mode:*\n"
@@ -1274,9 +1229,7 @@ async def handle_bulk_edit_callback(query, user, data):
         info_text = "*📋 Your scheduled posts:*\n\n"
         info_text += "*📺 By Channel:*\n"
         for channel_id, channel_posts in posts_by_channel.items():
-            channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
-            channel_name = channel['channel_name'] if channel else f"Unknown ({channel_id})"
-            info_text += f"• {channel_name}: {len(channel_posts)} posts\n"
+            info_text += f"• {_channel_label(channels, channel_id)}: {len(channel_posts)} posts\n"
         
         info_text += "\n*📱 By Upload Mode:*\n"
         if posts_by_mode["mode1"]:
@@ -1339,7 +1292,7 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
     
     message = f"""
-⏰ *Bulk Edit: {scope_name}*
+⏰ *Bulk Edit: {escape_markdown(scope_name)}*
 
 *📊 Posts to redistribute:* {len(posts)}
 
@@ -1358,8 +1311,8 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
 *⚡ How it works:*
 • Auto intervals: Posts spread evenly across time range
 • Fixed intervals: Posts every X hours within range
-• End hour is inclusive (last post can be right at that time)
-• If no date specified, starts tomorrow
+• The last post of a day is before the end hour
+• If no date specified, starts tomorrow (a date of today uses only the slots still ahead)
 • Times are in Kyiv timezone
 """
     
@@ -1368,9 +1321,9 @@ async def prompt_bulk_edit_settings(query, user, posts, scope_name):
     
     await query.edit_message_text(message, reply_markup=reply_markup, parse_mode='Markdown')
 
-async def handle_bulk_edit_input(update: Update, user, text: str, session_data: dict):
+async def handle_bulk_edit_input(update: Update, user, text: str, session_data: dict, context=None):
     """Handle bulk edit time range, interval, and date input"""
-    valid, start_hour, end_hour, interval_hours, channel_id, start_date, message = parse_bulk_edit_input(text)
+    valid, start_hour, end_hour, interval_hours, start_date, message = parse_bulk_edit_input(text)
     
     if not valid:
         await update.message.reply_text(f"❌ {message}\n\nPlease try again:")
@@ -1412,7 +1365,9 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     
     # Calculate new evenly distributed schedule
     interval_to_use = interval_hours if interval_hours > 0 else None
-    new_schedule_times = calculate_evenly_distributed_schedule(start_hour, end_hour, len(posts_to_update), start_date, interval_to_use)
+    # Slots that are already past (start date of today) are skipped
+    new_schedule_times = calculate_evenly_distributed_schedule(start_hour, end_hour, len(posts_to_update), start_date,
+                                                               interval_to_use, not_before=get_current_kyiv_time())
     
     # Prepare updates
     post_schedule_updates = []
@@ -1424,11 +1379,16 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     updated_count = Database.bulk_update_post_schedules(post_schedule_updates)
     
     if updated_count > 0:
-        # Note: Database is already updated with new scheduled times.
-        # The post monitoring system (runs every 5 minutes) will automatically detect 
-        # posts that have scheduled_time but no active APScheduler job, and reschedule them.
-        # This is more reliable than trying to access the scheduler from a message handler.
-        logger.info(f"Bulk edit: Updated {len(post_schedule_updates)} posts in database. Monitor will reschedule them.")
+        # Move each post's job to its new time. The monitor only adds jobs for
+        # posts that have none, so without this the old job would still fire
+        # at the old time.
+        scheduler = get_shared_scheduler(context)
+        if scheduler:
+            for post_id, new_time in post_schedule_updates:
+                scheduler._schedule_single_post(post_id, new_time)
+            logger.info(f"Bulk edit: updated and re-armed {len(post_schedule_updates)} posts")
+        else:
+            logger.error("Shared scheduler unavailable in handle_bulk_edit_input - old jobs stay until restart")
     
     # Generate preview of new schedule
     preview_text = "\n*📅 New Schedule Preview:*\n"
@@ -1446,7 +1406,7 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     success_message = f"""
 ✅ *Bulk Edit Complete!*
 
-*📊 Scope:* {scope_name}
+*📊 Scope:* {escape_markdown(scope_name)}
 *⏰ Time Range:* {start_hour}:00 - {end_hour}:00 (Kyiv time)
 *⏱️ Interval:* {interval_info}
 *📅 Start Date:* {date_info.title()}
@@ -1535,7 +1495,7 @@ async def overdue_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for channel_id, channel_data in channels_with_overdue.items():
         channel_name = channel_data['channel_name']
         count = len(channel_data['posts'])
-        channel_summary.append(f"• *{channel_name}:* {count} posts")
+        channel_summary.append(f"• *{escape_markdown(channel_name)}:* {count} posts")
     
     message = f"""
 ⏰ *Overdue Posts Found*
@@ -1857,7 +1817,7 @@ async def handle_main_overdue_callback(query, user):
     for channel_id, posts in channels_with_overdue.items():
         channel_name = channel_names.get(channel_id, channel_id)
         count = len(posts)
-        channel_summary.append(f"• *{channel_name}:* {count} posts")
+        channel_summary.append(f"• *{escape_markdown(channel_name)}:* {count} posts")
     
     message = f"""
 ⏰ *Overdue Posts Found*
