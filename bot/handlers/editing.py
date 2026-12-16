@@ -4,6 +4,7 @@ import asyncio
 import html
 import json
 import os
+import zlib
 from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -2022,6 +2023,17 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
     return False
 
 
+MODE3_SKIP_PREFIX = "mode3_skip_caption"
+
+
+def mode3_skip_callback(index, item):
+    """Skip button data naming the media item it belongs to: its place and a short hash of its file.
+
+    The hash tells this upload's item apart from the same place in an earlier guided upload.
+    """
+    return f"{MODE3_SKIP_PREFIX}_{index}_{zlib.crc32(item['file_path'].encode()):08x}"
+
+
 async def show_mode3_caption_prompt(query_or_message, user, session_data: dict, index: int):
     """Show media preview and ask for caption"""
     media_items = session_data.get('media_items', [])
@@ -2039,7 +2051,7 @@ async def show_mode3_caption_prompt(query_or_message, user, session_data: dict, 
     media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
     
     keyboard = [
-        [InlineKeyboardButton("⏭️ Skip (No Caption)", callback_data="mode3_skip_caption")],
+        [InlineKeyboardButton("⏭️ Skip (No Caption)", callback_data=mode3_skip_callback(index, item))],
         [InlineKeyboardButton("❌ Cancel Mode 3", callback_data="mode3_cancel")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -2188,8 +2200,14 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
     await show_mode3_caption_prompt(update.message, user, session_data, index + 1)
 
 
-async def handle_mode3_skip_caption(query, user):
-    """Handle skip caption button in Mode 3"""
+async def handle_mode3_skip_caption(query, user, button_data=MODE3_SKIP_PREFIX):
+    """Handle skip caption button in Mode 3.
+
+    The button names the media item it was shown with; a press for any other item
+    (a double tap arriving after the first tap moved on, or a button from an earlier
+    upload) is ignored, so an item the user never saw is not skipped. Buttons sent
+    before they carried the item (plain "mode3_skip_caption") skip the current one.
+    """
     mode, session_data = Database.get_user_session(user.id)
     
     if mode != BotStates.MODE3_CAPTIONING:
@@ -2205,6 +2223,9 @@ async def handle_mode3_skip_caption(query, user):
         return
     
     item = media_items[index]
+    if button_data != MODE3_SKIP_PREFIX and button_data != mode3_skip_callback(index, item):
+        await query.answer("That media was already handled. Answer the newest one.", show_alert=True)
+        return
     file_path = item['file_path']
     media_type = item['media_type']
     

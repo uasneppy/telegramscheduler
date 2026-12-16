@@ -172,8 +172,8 @@ async def _dispatch_callback(query, user, data, context):
             await query.edit_message_text("❌ Invalid selection.")
     elif data == "mode3_done_uploading":
         await handle_mode3_done_uploading(query, user)
-    elif data == "mode3_skip_caption":
-        await handle_mode3_skip_caption(query, user)
+    elif data == "mode3_skip_caption" or data.startswith("mode3_skip_caption_"):
+        await handle_mode3_skip_caption(query, user, data)
     elif data == "mode3_schedule":
         await handle_mode3_schedule(query, user)
     elif data == "mode3_cancel":
