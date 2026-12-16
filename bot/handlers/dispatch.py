@@ -123,9 +123,18 @@ async def _dispatch_callback(query, user, data, context):
         await show_main_menu(query, user)
     elif data.startswith("help_"):
         await handle_help_callback(query, user, data)
+    elif data == "recurring_manage_menu":
+        # Must come before the generic "recurring_" prefix below
+        await show_recurring_posts_menu(query, user)
     elif data.startswith("recurring_channel_"):
-        channel_id = data.replace("recurring_channel_", "")
-        await handle_recurring_channel_selection(query, user, channel_id)
+        rest = data[len("recurring_channel_"):]
+        owned = {ch['channel_id'] for ch in Database.get_user_channels(user.id)}
+        if rest not in owned and BULK_RECURRING_CHANNEL_RE.fullmatch(rest):
+            # Bulk recurring from /schedule: recurring_channel_<id>_<hours>_<end>
+            await handle_recurring_callback(query, user, data, context)
+        else:
+            # Recurring mode channel picker: recurring_channel_<id>
+            await handle_recurring_channel_selection(query, user, rest)
     elif data.startswith("recurring_"):
         await handle_recurring_callback(query, user, data, context)
     elif data.startswith("clearqueue_"):
@@ -275,8 +284,6 @@ async def _dispatch_callback(query, user, data, context):
         # End-condition / channel buttons emit bare "recur_*" data; handle_recurring_callback
         # strips a "recurring_" prefix before matching, so re-add it here
         await handle_recurring_callback(query, user, "recurring_" + data, context)
-    elif data == "recurring_manage_menu":
-        await show_recurring_posts_menu(query, user)
     elif data.startswith("recur_manage_ch_"):
         channel_id = data.replace("recur_manage_ch_", "")
         await handle_recurring_channel_posts(query, user, channel_id)
