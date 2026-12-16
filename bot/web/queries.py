@@ -8,10 +8,11 @@ for details, the disk); callers run it through `asyncio.to_thread`.
 
 import base64
 import json
-from datetime import datetime
+import re
+from datetime import date, datetime, timedelta
 
 from bot.database import Database, parse_dt, serialize_dt
-from bot.utils import get_current_kyiv_time
+from bot.utils import get_current_kyiv_time, get_kyiv_timezone
 from bot.web.captions import entities_to_tagged, parse_entities_json, render_html, signature_fits
 from bot.web.errors import invalid_request, not_found
 from bot.web.media import is_album, media_items, resolve_media_path
@@ -20,6 +21,10 @@ from bot.web.rules import TABS, board_status, can_flags
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 100
 CAPTION_TEXT_MAX = 200
+# The calendar asks for one week or one month grid (six weeks at most) at a time.
+CALENDAR_MAX_DAYS = 42
+CALENDAR_MAX_ITEMS = 1000
+_DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 _COLUMNS = (
     "id", "user_id", "file_path", "media_type", "description", "scheduled_time", "mode",
@@ -271,3 +276,76 @@ def get_post_detail(user_id: int, post_id: int, now: datetime | None = None) -> 
         can=can_flags(detail["status"], is_album(row)),
     )
     return detail
+
+
+# --- calendar -----------------------------------------------------------------------
+
+
+def _calendar_day(value, name: str) -> date:
+    if not isinstance(value, str) or not _DAY_RE.fullmatch(value):
+        raise invalid_request(f"{name} must be a date in the format YYYY-MM-DD")
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise invalid_request(f"{name} is not a valid date") from None
+
+
+def _kyiv_midnight_epoch(day: date) -> int:
+    # Kyiv's clocks change at 03:00/04:00, so midnight always exists exactly once.
+    return int(get_kyiv_timezone().localize(datetime.combine(day, datetime.min.time())).timestamp())
+
+
+def calendar_posts(
+    user_id: int,
+    start: str,
+    end: str,
+    channel_id: str | None = None,
+    q: str | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """The Scheduled tab's posts whose Kyiv time falls on a day from `start` to `end` (both included).
+
+    Returns {"from", "to", "items": [list items in time order], "truncated": bool}.
+    A range of more than CALENDAR_MAX_DAYS days, an end before the start or a
+    malformed date is invalid_request. At most CALENDAR_MAX_ITEMS items come
+    back; `truncated` says more exist. Filters work as in list_posts.
+    """
+    first, last = _calendar_day(start, "from"), _calendar_day(end, "to")
+    if last < first:
+        raise invalid_request("to must not be before from")
+    if (last - first).days + 1 > CALENDAR_MAX_DAYS:
+        raise invalid_request(f"The calendar shows at most {CALENDAR_MAX_DAYS} days at a time")
+    if now is None:
+        now = get_current_kyiv_time()
+    # The day after 9999-12-31 does not exist: that range simply has no end.
+    end_epoch = _kyiv_midnight_epoch(last + timedelta(days=1)) if last < date.max else _SQLITE_INT_MAX
+    bounds = (_kyiv_midnight_epoch(first), end_epoch)
+
+    sort = _epoch("p.scheduled_time")
+    where = ["p.user_id = ?", f"({_TAB_WHERE['scheduled']})", "p.scheduled_time IS NOT NULL",
+             f"{sort} >= ?", f"{sort} < ?"]
+    params: list = [user_id, *bounds]
+    if channel_id:
+        where.append("p.channel_id = ?")
+        params.append(channel_id)
+    if q:
+        where.append("u_lower(p.description) LIKE ? ESCAPE '\\'")
+        params.append(f"%{_escape_like(q.lower())}%")
+    params.append(CALENDAR_MAX_ITEMS + 1)
+    sql = (
+        f"SELECT {_SELECT}, {_CHANNEL_NAME} FROM posts p {_CHANNEL_JOIN}"
+        f" WHERE {' AND '.join(where)} ORDER BY {sort} ASC, p.id ASC LIMIT ?"
+    )
+    conn = Database.get_connection()
+    try:
+        conn.create_function("u_lower", 1, _lower, deterministic=True)
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+    items = [_list_item(_post_from_row(values[:-1]), values[-1], now) for values in rows[:CALENDAR_MAX_ITEMS]]
+    return {
+        "from": first.isoformat(),
+        "to": last.isoformat(),
+        "items": items,
+        "truncated": len(rows) > CALENDAR_MAX_ITEMS,
+    }

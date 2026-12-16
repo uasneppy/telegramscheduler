@@ -41,7 +41,7 @@ function newPanel(id, opener, openerKind) {
   return {
     id,
     opener,              // the element that opened the panel; focus goes back to it
-    openerKind,          // 'edit' (the row's open button) or 'row' (Enter on the row)
+    openerKind,          // 'edit' (the row's open button), 'row' (Enter on the row) or 'calendar' (a calendar post)
     detail: null,        // the post as the server last returned it
     baseline: null,      // {caption, channel, time}: the field values of the stored post
     loadSeq: 0,          // the newest detail load; older answers are dropped
@@ -57,7 +57,7 @@ function newPanel(id, opener, openerKind) {
   };
 }
 
-function openPanel(postId, opener, openerKind) {
+export function openPanel(postId, opener, openerKind) {
   if (state.panel || state.signedOut) return;
   const panel = newPanel(postId, opener, openerKind);
   state.panel = panel;
@@ -909,6 +909,7 @@ function returnFocus(panel) {
   if (!target) {
     const rowNode = findRow(panel.id); // the row was drawn again meanwhile
     if (rowNode) target = panel.openerKind === 'row' ? rowNode : rowNode.querySelector('.row-edit');
+    else target = document.querySelector(`.cal-post[data-id="${Number(panel.id)}"]`);
   }
   (target || selectedTab()).focus();
 }

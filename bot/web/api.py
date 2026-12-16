@@ -119,6 +119,19 @@ async def _list_posts(request: web.Request) -> web.Response:
     return web.json_response(page)
 
 
+async def _calendar(request: web.Request) -> web.Response:
+    """Scheduled posts by day for the board's week and month views (from/to are Kyiv dates)."""
+    page = await asyncio.to_thread(
+        queries.calendar_posts,
+        request["user_id"],
+        request.query.get("from"),
+        request.query.get("to"),
+        channel_id=_query_text(request, "channel"),
+        q=_query_text(request, "q"),
+    )
+    return web.json_response(page)
+
+
 async def _post_detail(request: web.Request) -> web.Response:
     detail = await asyncio.to_thread(queries.get_post_detail, request["user_id"], _post_id(request))
     return web.json_response(detail)
@@ -322,6 +335,7 @@ def register_routes(app: web.Application) -> None:
     """Add the post routes of spec section 7 to the board application."""
     router = app.router
     router.add_get("/api/posts", _list_posts)
+    router.add_get("/api/calendar", _calendar)
     router.add_post("/api/posts/bulk", _bulk)
     router.add_get(_POST, _post_detail)
     router.add_patch(_POST, _update_post)

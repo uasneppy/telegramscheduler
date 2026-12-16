@@ -3,6 +3,7 @@
 // counts and channels from /api/me, and the banner, toast, announcer and signed-out view.
 import { ApiError, getJson, request } from './api.js';
 import { state, el } from './state.js';
+import { VIEWS, isDayKey } from './calendar_dates.js';
 import { dayKey, dayLabel, hasIsoDate, hhmm, relativeDay } from './time.js';
 
 const TABS = ['scheduled', 'queued', 'failed', 'posted'];
@@ -42,8 +43,19 @@ const toastHold = { pointer: false, focus: false };
 
 // Registered by main.js. The panel and actions modules import this one, so the list
 // reaches them through hooks instead of importing them back. rowsChanged runs after
-// rows were drawn, added or taken out, so the selection can follow.
-export const hooks = { dropPanel: () => {}, rowsChanged: () => {} };
+// rows were drawn, added or taken out, so the selection can follow. The calendar module
+// (week and month views) registers loadView, which loads the calendar in place of the
+// list, focusView, the element focus falls back to there, and syncView, which shows the
+// list or the calendar.
+export const hooks = {
+  dropPanel: () => {}, rowsChanged: () => {},
+  loadView: async () => false, focusView: () => null, syncView: () => {}, viewChanged: () => {},
+};
+
+// Whether a calendar view (week or month) is shown instead of the list.
+function calendarShown() {
+  return state.view !== 'list';
+}
 
 function postsUrl(cursor) {
   // An empty limit is refused, so limit is never sent; empty filters are left out too.
@@ -62,12 +74,18 @@ export function readHash() {
   state.tab = TABS.includes(tab) ? tab : 'scheduled';
   state.channel = params.get('channel') || '';
   state.q = (params.get('q') || '').trim();
+  const view = params.get('view');
+  state.view = VIEWS.includes(view) ? view : 'list';
+  const day = params.get('day');
+  state.day = isDayKey(day) ? day : '';
 }
 
 export function writeHash() {
   const params = new URLSearchParams({ tab: state.tab });
   if (state.channel) params.set('channel', state.channel);
   if (state.q) params.set('q', state.q);
+  if (state.view !== 'list') params.set('view', state.view);
+  if (state.view !== 'list' && state.day) params.set('day', state.day);
   history.replaceState(null, '', `#${params}`);
 }
 
@@ -336,6 +354,10 @@ function siblingRow(rowNode, step) {
 // the tab. `moveFocus` says focus was there even if it has left meanwhile (a button
 // disabled during a request drops its focus).
 export function removeRow(postId, { moveFocus = false } = {}) {
+  if (calendarShown()) {
+    hooks.loadView(); // the calendar is drawn again from the server
+    return;
+  }
   const rowNode = findRow(postId);
   if (!rowNode) return;
   const focus = moveFocus || focusedRowControl() !== null;
@@ -363,6 +385,10 @@ export function removeRow(postId, { moveFocus = false } = {}) {
 // no longer belongs to this view, reload the rows (keeping the place) when its
 // position may have moved, else replace the row where it is.
 export function refreshRow(before, item) {
+  if (calendarShown()) {
+    hooks.loadView();
+    return;
+  }
   const inView = TAB_OF_STATUS[item.status] === state.tab && (!state.channel || item.channel_id === state.channel);
   if (!inView) {
     removeRow(item.id);
@@ -437,6 +463,7 @@ function reloadList({ keepRows = false, atLeast = 0 } = {}) {
   // The hash's channel can only be checked against /api/me's channels, so until
   // /api/me has answered once the list waits, and asking for it retries /api/me.
   if (!state.me) return refreshAll();
+  if (calendarShown()) return hooks.loadView();
   const wanted = keepRows ? Math.max(state.ids.size, atLeast) : 0;
   if (!keepRows) {
     clearList();
@@ -463,6 +490,7 @@ function reloadList({ keepRows = false, atLeast = 0 } = {}) {
 }
 
 function loadMore() {
+  if (calendarShown()) return;
   if (state.request || !state.cursor || state.errors.list || state.signedOut) return;
   const cursor = state.cursor;
   runListRequest(async (signal, isCurrent) => {
@@ -550,14 +578,14 @@ export async function refreshAll({ atLeast = 0 } = {}) {
   return false;
 }
 
-function reportFailure(source, error) {
+export function reportFailure(source, error) {
   if (error.name === 'AbortError' || state.signedOut || error.status === 401) return;
   if (!(error instanceof ApiError)) console.error(error); // a bug in this page, not a network or server problem
   state.errors[source] = error instanceof ApiError ? error.message : 'Something went wrong on this page. Try again.';
   renderBanner();
 }
 
-function reportSuccess(source) {
+export function reportSuccess(source) {
   state.errors[source] = null;
   renderBanner();
 }
@@ -666,6 +694,7 @@ async function signOut() {
 // --- controls -----------------------------------------------------------------------
 
 export function selectedTab() {
+  if (calendarShown()) return hooks.focusView() || el.tabs[0];
   return el.tabs.find((button) => button.dataset.tab === state.tab) || el.tabs[0];
 }
 
@@ -685,6 +714,22 @@ export function syncControls() {
   // show it instead of a blank select.
   if (el.channel.selectedIndex < 0) el.channel.selectedIndex = 0;
   el.search.value = state.q;
+}
+
+// Switch between the list and a calendar view (state.view is already set): the list's
+// rows and selection go, then the view loads.
+export function showView() {
+  hooks.syncView();
+  if (calendarShown()) {
+    if (state.request) state.request.abort();
+    state.request = null; // an answer already on its way is dropped (runListRequest checks this)
+    clearList();
+    state.selected.clear();
+    hooks.rowsChanged();
+    updateListFooter();
+    return hooks.loadView();
+  }
+  return reloadList();
 }
 
 function selectTab(tab) {
@@ -734,10 +779,12 @@ export function bindControls() {
   el.signout.addEventListener('click', signOut);
   bindToastHold();
   window.addEventListener('hashchange', () => {
+    const viewBefore = state.view;
     readHash();
     dropUnknownChannel();
     syncControls();
-    reloadList();
+    if (state.view !== viewBefore) showView();
+    else reloadList();
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') refreshAll();
