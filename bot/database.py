@@ -584,8 +584,75 @@ class Database:
         logger.info(f"Rescheduled recurring post {post_id} for {next_time}")
 
     @staticmethod
+    def _media_path_on_disk(file_path) -> Optional[str]:
+        """Where a stored media path is on disk: legacy rows are relative to DATA_DIR, as the scheduler reads them."""
+        from config import DATA_DIR
+        if not isinstance(file_path, str) or not file_path:
+            return None
+        return file_path if os.path.isabs(file_path) else os.path.join(DATA_DIR, file_path)
+
+    @staticmethod
+    def _media_path_key(file_path) -> Optional[str]:
+        """A stored media path as one comparable real path, so two spellings of a file match."""
+        path = Database._media_path_on_disk(file_path)
+        try:
+            return os.path.realpath(path) if path is not None else None
+        except (OSError, ValueError):  # NUL byte or an unreadable component
+            return None
+
+    @staticmethod
+    def _post_media_paths(file_path, bundle_json) -> List[str]:
+        """Every media path one post row references: its file_path and each album item's."""
+        paths = [file_path] if isinstance(file_path, str) and file_path else []
+        if bundle_json:
+            try:
+                items = json.loads(bundle_json)
+            except (ValueError, TypeError):
+                items = []
+            for item in items if isinstance(items, list) else []:
+                path = item.get('file_path') if isinstance(item, dict) else None
+                if isinstance(path, str) and path:
+                    paths.append(path)
+        return paths
+
+    @staticmethod
+    def media_paths_in_use(conn=None, exclude_post_id: Optional[int] = None) -> set:
+        """Real paths of every media file a post row references (deleted rows included).
+
+        Rows can share a file (a backup restored without replace_existing copies
+        pending posts with the same file_path), so a file may only be removed when
+        its path is not in this set. A board-deleted post still counts: it can be
+        restored until it is purged. Pass `conn` to read inside that transaction.
+        """
+        own_conn = conn is None
+        if own_conn:
+            conn = Database.get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT id, file_path, media_bundle_json FROM posts"
+            ).fetchall()
+        finally:
+            if own_conn:
+                conn.close()
+        in_use = set()
+        for post_id, file_path, bundle_json in rows:
+            if post_id == exclude_post_id:
+                continue
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is not None:
+                    in_use.add(key)
+        return in_use
+
+    @staticmethod
+    def media_file_in_use(file_path: str, exclude_post_id: Optional[int] = None) -> bool:
+        """True when any post row (but `exclude_post_id`) still references this media file."""
+        key = Database._media_path_key(file_path)
+        return key is not None and key in Database.media_paths_in_use(exclude_post_id=exclude_post_id)
+
+    @staticmethod
     def purge_deleted_posts() -> int:
-        """Hard-delete soft-deleted posts and their media files."""
+        """Hard-delete soft-deleted posts and the media files no other post uses."""
         from .utils import delete_media_file
         conn = Database.get_connection()
         cursor = conn.cursor()
@@ -596,28 +663,33 @@ class Database:
             conn.close()
             return 0
 
-        file_paths = []
-        for _post_id, file_path, bundle_json in rows:
-            if file_path:
-                file_paths.append(file_path)
-            if bundle_json:
-                try:
-                    for item in json.loads(bundle_json):
-                        if item.get('file_path'):
-                            file_paths.append(item['file_path'])
-                except (ValueError, TypeError):
-                    pass
-
         cursor.execute("DELETE FROM posts WHERE status = 'deleted'")
+        # Read in the same transaction: every row left is one that still needs its files.
+        in_use = Database.media_paths_in_use(conn)
         conn.commit()
         conn.close()
 
+        file_paths = {}  # real path -> path to delete, so a shared file is tried once
+        kept = 0
+        for _post_id, file_path, bundle_json in rows:
+            for path in Database._post_media_paths(file_path, bundle_json):
+                key = Database._media_path_key(path)
+                if key is None or key in file_paths:
+                    continue
+                if key in in_use:
+                    kept += 1
+                    continue
+                file_paths[key] = Database._media_path_on_disk(path)
+
         # Delete files only after the rows are gone so a failure never leaves
         # rows pointing at missing files
-        for path in file_paths:
+        for path in file_paths.values():
             delete_media_file(path)
 
-        logger.info(f"Purged {len(rows)} soft-deleted posts and {len(file_paths)} media files")
+        logger.info(
+            f"Purged {len(rows)} soft-deleted posts and {len(file_paths)} media files"
+            f" ({kept} kept: still used by other posts)"
+        )
         return len(rows)
 
     @staticmethod

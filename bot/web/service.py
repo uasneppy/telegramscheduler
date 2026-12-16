@@ -347,10 +347,11 @@ def _remove_replaced_file(old_path: str, new_path: str) -> None:
 
     The stored value is resolved against DATA_DIR first (legacy rows are
     relative to it), so the file removed is the one the scheduler would have
-    read. The new file is never removed here, whatever the old row said.
+    read. The new file is never removed here, whatever the old row said, and
+    neither is a file another post (even a deleted, restorable one) still uses.
     """
     real = resolve_media_path(old_path)
-    if real is not None and real != os.path.realpath(new_path):
+    if real is not None and real != os.path.realpath(new_path) and not Database.media_file_in_use(real):
         delete_media_file(real)
 
 
