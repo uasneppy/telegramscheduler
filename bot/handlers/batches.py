@@ -189,7 +189,7 @@ async def create_batch_for_channel(query, user, channel_id):
     channel_name = next((c['channel_name'] for c in channels if c['channel_id'] == channel_id), channel_id)
     
     await query.edit_message_text(
-        f"*📦 Create Batch for {channel_name}*\n\n"
+        f"*📦 Create Batch for {escape_markdown(channel_name)}*\n\n"
         "Please send a name for this batch.\n\n"
         "*Examples:*\n"
         "• Morning Posts\n"
@@ -229,7 +229,7 @@ async def handle_batch_name_input(update: Update, user, text: str, session_data:
         await update.message.reply_text(
             f"✅ *Batch Created!*\n\n"
             f"*Name:* {escape_markdown(batch_name)}\n"
-            f"*Channel:* {channel_name}\n\n"
+            f"*Channel:* {escape_markdown(channel_name)}\n\n"
             "Now choose how to add posts:",
             reply_markup=reply_markup,
             parse_mode='Markdown'
@@ -329,7 +329,7 @@ async def show_batch_details(query, user, batch_id):
     posts = Database.get_batch_posts(batch_id, user_id=user.id)
 
     keyboard = []
-    if posts:
+    if any(post['scheduled_time'] is None for post in posts):
         keyboard.append([InlineKeyboardButton("📅 Schedule This Batch", callback_data=f"batch_schedule_{batch_id}")])
     keyboard.extend([
         [InlineKeyboardButton("🗑️ Delete Batch", callback_data=f"batch_delete_{batch_id}")],
@@ -353,12 +353,24 @@ async def show_batch_details(query, user, batch_id):
     await query.edit_message_text(
         f"*📦 Batch Details*\n\n"
         f"*Name:* {escape_markdown(batch['batch_name'])}\n"
-        f"*Channel:* {batch['channel_name']}\n"
+        f"*Channel:* {escape_markdown(batch['channel_name'])}\n"
         f"*Status:* {status_text}\n"
         f"*Posts:* {len(posts)}{post_summary}",
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
+
+def _store_batch_times(batch_id, batch_posts, new_times, user_id):
+    """Give the batch's unscheduled posts new_times, keep the rest, mark it scheduled.
+
+    Database.schedule_batch assigns times to every pending post of the batch
+    in id order (the order get_batch_posts returns), so already-scheduled
+    posts get their own time back.
+    """
+    new_iter = iter(new_times)
+    times = [post['scheduled_time'] if post['scheduled_time'] is not None else next(new_iter)
+             for post in batch_posts]
+    Database.schedule_batch(batch_id, times, user_id=user_id)
 
 async def schedule_single_batch(query, user, batch_id, context=None):
     """Schedule a single batch"""
@@ -369,21 +381,30 @@ async def schedule_single_batch(query, user, batch_id, context=None):
         await query.edit_message_text("❌ Batch not found.")
         return
 
-    posts = Database.get_batch_posts(batch_id, user_id=user.id)
+    batch_posts = Database.get_batch_posts(batch_id, user_id=user.id)
 
-    if not posts:
+    if not batch_posts:
         await query.edit_message_text("❌ No posts in this batch to schedule.")
+        return
+
+    # Only posts without a time get one - pressing the button again must not
+    # schedule the batch a second time
+    posts = [post for post in batch_posts if post['scheduled_time'] is None]
+    if not posts:
+        await query.edit_message_text(
+            "✅ This batch is already scheduled.",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back to Batches", callback_data="batch_list")]])
+        )
         return
 
     # Get scheduling config
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
 
-    # Calculate schedule times
-    from bot.utils import calculate_schedule_times
-    schedule_times = calculate_schedule_times(start_hour, end_hour, interval_hours, len(posts))
+    # Continue after whatever is already scheduled in this channel
+    schedule_times = schedule_all_times(user.id, posts, start_hour, end_hour, interval_hours)
 
     # Schedule the batch
-    Database.schedule_batch(batch_id, schedule_times, user_id=user.id)
+    _store_batch_times(batch_id, batch_posts, schedule_times, user.id)
 
     scheduler = get_shared_scheduler(context)
     post_ids = [post['id'] for post in posts]
@@ -439,7 +460,7 @@ async def batch_finish_handler(update: Update, context: ContextTypes.DEFAULT_TYP
     await update.message.reply_text(
         f"✅ *Batch Complete!*\n\n"
         f"*Batch:* {escape_markdown(batch['batch_name']) if batch else 'Unknown'}\n"
-        f"*Channel:* {batch['channel_name'] if batch else 'Unknown'}\n"
+        f"*Channel:* {escape_markdown(batch['channel_name']) if batch else 'Unknown'}\n"
         f"*Media uploaded:* {len(media_items)}\n\n"
         "What would you like to do next?",
         reply_markup=reply_markup,
@@ -612,18 +633,20 @@ async def schedule_all_batches(query, user, context=None):
     # Compute ONE combined slot sequence and hand out consecutive slots to
     # each batch - scheduling every batch from the same base time would give
     # them all identical slots and post everything simultaneously
-    from bot.utils import calculate_schedule_times
     start_hour, end_hour, interval_hours = Database.get_scheduling_config(user.id)
 
     batch_posts = [(batch, Database.get_batch_posts(batch['id'], user_id=user.id))
                    for batch in pending_batches]
-    total_posts = sum(len(posts) for _batch, posts in batch_posts)
+    # Only posts without a time get one
+    unscheduled = [post for _batch, posts in batch_posts for post in posts if post['scheduled_time'] is None]
+    total_posts = len(unscheduled)
 
     if total_posts == 0:
         await query.edit_message_text("❌ No posts found in the pending batches.")
         return
 
-    all_slots = calculate_schedule_times(start_hour, end_hour, interval_hours, total_posts)
+    # One timeline continuing after what is already scheduled in these channels
+    all_slots = schedule_all_times(user.id, unscheduled, start_hour, end_hour, interval_hours)
     scheduler = get_shared_scheduler(context)
     if not scheduler:
         # Scheduled times are stored in the DB; the monitor job will pick them up
@@ -631,14 +654,15 @@ async def schedule_all_batches(query, user, context=None):
 
     total_scheduled = 0
     slot_index = 0
-    for batch, posts in batch_posts:
+    for batch, all_posts in batch_posts:
+        posts = [post for post in all_posts if post['scheduled_time'] is None]
         if not posts:
             continue
         schedule_times = all_slots[slot_index:slot_index + len(posts)]
         slot_index += len(posts)
 
         # Schedule the batch
-        Database.schedule_batch(batch['id'], schedule_times, user_id=user.id)
+        _store_batch_times(batch['id'], all_posts, schedule_times, user.id)
 
         post_ids = [post['id'] for post in posts]
         if scheduler:
@@ -657,9 +681,6 @@ async def schedule_all_batches(query, user, context=None):
         reply_markup=reply_markup,
         parse_mode='Markdown'
     )
-    
-    # Clear any remaining pending posts from queue after successful batch scheduling
-    Database.clear_queued_posts(user.id)
 
 async def confirm_clear_all_batches(query, user):
     """Confirm clearing all batches"""
