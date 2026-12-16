@@ -25,8 +25,10 @@ from . import scheduling
 from . import uploads
 from . import menu
 from . import misc
+from . import channel_schedule
 
-_modules = [common, dispatch, recurring, batches, channels, editing, scheduling, uploads, menu, misc]
+_modules = [common, dispatch, recurring, batches, channels, editing, scheduling, uploads, menu, misc,
+            channel_schedule]
 
 # Re-export everything at package level (from bot.handlers import X). Only the
 # package gets these names; the submodules import what they need themselves.

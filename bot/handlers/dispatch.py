@@ -124,6 +124,9 @@ async def _dispatch_callback(query, user, data, context):
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
         await handle_channel_callback(query, user, data, context)
+    elif data.startswith("chs_"):
+        # Per-channel posting schedule
+        await handle_channel_schedule_callback(query, user, data, context)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -335,6 +338,7 @@ async def _dispatch_callback(query, user, data, context):
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
 from .batches import handle_batch_callback, handle_batch_mode_callback
+from .channel_schedule import handle_channel_schedule_callback
 from .channels import (
     handle_channel_callback, handle_channel_selection, handle_editposts_channel_selection,
     handle_mode_channel_selection, handle_preview_channel_selection,

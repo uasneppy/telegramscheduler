@@ -68,6 +68,20 @@ def _latest_in(latest_by_channel, channel_ids):
     return max(times) if times else None
 
 
+def next_free_slot(user_id, channel_id, after=None, ignore_post_id=None):
+    """The channel's first slot after `after` (default now) that no other pending
+    post of the channel already takes, or None. Used to suggest a start time."""
+    rules = Database.get_slot_rules(user_id, channel_id)
+    taken = {_as_kyiv(post['scheduled_time']).replace(second=0, microsecond=0)
+             for post in Database.get_pending_posts(user_id, channel_id=channel_id)
+             if post['scheduled_time'] is not None and post['id'] != ignore_post_id}
+    after = after or get_current_kyiv_time()
+    for slot in next_slots(rules, len(taken) + 1, after=after):
+        if slot not in taken:
+            return slot
+    return None
+
+
 def plan_queue_times(user_id, posts, next_slot=False):
     """New times for queued posts, one per post in the same order (None if no slot).
 
@@ -368,6 +382,8 @@ def build_schedule_options(user):
             posts_by_channel[channel_id] = []
         posts_by_channel[channel_id].append(post)
     
+    queued_channels = list(posts_by_channel)
+
     # Build channel info text showing posts per channel
     channel_info = "\n<b>Posts by Channel:</b>\n"
     for channel_id, posts in posts_by_channel.items():
@@ -398,7 +414,7 @@ def build_schedule_options(user):
 📅 <b>Schedule {len(pending_posts)} Posts</b>
 
 <b>Current Settings:</b>
-{describe_schedule_html(user.id, list(posts_by_channel), channels)}
+{describe_schedule_html(user.id, queued_channels, channels)}
 
 {channel_info}
 <b>Preview Schedule:</b>
@@ -1636,7 +1652,9 @@ async def handle_bulk_edit_input(update: Update, user, text: str, session_data: 
     first_day = start_date or (now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1))
     if interval:
         midnight = first_day.replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-        new_schedule_times = next_slots(typed, len(posts_to_update), earliest=midnight, after=now)
+        # From the window that opens on the start date (not the small hours before it)
+        new_schedule_times = next_slots(typed, len(posts_to_update),
+                                        earliest=midnight + timedelta(minutes=typed.start), after=now)
     else:
         new_schedule_times = spread_slots(typed, len(posts_to_update), first_day=first_day, after=now)
     

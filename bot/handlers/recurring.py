@@ -227,7 +227,7 @@ async def handle_recurring_callback(query, user, data, context=None):
     elif action == "start_custom":
         await handle_recurring_start_choice(query, user, "custom", context)
         return
-    elif action in ("start_in1h", "start_today18", "start_tomorrow10"):
+    elif action in ("start_in1h", "start_today18", "start_tomorrow10", "start_slot"):
         await handle_recurring_start_choice(query, user, action.replace("start_", ""), context)
         return
     
@@ -681,6 +681,34 @@ async def handle_bulk_recurring_channel_pick(query, user, channel_id, interval_h
         parse_mode='HTML'
     )
 
+def recurring_slot_suggestion(user_id, session_data):
+    """The next free slot of the recurring post's channel, by its posting schedule, or None."""
+    config = (session_data or {}).get('recurring_config') or {}
+    channel_id = session_data.get('channel_id')
+    post = Database.get_post_by_id(config['post_id']) if config.get('post_id') else None
+    if post and post.get('user_id') == user_id:
+        channel_id = post.get('channel_id') or channel_id
+    if not channel_id:
+        return None
+    return next_free_slot(user_id, channel_id, ignore_post_id=config.get('post_id'))
+
+
+def _start_time_keyboard(user_id, session_data):
+    keyboard = [[InlineKeyboardButton("🚀 Start Now (in 1 minute)", callback_data="recurring_start_now")]]
+    slot = recurring_slot_suggestion(user_id, session_data)
+    if slot is not None:
+        keyboard.append([InlineKeyboardButton(f"⏭ Next free slot ({slot.strftime('%a %d %b %H:%M')})",
+                                              callback_data="recurring_start_slot")])
+    keyboard += [
+        [InlineKeyboardButton("⏱ In 1 hour", callback_data="recurring_start_in1h"),
+         InlineKeyboardButton("🌆 Today 18:00", callback_data="recurring_start_today18")],
+        [InlineKeyboardButton("🌅 Tomorrow 10:00", callback_data="recurring_start_tomorrow10"),
+         InlineKeyboardButton("📅 Custom...", callback_data="recurring_start_custom")],
+        [InlineKeyboardButton("🔙 Back", callback_data="back_to_main")]
+    ]
+    return keyboard
+
+
 async def show_recurring_start_time_options(query, user, config: dict, notice: str = ""):
     """Show start time options for recurring posts, optionally under a notice line."""
     
@@ -713,14 +741,7 @@ async def show_recurring_start_time_options(query, user, config: dict, notice: s
     else:
         end_text = "Never"
     
-    keyboard = [
-        [InlineKeyboardButton("🚀 Start Now (in 1 minute)", callback_data="recurring_start_now")],
-        [InlineKeyboardButton("⏱ In 1 hour", callback_data="recurring_start_in1h"),
-         InlineKeyboardButton("🌆 Today 18:00", callback_data="recurring_start_today18")],
-        [InlineKeyboardButton("🌅 Tomorrow 10:00", callback_data="recurring_start_tomorrow10"),
-         InlineKeyboardButton("📅 Custom...", callback_data="recurring_start_custom")],
-        [InlineKeyboardButton("🔙 Back", callback_data="back_to_main")]
-    ]
+    keyboard = _start_time_keyboard(user.id, merged_session)
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
@@ -767,14 +788,7 @@ async def show_recurring_start_time_options_from_message(update: Update, user, c
     else:
         end_text = "Never"
     
-    keyboard = [
-        [InlineKeyboardButton("🚀 Start Now (in 1 minute)", callback_data="recurring_start_now")],
-        [InlineKeyboardButton("⏱ In 1 hour", callback_data="recurring_start_in1h"),
-         InlineKeyboardButton("🌆 Today 18:00", callback_data="recurring_start_today18")],
-        [InlineKeyboardButton("🌅 Tomorrow 10:00", callback_data="recurring_start_tomorrow10"),
-         InlineKeyboardButton("📅 Custom...", callback_data="recurring_start_custom")],
-        [InlineKeyboardButton("🔙 Back", callback_data="back_to_main")]
-    ]
+    keyboard = _start_time_keyboard(user.id, merged_session)
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await update.message.reply_text(
@@ -827,6 +841,14 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
     if start_type in ("now", "in1h", "today18", "tomorrow10"):
         # Quick presets - no typing needed
         first_post_time = recurring_preset_start_time(start_type, get_current_kyiv_time())
+        await finalize_recurring_post(query, user, session_data, recurring_config, first_post_time, context)
+
+    elif start_type == "slot":
+        # The next free slot of the channel's posting schedule
+        first_post_time = recurring_slot_suggestion(user.id, session_data)
+        if first_post_time is None:
+            await query.answer("No free posting slot found. Pick another start.", show_alert=True)
+            return
         await finalize_recurring_post(query, user, session_data, recurring_config, first_post_time, context)
 
     elif start_type == "custom":
@@ -1919,4 +1941,4 @@ async def handle_recurring_end_date_input(update: Update, user, text: str, sessi
 
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
-from .scheduling import get_shared_scheduler
+from .scheduling import get_shared_scheduler, next_free_slot
