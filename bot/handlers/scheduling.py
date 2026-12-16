@@ -38,6 +38,37 @@ def latest_scheduled_time_in_channels(user_id, channel_ids):
             times.append(latest if latest.tzinfo else get_kyiv_timezone().localize(latest))
     return max(times) if times else None
 
+async def store_and_arm_posts(context, post_ids, schedule_times):
+    """Give the posts their times and arm their jobs; returns the ids actually scheduled.
+
+    The running scheduler stores the times itself (one short transaction, only
+    posts still pending) and returns the ids it scheduled. Without it, or if it
+    fails, the times are stored here and the 5-minute monitor arms the jobs.
+    Posts that joined the queue meanwhile are not touched: nothing is cleared.
+    """
+    if not post_ids:
+        return []
+    times = dict(zip(post_ids, schedule_times))
+    scheduler = get_shared_scheduler(context)
+    if scheduler:
+        try:
+            scheduled = await scheduler.schedule_posts(list(post_ids), list(schedule_times))
+            if isinstance(scheduled, (list, tuple)):
+                return [post_id for post_id in scheduled if post_id in times]
+            return list(post_ids)
+        except Exception as e:
+            logger.warning(f"Scheduler registration failed: {e} - times stored, monitor will arm the jobs")
+    else:
+        logger.error("Shared scheduler unavailable - times stored, relying on the overdue monitor")
+    return Database.set_scheduled_times(list(times.items()))
+
+def _posts_by_channel(posts):
+    """{channel_id: [post, ...]} in the order the posts come."""
+    grouped = {}
+    for post in posts:
+        grouped.setdefault(post['channel_id'], []).append(post)
+    return grouped
+
 def schedule_all_times(user_id, posts, start_hour, end_hour, interval_hours):
     """Slots for "Schedule all" and batch scheduling.
 
@@ -215,27 +246,15 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
             parse_mode='HTML'
         )
     
-    # First, save all scheduled times to database (fast, reliable)
-    conn = Database.get_connection()
-    cursor = conn.cursor()
-    for post_id, scheduled_time in zip(post_ids, schedule_times):
-        cursor.execute(
-            'UPDATE posts SET scheduled_time = ? WHERE id = ? AND user_id = ?',
-            (scheduled_time.isoformat(), post_id, user.id)
-        )
-    conn.commit()
-    conn.close()
-    logger.info(f"Saved {total_posts} post schedule times to database")
-    
-    # Then try to register with APScheduler (monitoring will catch any missed ones)
-    if context and context.application and context.application.bot_data:
-        scheduler = context.application.bot_data.get('scheduler')
-        if scheduler:
-            try:
-                await scheduler.schedule_posts(post_ids, schedule_times)
-                logger.info(f"Successfully registered {total_posts} posts with scheduler")
-            except Exception as e:
-                logger.warning(f"Scheduler registration partial/failed: {e} - monitor will handle remaining")
+    # Store the times and arm the jobs; only the posts scheduled leave the queue
+    scheduled_ids = set(await store_and_arm_posts(context, post_ids, schedule_times))
+    schedule_times = [t for post_id, t in zip(post_ids, schedule_times) if post_id in scheduled_ids]
+    posts_by_channel = _posts_by_channel([post for post in pending_posts if post['id'] in scheduled_ids])
+    total_posts = len(schedule_times)
+    logger.info(f"Scheduled {total_posts} of {len(post_ids)} queued posts")
+    if not schedule_times:
+        await query.edit_message_text("❌ No posts to schedule.")
+        return
     
     # Build summary message showing channels
     channel_summary = ""
@@ -269,12 +288,6 @@ async def execute_scheduling(query, user, context=None, selected_channel_id=None
         await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='HTML')
     except Exception:
         await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='HTML')
-    
-    # Clear only the posts that were just scheduled (channel-specific clearing)
-    # Get the unique channels that were scheduled
-    scheduled_channels = set(post['channel_id'] for post in pending_posts)
-    for channel_id in scheduled_channels:
-        Database.clear_queued_posts(user.id, channel_id)
     
     # Reset user session
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -334,27 +347,15 @@ async def execute_next_slot_scheduling(query, user, context=None):
             parse_mode='HTML'
         )
     
-    # First, save all scheduled times to database (fast, reliable)
-    conn = Database.get_connection()
-    cursor = conn.cursor()
-    for post_id, scheduled_time in zip(post_ids, schedule_times):
-        cursor.execute(
-            'UPDATE posts SET scheduled_time = ? WHERE id = ? AND user_id = ?',
-            (scheduled_time.isoformat(), post_id, user.id)
-        )
-    conn.commit()
-    conn.close()
-    logger.info(f"Saved {total_posts} post schedule times to database (next slot)")
-    
-    # Then try to register with APScheduler (monitoring will catch any missed ones)
-    if context and context.application and context.application.bot_data:
-        scheduler = context.application.bot_data.get('scheduler')
-        if scheduler:
-            try:
-                await scheduler.schedule_posts(post_ids, schedule_times)
-                logger.info(f"Successfully registered {total_posts} posts with scheduler (next slot)")
-            except Exception as e:
-                logger.warning(f"Scheduler registration partial/failed: {e} - monitor will handle remaining")
+    # Store the times and arm the jobs; only the posts scheduled leave the queue
+    scheduled_ids = set(await store_and_arm_posts(context, post_ids, schedule_times))
+    schedule_times = [t for post_id, t in zip(post_ids, schedule_times) if post_id in scheduled_ids]
+    posts_by_channel = _posts_by_channel([post for post in pending_posts if post['id'] in scheduled_ids])
+    total_posts = len(schedule_times)
+    logger.info(f"Scheduled {total_posts} of {len(post_ids)} queued posts (next slot)")
+    if not schedule_times:
+        await query.edit_message_text("❌ No posts to schedule.")
+        return
     
     # Build summary message showing channels
     channel_summary = ""
@@ -402,12 +403,6 @@ async def execute_next_slot_scheduling(query, user, context=None):
         await query.edit_message_text(msg, reply_markup=done_nav, parse_mode='HTML')
     except Exception:
         await query.message.reply_text(msg, reply_markup=done_nav, parse_mode='HTML')
-    
-    # Clear only the posts that were just scheduled (channel-specific clearing)
-    # Get the unique channels that were scheduled
-    scheduled_channels = set(post['channel_id'] for post in pending_posts)
-    for channel_id in scheduled_channels:
-        Database.clear_queued_posts(user.id, channel_id)
     
     # Reset user session
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -580,39 +575,20 @@ async def handle_date_input(update: Update, user, text: str, session_data: dict,
 async def execute_custom_date_scheduling(update: Update, user, pending_posts: list, schedule_times: list, context=None):
     """Execute scheduling with custom dates"""
     try:
-        scheduler = get_shared_scheduler(context)
-        if not scheduler:
-            # Scheduled times are stored in the DB; the monitor job will pick them up
-            logger.error("Shared scheduler unavailable in execute_custom_date_scheduling - relying on overdue monitor")
-
-        # Prepare post IDs and schedule times for batch scheduling
-        post_ids = []
-        valid_schedule_times = []
-
-        for i, post in enumerate(pending_posts):
-            if i < len(schedule_times):
-                scheduled_time = schedule_times[i]
-
-                # Update the post with the scheduled time
-                Database.update_post_schedule(post['id'], scheduled_time, user_id=user.id)
-
-                # Add to batch scheduling lists
-                post_ids.append(post['id'])
-                valid_schedule_times.append(scheduled_time)
-
-        # Schedule all posts at once using the scheduler
-        if scheduler and post_ids and valid_schedule_times:
-            await scheduler.schedule_posts(post_ids, valid_schedule_times)
+        # Store the times and arm the jobs; only the posts scheduled leave the queue
+        post_ids = [post['id'] for post in pending_posts[:len(schedule_times)]]
+        scheduled_ids = set(await store_and_arm_posts(context, post_ids, schedule_times[:len(post_ids)]))
+        schedule_times = [t for post_id, t in zip(post_ids, schedule_times) if post_id in scheduled_ids]
+        pending_posts = [post for post in pending_posts if post['id'] in scheduled_ids]
+        if not pending_posts:
+            await update.message.reply_text("❌ No posts to schedule.")
+            Database.update_user_session(user.id, BotStates.IDLE)
+            return
         
         # Get channels for summary
         channels = Database.get_user_channels(user.id)
         channel_summary = ""
-        posts_by_channel = {}
-        for post in pending_posts:
-            channel_id = post['channel_id']
-            if channel_id not in posts_by_channel:
-                posts_by_channel[channel_id] = []
-            posts_by_channel[channel_id].append(post)
+        posts_by_channel = _posts_by_channel(pending_posts)
         
         for channel_id, posts in posts_by_channel.items():
             channel = next((ch for ch in channels if ch['channel_id'] == channel_id), None)
@@ -625,12 +601,6 @@ async def execute_custom_date_scheduling(update: Update, user, pending_posts: li
             f"Schedule:\n{format_schedule_summary(schedule_times)}\n"
             f"You'll receive notifications when each post is published."
         )
-        
-        # Clear only the posts that were just scheduled (channel-specific clearing)
-        # Get the unique channels that were scheduled
-        scheduled_channels = set(post['channel_id'] for post in pending_posts)
-        for channel_id in scheduled_channels:
-            Database.clear_queued_posts(user.id, channel_id)
         
         # Reset user session
         Database.update_user_session(user.id, BotStates.IDLE)
