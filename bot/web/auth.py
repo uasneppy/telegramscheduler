@@ -167,7 +167,11 @@ def purge_expired(now=None) -> int:
 
 
 class LoginRateLimiter:
-    """Global failed-login limiter: `limit` failures within `window_seconds` block sign-in.
+    """Global failed-login counter: `limit` failures within `window_seconds` mark a flood.
+
+    During a flood further bad attempts are answered 429 without a log line each.
+    It never blocks a valid token (see server._login): a global block would let
+    anyone lock the owner out.
 
     Only the most recent `limit` failure times are kept, so memory stays bounded
     however many attempts arrive. Failures registered while blocked extend the

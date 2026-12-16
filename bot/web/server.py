@@ -216,7 +216,17 @@ async def _session_middleware(request: web.Request, handler):
     session_id = request.cookies.get(SESSION_COOKIE)
     user_id = await asyncio.to_thread(auth.get_session_user, session_id) if session_id else None
     if user_id is not None and user_id not in request.app["allowed"]:
-        raise WebError(403, "forbidden", "This account may no longer use the board.")
+        # The account was taken off the allowlist: end its session for good, so
+        # re-adding it later does not bring this browser back signed in. Sign-out
+        # still works (as a signed-out request); everything else is refused.
+        await asyncio.to_thread(auth.delete_session, session_id)
+        logger.info("Web board session ended: user %s is no longer allowed", user_id)
+        if request.path == "/logout":
+            user_id = None
+        else:
+            response = _json_error(403, "forbidden", "This account may no longer use the board.")
+            response.del_cookie(SESSION_COOKIE, path="/")
+            return response
     if user_id is None and _is_api(request.path):
         raise WebError(401, "unauthorized", "Not signed in. Send /web to the bot in Telegram.")
     _set_key(request, "user_id", user_id)
@@ -295,12 +305,12 @@ async def _login_page(request: web.Request) -> web.Response:
 
 
 async def _login(request: web.Request) -> web.Response:
+    # The token is checked first, so a valid link always signs in: a flood of bad
+    # attempts (anyone can send them, Origin header and all) must not lock the
+    # owner out. The limiter only changes the answer to further *bad* attempts
+    # (429 instead of 401, and no log line each) while the flood lasts. Guessing
+    # is not a real threat anyway: tokens are 256-bit, single use and live 5 minutes.
     limiter: auth.LoginRateLimiter = request.app["limiter"]
-    if limiter.is_blocked():
-        return _message_page(
-            429, "Too many attempts",
-            "Too many failed sign-in attempts. Wait a few minutes, then send /web to the bot again.",
-        )
     try:
         token = (await request.post()).get("t")
     except (ValueError, LookupError):
@@ -309,7 +319,13 @@ async def _login(request: web.Request) -> web.Response:
         token = None
     user_id = await asyncio.to_thread(auth.consume_login_token, token)
     if user_id is None:
+        flooded = limiter.is_blocked()
         limiter.register_failure()
+        if flooded:
+            return _message_page(
+                429, "Too many attempts",
+                "Too many failed sign-in attempts. Send /web to the bot in Telegram to get a new link.",
+            )
         logger.warning("Web board sign-in failed: invalid, used or expired link")
         return _message_page(
             401, "Sign-in link not valid",
