@@ -8,9 +8,9 @@ from datetime import datetime
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
 from ..utils import escape_markdown, generate_unique_filename, save_media
+from ..states import BotStates
 from .common import (
     caption_length_error, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
     is_storage_quota_error, logger,

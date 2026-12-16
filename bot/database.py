@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import List, Dict, Optional, Tuple
 
 from config import DATABASE_PATH, UPLOADS_DIR
+from .states import BotStates
 from .utils import get_kyiv_timezone
 
 logger = logging.getLogger(__name__)
@@ -1323,7 +1324,7 @@ class Database:
             session_data = json.loads(row[1]) if row[1] else {}
             return mode, session_data
         
-        return 'idle', {}
+        return BotStates.IDLE, {}
     
     @staticmethod
     def _clear_pending_posts(user_id: int, scheduled: bool, mode: Optional[int] = None,
@@ -2047,7 +2048,7 @@ class Database:
         # Get session info
         cursor.execute('SELECT current_mode, session_data FROM user_sessions WHERE user_id = ?', (user_id,))
         session_row = cursor.fetchone()
-        current_mode = session_row[0] if session_row else 'idle'
+        current_mode = session_row[0] if session_row else BotStates.IDLE
         session_data = session_row[1] if session_row else '{}'
         
         # Get recurring posts count

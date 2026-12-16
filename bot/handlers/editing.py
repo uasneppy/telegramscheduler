@@ -8,10 +8,10 @@ from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
 from ..database import Database
 from ..utils import escape_markdown, get_current_kyiv_time, get_kyiv_timezone, get_media_icon
+from ..states import BotStates
 from .common import caption_length_error, discard_unused_upload, entities_to_json, logger
 
 
@@ -966,7 +966,7 @@ Choose an action or navigate to another post:
 """
     
     # Store editing state for text input handling
-    Database.update_user_session(user.id, "editing_caption", {
+    Database.update_user_session(user.id, BotStates.EDITING_CAPTION, {
         'channel_id': channel_id,
         'post_index': post_index,
         'post_id': post['id']
@@ -1033,7 +1033,7 @@ To remove the caption entirely, send: *REMOVE*
 """
     
     # Set user state to await caption input
-    Database.update_user_session(user.id, "awaiting_caption_input", {
+    Database.update_user_session(user.id, BotStates.AWAITING_CAPTION_INPUT, {
         'channel_id': channel_id,
         'post_index': post_index,
         'post_id': post['id']
@@ -1177,7 +1177,7 @@ Choose an action or navigate to another post:
 """
     
     # Store editing state for text input handling
-    Database.update_user_session(user.id, "editing_caption", {
+    Database.update_user_session(user.id, BotStates.EDITING_CAPTION, {
         'channel_id': channel_id,
         'post_index': post_index,
         'post_id': post['id']

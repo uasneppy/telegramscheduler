@@ -4,9 +4,9 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
 from ..utils import escape_markdown, get_current_kyiv_time
+from ..states import BotStates
 from .common import caption_length_error, discard_session_uploads, logger, NOTIFY_MODE_LABELS
 
 
@@ -57,35 +57,35 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await handle_description_input(update, user, text, session_data, context)
     elif mode in [BotStates.WAITING_CHANNEL_ID, BotStates.WAITING_CHANNEL_NAME]:
         await handle_channel_input(update, user, text, session_data)
-    elif mode == "waiting_channel_signature":
+    elif mode == BotStates.WAITING_CHANNEL_SIGNATURE:
         await handle_channel_signature_input(update, user, text, session_data)
-    elif mode == "waiting_recurring_hours":
+    elif mode == BotStates.WAITING_RECURRING_HOURS:
         await handle_recurring_hours_input(update, user, text, session_data)
-    elif mode == "waiting_recurring_count":
+    elif mode == BotStates.WAITING_RECURRING_COUNT:
         await handle_recurring_count_input(update, user, text, session_data)
-    elif mode == "waiting_recurring_date":
+    elif mode == BotStates.WAITING_RECURRING_DATE:
         await handle_recurring_date_input(update, user, text, session_data)
-    elif mode == "waiting_recurring_start_time":
+    elif mode == BotStates.WAITING_RECURRING_START_TIME:
         handled = await handle_recurring_start_time_input(update, user, text, session_data, context)
         if handled:
             return
-    elif mode == 'RECURRING_EDIT_CAPTION':
+    elif mode == BotStates.RECURRING_EDIT_CAPTION:
         handled = await handle_recurring_caption_input(update, user, text, session_data)
         if handled:
             return
-    elif mode == 'RECURRING_EDIT_END_DATE':
+    elif mode == BotStates.RECURRING_EDIT_END_DATE:
         handled = await handle_recurring_end_date_input(update, user, text, session_data)
         if handled:
             return
     elif mode == BotStates.WAITING_BULK_EDIT_INPUT:
         await handle_bulk_edit_input(update, user, text, session_data, context)
-    elif mode == "waiting_backup_name":
+    elif mode == BotStates.WAITING_BACKUP_NAME:
         await handle_backup_name_input(update, user, text)
-    elif mode == "awaiting_reschedule_settings":
+    elif mode == BotStates.AWAITING_RESCHEDULE_SETTINGS:
         await handle_reschedule_settings_input(update, user, text, context)
     elif mode == BotStates.WAITING_CAPTION_EDIT:
         await handle_caption_edit_input(update, user, text, session_data)
-    elif mode == "awaiting_caption_input":
+    elif mode == BotStates.AWAITING_CAPTION_INPUT:
         await handle_new_caption_input(update, user, text, session_data)
     elif mode in [BotStates.EDIT_POST_CAPTION, BotStates.EDIT_POST_SCHEDULE]:
         # Handle comprehensive post editing inputs
@@ -919,7 +919,7 @@ async def handle_backup_callback(query, user, data):
     
     if data == "backup_create":
         # Set state to wait for backup name
-        Database.update_user_session(user.id, "waiting_backup_name")
+        Database.update_user_session(user.id, BotStates.WAITING_BACKUP_NAME)
         await query.edit_message_text(
             "📦 *Create New Backup*\n\n"
             "Enter a name for your backup:\n\n"

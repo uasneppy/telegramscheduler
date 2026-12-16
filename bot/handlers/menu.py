@@ -6,9 +6,9 @@ from datetime import datetime
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
 from ..utils import escape_markdown, get_kyiv_timezone, get_media_icon
+from ..states import BotStates
 from .common import BOT_STARTED_AT, logger
 
 

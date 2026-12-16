@@ -4,17 +4,10 @@ import json
 import logging
 from datetime import datetime
 
-from config import BotStates
 from ..database import Database
 from ..utils import delete_media_file
 
 logger = logging.getLogger(__name__)
-
-# Ensure BotStates is properly imported at module level
-if not hasattr(BotStates, 'WAITING_BULK_EDIT_INPUT'):
-    logger.error("BotStates.WAITING_BULK_EDIT_INPUT not found - check config.py")
-    # Add fallback
-    BotStates.WAITING_BULK_EDIT_INPUT = "waiting_bulk_edit_input"
 
 BOT_STARTED_AT = datetime.now()
 

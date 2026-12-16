@@ -4,8 +4,8 @@
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
+from ..states import BotStates
 from .common import discard_session_uploads, logger
 
 

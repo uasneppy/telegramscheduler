@@ -5,9 +5,9 @@ from datetime import datetime
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
 from ..utils import escape_markdown, get_media_icon
+from ..states import BotStates
 from .common import discard_session_uploads, logger
 
 
@@ -442,7 +442,7 @@ async def handle_channel_callback(query, user, data):
             await query.edit_message_text("❌ You don't have access to this channel.")
             return
         current = Database.get_channel_signature(user.id, channel_id)
-        Database.update_user_session(user.id, "waiting_channel_signature", {'signature_channel_id': channel_id})
+        Database.update_user_session(user.id, BotStates.WAITING_CHANNEL_SIGNATURE, {'signature_channel_id': channel_id})
         current_text = f"*Current signature:*\n{escape_markdown(current)}\n\n" if current else "No signature set yet.\n\n"
         await query.edit_message_text(
             f"✍️ *Signature for this channel*\n\n"

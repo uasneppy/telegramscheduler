@@ -65,31 +65,5 @@ try:
 except ValueError:
     MAX_USER_STORAGE_MB = 2048
 
-# Bot states
-class BotStates:
-    IDLE = "idle"
-    MODE1_PHOTOS = "mode1_photos"
-    MODE2_PHOTOS = "mode2_photos"
-    MODE2_DESCRIPTION = "mode2_description"
-    WAITING_SCHEDULE_INPUT = "waiting_schedule_input"
-    WAITING_DATE_INPUT = "waiting_date_input"
-    WAITING_DESCRIPTION_INPUT = "waiting_description_input"
-    WAITING_CHANNEL_ID = "waiting_channel_id"
-    WAITING_CHANNEL_NAME = "waiting_channel_name"
-    RECURRING_MODE = "recurring_mode"
-    RECURRING_DESCRIPTION = "recurring_description"
-    RECURRING_SCHEDULE = "recurring_schedule"
-    BATCH_MODE1_PHOTOS = "batch_mode1_photos"
-    BATCH_MODE2_PHOTOS = "batch_mode2_photos"
-    BATCH_MODE2_DESCRIPTION = "batch_mode2_description"
-    WAITING_BATCH_NAME = "waiting_batch_name"
-    MULTI_BATCH_MENU = "multi_batch_menu"
-    WAITING_BULK_EDIT_INPUT = "waiting_bulk_edit_input"
-    PREVIEW_MODE = "preview_mode"
-    MODE3_UPLOADING = "mode3_uploading"
-    MODE3_CAPTIONING = "mode3_captioning"
-    EDIT_POSTS_MENU = "edit_posts_menu"
-    EDIT_POST_CAPTION = "edit_post_caption"
-    EDIT_POST_MEDIA = "edit_post_media"
-    EDIT_POST_SCHEDULE = "edit_post_schedule"
-    WAITING_CAPTION_EDIT = "waiting_caption_edit"
+# Conversation states live in bot/states.py; the name stays importable from here.
+from bot.states import BotStates  # noqa: E402,F401

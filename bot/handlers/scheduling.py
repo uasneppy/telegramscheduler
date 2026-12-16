@@ -5,7 +5,6 @@ from datetime import datetime, timedelta
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
-from config import BotStates
 from ..database import Database
 from ..utils import (
     calculate_custom_date_schedule, calculate_evenly_distributed_schedule,
@@ -13,6 +12,7 @@ from ..utils import (
     generate_mini_calendar, get_calendar_navigation_dates, get_current_kyiv_time, get_kyiv_timezone,
     get_media_icon, parse_bulk_edit_input, parse_date_input, parse_schedule_input,
 )
+from ..states import BotStates
 from .common import logger
 
 
@@ -1988,7 +1988,7 @@ No pending posts were found to reschedule.
             
     elif action == "custom":
         # Set user state for custom reschedule input  
-        Database.update_user_session(user.id, "awaiting_reschedule_settings", {})
+        Database.update_user_session(user.id, BotStates.AWAITING_RESCHEDULE_SETTINGS, {})
         
         keyboard = [
             [InlineKeyboardButton("🔙 Cancel", callback_data="main_reschedule")]
@@ -2059,7 +2059,7 @@ async def handle_reschedule_settings_input(update, user, text, context):
             return
         
         # Clear user session
-        Database.update_user_session(user.id, "idle", {})
+        Database.update_user_session(user.id, BotStates.IDLE, {})
         
         scheduler = context.bot_data.get('scheduler')
 
@@ -2118,7 +2118,7 @@ No pending posts were found to reschedule.
         )
     except Exception as e:
         # Clear user session
-        Database.update_user_session(user.id, "idle", {})
+        Database.update_user_session(user.id, BotStates.IDLE, {})
         
         keyboard = [
             [InlineKeyboardButton("🔙 Back to Menu", callback_data="back_to_main")]

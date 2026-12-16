@@ -6,9 +6,9 @@ from datetime import datetime, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MessageEntity, Update
 
-from config import BotStates
 from ..database import Database, serialize_dt
 from ..utils import escape_markdown, get_current_kyiv_time, get_kyiv_timezone
+from ..states import BotStates, RecurringSetup
 from .common import caption_length_error, logger
 
 
@@ -244,7 +244,7 @@ async def handle_recurring_callback(query, user, data, context=None):
                 interval_hours = 168
             elif schedule_type == "custom":
                 # Handle custom interval for specific recurring post
-                Database.update_user_session(user.id, "waiting_recurring_hours", {
+                Database.update_user_session(user.id, BotStates.WAITING_RECURRING_HOURS, {
                     "action": "schedule_custom", 
                     "post_id": post_id
                 })
@@ -304,10 +304,10 @@ async def handle_recurring_callback(query, user, data, context=None):
             if len(parts) >= 3:
                 # Has post_id
                 post_id = int(parts[2])
-                Database.update_user_session(user.id, "waiting_recurring_count", {
+                Database.update_user_session(user.id, BotStates.WAITING_RECURRING_COUNT, {
                     "interval_hours": interval_hours, 
                     "post_id": post_id,
-                    "mode": "individual_with_id"
+                    "mode": RecurringSetup.INDIVIDUAL_WITH_ID
                 })
                 await query.edit_message_text(
                     f"🔢 *Set Post Count Limit*\n\n"
@@ -323,9 +323,9 @@ async def handle_recurring_callback(query, user, data, context=None):
                 )
             else:
                 # No post_id - bulk recurring for the queue (from /schedule)
-                Database.update_user_session(user.id, "waiting_recurring_count", {
+                Database.update_user_session(user.id, BotStates.WAITING_RECURRING_COUNT, {
                     "interval_hours": interval_hours, 
-                    "mode": "bulk"
+                    "mode": RecurringSetup.BULK
                 })
                 await query.edit_message_text(
                     f"🔢 *Set Post Count Limit*\n\n"
@@ -349,10 +349,10 @@ async def handle_recurring_callback(query, user, data, context=None):
             if len(parts) >= 3:
                 # Has post_id
                 post_id = int(parts[2])
-                Database.update_user_session(user.id, "waiting_recurring_date", {
+                Database.update_user_session(user.id, BotStates.WAITING_RECURRING_DATE, {
                     "interval_hours": interval_hours, 
                     "post_id": post_id,
-                    "mode": "individual_with_id"
+                    "mode": RecurringSetup.INDIVIDUAL_WITH_ID
                 })
                 await query.edit_message_text(
                     f"📅 *Set End Date*\n\n"
@@ -368,9 +368,9 @@ async def handle_recurring_callback(query, user, data, context=None):
                 )
             else:
                 # No post_id - bulk recurring for the queue (from /schedule)
-                Database.update_user_session(user.id, "waiting_recurring_date", {
+                Database.update_user_session(user.id, BotStates.WAITING_RECURRING_DATE, {
                     "interval_hours": interval_hours, 
-                    "mode": "bulk"
+                    "mode": RecurringSetup.BULK
                 })
                 await query.edit_message_text(
                     f"📅 *Set End Date*\n\n"
@@ -400,7 +400,7 @@ async def handle_recurring_callback(query, user, data, context=None):
                     'end_type': 'never',
                     'recurring_count': None,
                     'recurring_end_date': None,
-                    'mode': 'individual_with_id'
+                    'mode': RecurringSetup.INDIVIDUAL_WITH_ID
                 })
             else:
                 # No post_id - bulk recurring for the queue (from /schedule)
@@ -430,7 +430,7 @@ async def handle_recurring_callback(query, user, data, context=None):
         interval_text = "168 hours (weekly)"
     elif action == "custom":
         session_data = {"action": "recurring_setup"}
-        Database.update_user_session(user.id, "waiting_recurring_hours", session_data)
+        Database.update_user_session(user.id, BotStates.WAITING_RECURRING_HOURS, session_data)
         await query.edit_message_text(
             "🕰️ *Custom Interval*\n\n"
             "Enter the number of hours between posts (1-168):\n\n"
@@ -576,7 +576,7 @@ async def show_bulk_recurring_channel_choice(send, user, interval_hours, recurri
         end_token = "never"
         end_text = "Never (manual stop)"
 
-    Database.update_user_session(user.id, "RECURRING_BULK_CHANNEL", {
+    Database.update_user_session(user.id, BotStates.RECURRING_BULK_CHANNEL, {
         'interval_hours': interval_hours,
         'recurring_count': recurring_count,
         'recurring_end_date': serialize_dt(recurring_end_date),
@@ -615,7 +615,7 @@ async def handle_bulk_recurring_channel_pick(query, user, channel_id, interval_h
     recurring_end_date = None
     if end_token != "never":
         mode, session_data = Database.get_user_session(user.id)
-        if mode != "RECURRING_BULK_CHANNEL" or session_data.get('interval_hours') != interval_hours:
+        if mode != BotStates.RECURRING_BULK_CHANNEL or session_data.get('interval_hours') != interval_hours:
             await query.answer("Session expired. Please start again.", show_alert=True)
             return
         recurring_count = session_data.get('recurring_count')
@@ -672,7 +672,7 @@ async def show_recurring_start_time_options(query, user, config: dict):
     merged_session = {**current_session, 'recurring_config': config}
     
     # Store the merged session
-    Database.update_user_session(user.id, "RECURRING_START_TIME", merged_session)
+    Database.update_user_session(user.id, BotStates.RECURRING_START_TIME, merged_session)
     
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
@@ -725,7 +725,7 @@ async def show_recurring_start_time_options_from_message(update: Update, user, c
     merged_session = {**current_session, 'recurring_config': config}
     
     # Store the merged session
-    Database.update_user_session(user.id, "RECURRING_START_TIME", merged_session)
+    Database.update_user_session(user.id, BotStates.RECURRING_START_TIME, merged_session)
     
     current_time = get_current_kyiv_time()
     interval_hours = config.get('interval_hours', 24)
@@ -797,7 +797,7 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
     from datetime import timedelta
     
     mode, session_data = Database.get_user_session(user.id)
-    if mode != 'RECURRING_START_TIME':
+    if mode != BotStates.RECURRING_START_TIME:
         await query.answer("Session expired. Please start again.")
         return
     
@@ -812,7 +812,7 @@ async def handle_recurring_start_choice(query, user, start_type: str, context=No
     elif start_type == "custom":
         # Ask for custom datetime input
         current_time = get_current_kyiv_time()
-        Database.update_user_session(user.id, "waiting_recurring_start_time", session_data)
+        Database.update_user_session(user.id, BotStates.WAITING_RECURRING_START_TIME, session_data)
         
         await query.edit_message_text(
             f"📅 *Set Start Date & Time*\n\n"
@@ -922,7 +922,7 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
     mode = recurring_config.get('mode')
     
     # Handle existing post (from individual mode with post_id)
-    if post_id and mode == 'individual_with_id':
+    if post_id and mode == RecurringSetup.INDIVIDUAL_WITH_ID:
         try:
             recurring_end_date = _as_kyiv_datetime(recurring_end_date)
             if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
@@ -991,7 +991,7 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
     mode = recurring_config.get('mode')
     
     # Handle existing post (from individual mode with post_id)
-    if post_id and mode == 'individual_with_id':
+    if post_id and mode == RecurringSetup.INDIVIDUAL_WITH_ID:
         try:
             recurring_end_date = _as_kyiv_datetime(recurring_end_date)
             if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
@@ -1095,7 +1095,7 @@ Choose end condition:
             
             await update.message.reply_text(message, reply_markup=reply_markup, parse_mode='Markdown')
             # Keep session with post_id for the flow
-            Database.update_user_session(user.id, "RECURRING_END_CONDITION", {
+            Database.update_user_session(user.id, BotStates.RECURRING_END_CONDITION, {
                 "post_id": post_id,
                 "interval_hours": hours
             })
@@ -1165,7 +1165,7 @@ async def handle_recurring_count_input(update: Update, user, text: str, session_
     interval_hours = session_data.get('interval_hours')
     mode = session_data.get('mode')
 
-    if mode == 'individual_with_id':
+    if mode == RecurringSetup.INDIVIDUAL_WITH_ID:
         # One post: ask when it should start (it is scheduled from that button)
         config = {
             'interval_hours': interval_hours,
@@ -1235,7 +1235,7 @@ async def handle_recurring_date_input(update: Update, user, text: str, session_d
     interval_hours = session_data.get('interval_hours')
     mode = session_data.get('mode')
 
-    if mode == 'individual_with_id':
+    if mode == RecurringSetup.INDIVIDUAL_WITH_ID:
         # One post: ask when it should start (it is scheduled from that button)
         config = {
             'interval_hours': interval_hours,
@@ -1322,7 +1322,7 @@ async def handle_recurring_channel_posts(query, user, channel_id: str):
             'current_index': 0,
             'channel_id': channel_id
         }
-        Database.update_user_session(user.id, 'RECURRING_MANAGE', session_data)
+        Database.update_user_session(user.id, BotStates.RECURRING_MANAGE, session_data)
         
         await show_recurring_post_detail(query, user, posts[0], 0, len(posts))
         
@@ -1413,7 +1413,7 @@ async def handle_recurring_navigation(query, user, new_index: int):
     """Handle navigation between recurring posts"""
     try:
         mode, session_data = Database.get_user_session(user.id)
-        if mode != 'RECURRING_MANAGE':
+        if mode != BotStates.RECURRING_MANAGE:
             await query.answer("Session expired. Please start again.")
             return
         
@@ -1424,7 +1424,7 @@ async def handle_recurring_navigation(query, user, new_index: int):
             return
         
         session_data['current_index'] = new_index
-        Database.update_user_session(user.id, 'RECURRING_MANAGE', session_data)
+        Database.update_user_session(user.id, BotStates.RECURRING_MANAGE, session_data)
         
         post_id = post_ids[new_index]
         posts = Database.get_user_recurring_posts(user.id, session_data.get('channel_id'))
@@ -1531,7 +1531,7 @@ async def handle_recurring_edit_caption(query, user, post_id: int):
             'editing_recurring_id': post_id,
             'editing_type': 'caption'
         }
-        Database.update_user_session(user.id, 'RECURRING_EDIT_CAPTION', session_data)
+        Database.update_user_session(user.id, BotStates.RECURRING_EDIT_CAPTION, session_data)
         
         keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"recur_back_{post_id}")]]
         reply_markup = InlineKeyboardMarkup(keyboard)
@@ -1648,7 +1648,7 @@ async def handle_recurring_set_end(query, user, post_id: int, end_type: str, con
                 'editing_recurring_id': post_id,
                 'editing_type': 'end_date'
             }
-            Database.update_user_session(user.id, 'RECURRING_EDIT_END_DATE', session_data)
+            Database.update_user_session(user.id, BotStates.RECURRING_EDIT_END_DATE, session_data)
             
             keyboard = [[InlineKeyboardButton("❌ Cancel", callback_data=f"recur_back_{post_id}")]]
             reply_markup = InlineKeyboardMarkup(keyboard)
