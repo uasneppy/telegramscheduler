@@ -502,6 +502,16 @@ def _as_kyiv_datetime(value):
     return parsed
 
 
+def end_before_start_notice(recurring_end_date, start_time, what="first post"):
+    """Refusal text when a recurring end date is not after its start, else None."""
+    end = _as_kyiv_datetime(recurring_end_date)
+    if end is None or start_time is None or end > start_time:
+        return None
+    relation = "before" if end < start_time else "at the same time as"
+    return (f"❌ The end date ({end.strftime('%Y-%m-%d %H:%M')}) is {relation} the {what} "
+            f"({start_time.strftime('%Y-%m-%d %H:%M')}).")
+
+
 def setup_recurring_posts_direct(user, interval_hours, recurring_count=None, recurring_end_date=None,
                                  channel_id=None):
     """Turn the user's queued (unscheduled) posts for one channel into recurring posts.
@@ -627,6 +637,12 @@ async def handle_bulk_recurring_channel_pick(query, user, channel_id, interval_h
             await query.answer("Session expired. Please start again.", show_alert=True)
             return
 
+    notice = end_before_start_notice(recurring_end_date, get_current_kyiv_time() + timedelta(minutes=1))
+    if notice:
+        Database.update_user_session(user.id, BotStates.IDLE)
+        await query.edit_message_text(f"{notice}\n\nPlease start again with a later end date.")
+        return
+
     post_ids, times = setup_recurring_posts_direct(
         user, interval_hours, recurring_count, recurring_end_date, channel_id=channel_id)
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -665,8 +681,8 @@ async def handle_bulk_recurring_channel_pick(query, user, channel_id, interval_h
         parse_mode='HTML'
     )
 
-async def show_recurring_start_time_options(query, user, config: dict):
-    """Show start time options for recurring posts"""
+async def show_recurring_start_time_options(query, user, config: dict, notice: str = ""):
+    """Show start time options for recurring posts, optionally under a notice line."""
     
     # Get current session data to preserve media info
     current_mode, current_session = Database.get_user_session(user.id)
@@ -708,6 +724,7 @@ async def show_recurring_start_time_options(query, user, config: dict):
     reply_markup = InlineKeyboardMarkup(keyboard)
     
     await query.edit_message_text(
+        (f"{notice}\n\n" if notice else "") +
         f"⏰ <b>When should the first post be sent?</b>\n\n"
         f"<b>Interval:</b> Every {interval_text}\n"
         f"<b>End condition:</b> {end_text}\n"
@@ -934,6 +951,11 @@ async def finalize_recurring_post(query, user, session_data: dict, recurring_con
     
     # Handle existing post (from individual mode with post_id)
     if post_id and mode == RecurringSetup.INDIVIDUAL_WITH_ID:
+        notice = end_before_start_notice(recurring_end_date, first_post_time)
+        if notice:
+            await show_recurring_start_time_options(
+                query, user, recurring_config, notice=f"{notice} Pick an earlier start:")
+            return
         try:
             recurring_end_date = _as_kyiv_datetime(recurring_end_date)
             if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
@@ -1003,6 +1025,10 @@ async def finalize_recurring_post_from_message(update: Update, user, session_dat
     
     # Handle existing post (from individual mode with post_id)
     if post_id and mode == RecurringSetup.INDIVIDUAL_WITH_ID:
+        notice = end_before_start_notice(recurring_end_date, first_post_time)
+        if notice:
+            await update.message.reply_text(f"{notice}\n\nPlease enter an earlier start time:")
+            return
         try:
             recurring_end_date = _as_kyiv_datetime(recurring_end_date)
             if not _make_post_recurring(user, post_id, interval_hours, recurring_count,
@@ -1861,6 +1887,13 @@ async def handle_recurring_end_date_input(update: Update, user, text: str, sessi
             f"Current time: {current_time.strftime('%Y-%m-%d %H:%M')} (Kyiv)",
             parse_mode='HTML'
         )
+        return True
+    
+    post = Database.get_post_by_id(post_id)
+    next_run = post['scheduled_time'] if post and post['user_id'] == user.id else None
+    notice = end_before_start_notice(end_date, next_run, what="next post")
+    if notice:
+        await update.message.reply_text(f"{notice}\n\nPlease enter a later end date:")
         return True
     
     success = Database.update_recurring_post_end_condition(post_id, None, end_date, user_id=user.id)
