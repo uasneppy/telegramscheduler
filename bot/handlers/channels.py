@@ -266,7 +266,8 @@ async def channels_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard.append([InlineKeyboardButton("📋 View All Channels", callback_data="channels_list")])
         keyboard.append([InlineKeyboardButton("➕ Add New Channel", callback_data="channels_add"),
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
-        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures")])
+        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
+                         InlineKeyboardButton("⚙️ Publishing options", callback_data="chopt_list")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     
@@ -698,7 +699,8 @@ async def channels_handler_inline(query, user):
         keyboard.append([InlineKeyboardButton("📋 View All Channels", callback_data="channels_list")])
         keyboard.append([InlineKeyboardButton("➕ Add New Channel", callback_data="channels_add"),
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
-        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures")])
+        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
+                         InlineKeyboardButton("⚙️ Publishing options", callback_data="chopt_list")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     
@@ -829,6 +831,8 @@ async def stats_channel_details_handler(query, user, channel_id):
     if mode2_posts:
         keyboard.append([InlineKeyboardButton("✏️ Edit Captioned Posts", callback_data=f"edit_mode2_{channel_id}")])
     
+    if posted_posts:
+        keyboard.append([InlineKeyboardButton("📰 Published posts", callback_data=f"publist_{channel_id}")])
     keyboard.extend([
         [InlineKeyboardButton("🔙 Back to Channels", callback_data="stats_channels")],
         [InlineKeyboardButton("📊 Back to Stats", callback_data="main_stats")]

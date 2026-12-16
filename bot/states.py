@@ -67,6 +67,10 @@ class BotStates:
     # Settings and backups
     WAITING_BACKUP_NAME = "waiting_backup_name"
 
+    # Channel options: a custom auto-delete delay; a new caption for a published post
+    WAITING_AUTODELETE_CUSTOM = "waiting_autodelete_custom"
+    EDIT_PUBLISHED_CAPTION = "edit_published_caption"
+
 
 class RecurringSetup:
     """Values of session_data['mode'] / recurring_config['mode'] while a recurring post is set up."""

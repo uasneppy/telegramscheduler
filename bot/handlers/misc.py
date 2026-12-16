@@ -61,6 +61,10 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         await handle_channel_input(update, user, text, session_data)
     elif mode == BotStates.WAITING_CHANNEL_SIGNATURE:
         await handle_channel_signature_input(update, user, text, session_data)
+    elif mode == BotStates.WAITING_AUTODELETE_CUSTOM:
+        await handle_autodelete_custom_input(update, user, text, session_data)
+    elif mode == BotStates.EDIT_PUBLISHED_CAPTION:
+        await handle_published_caption_input(update, context, user, text, session_data)
     elif mode == BotStates.WAITING_RECURRING_HOURS:
         await handle_recurring_hours_input(update, user, text, session_data)
     elif mode == BotStates.WAITING_RECURRING_COUNT:
@@ -1337,6 +1341,7 @@ async def handle_settings_callback(query, user, data):
 # The handler modules call one another in cycles, so imports from sibling
 # handler modules come last: when they run, everything above is defined.
 from .batches import handle_batch_mode2_description, handle_batch_name_input
+from .chanopts import handle_autodelete_custom_input, handle_published_caption_input
 from .channels import handle_channel_input, handle_channel_signature_input
 from .editing import (
     delete_post_from_preview, handle_album_caption_input, handle_caption_edit_input,

@@ -1306,7 +1306,8 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
                          InlineKeyboardButton("📝 Edit Caption", callback_data=f"editposts_caption_{post_id}")])
         keyboard.append([InlineKeyboardButton("🖼️ Replace Media", callback_data=f"editposts_media_{post_id}"),
                          InlineKeyboardButton("⏰ Reschedule", callback_data=f"editposts_schedule_{post_id}")])
-        keyboard.append([InlineKeyboardButton("📌 Post next (in 1 min)", callback_data=f"editposts_postnext_{post_id}")])
+        keyboard.append([InlineKeyboardButton("📌 Post next (in 1 min)", callback_data=f"editposts_postnext_{post_id}"),
+                         InlineKeyboardButton("⚙️ Options", callback_data=f"postopt_{post_id}")])
         keyboard.append([InlineKeyboardButton("🗑️ Delete Post", callback_data=f"editposts_delete_{post_id}"),
                          InlineKeyboardButton("🔙 Back", callback_data="editposts_menu")])
         

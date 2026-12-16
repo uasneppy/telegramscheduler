@@ -453,3 +453,20 @@ def test_duration_parsing_and_wording():
     assert co.describe_minutes(10080) == "7 d"
     assert co.describe_minutes(1530) == "1 d 1 h 30 min"
 
+
+
+def test_published_notice_offers_to_edit_the_caption():
+    post_id = insert_post(get_current_kyiv_time())
+    bot = OptionsBot()
+    _publish(post_id, bot)
+    [(_chat, _text, kwargs)] = bot.messages
+    [[button]] = kwargs["reply_markup"].inline_keyboard
+    assert button.callback_data == f"pubedit_{post_id}"
+
+
+def test_recurring_notice_has_no_edit_button():
+    post_id = insert_post(get_current_kyiv_time(), is_recurring=1, recurring_interval_hours=24)
+    bot = OptionsBot()
+    _publish(post_id, bot)
+    [(_chat, _text, kwargs)] = bot.messages
+    assert "reply_markup" not in kwargs
