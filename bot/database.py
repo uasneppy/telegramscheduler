@@ -1819,6 +1819,52 @@ class Database:
             return False
     
     @staticmethod
+    def count_channel_pending_posts(user_id: int, channel_id: str) -> Dict[str, int]:
+        """Counts of a user's pending posts for one channel: scheduled, queued and recurring.
+
+        recurring is a subset of scheduled + queued. Shown before the channel is removed.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT
+                COALESCE(SUM(CASE WHEN scheduled_time IS NOT NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN scheduled_time IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN is_recurring THEN 1 ELSE 0 END), 0)
+            FROM posts
+            WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        scheduled, queued, recurring = cursor.fetchone()
+        conn.close()
+        return {'scheduled': scheduled, 'queued': queued, 'recurring': recurring}
+
+    @staticmethod
+    def delete_channel_pending_posts(user_id: int, channel_id: str) -> List[int]:
+        """Soft-delete a user's pending (scheduled and queued) posts for one channel.
+
+        Used when the channel is removed, so its posts are not published (and
+        do not fail) later; like the bot's other deletes they cannot be restored
+        from the web board, since the channel is gone. Returns the ids of the deleted posts so their jobs
+        can be cancelled; purge_deleted_posts removes rows and files later.
+        """
+        conn = Database.get_connection()
+        cursor = conn.cursor()
+        cursor.execute('''
+            SELECT id FROM posts WHERE user_id = ? AND channel_id = ? AND status = 'pending'
+        ''', (user_id, channel_id))
+        post_ids = [row[0] for row in cursor.fetchall()]
+        if post_ids:
+            placeholders = ','.join('?' * len(post_ids))
+            cursor.execute(f'''
+                UPDATE posts SET status = 'deleted', deleted_from_status = NULL
+                WHERE user_id = ? AND status = 'pending' AND id IN ({placeholders})
+            ''', [user_id] + post_ids)
+            conn.commit()
+        conn.close()
+        logger.info(f"Deleted {len(post_ids)} pending posts of channel {channel_id} for user {user_id}")
+        return post_ids
+
+    @staticmethod
     def remove_user_channel(user_id: int, channel_id: str) -> bool:
         """Remove a channel for a user"""
         # Security check: verify user owns the channel before removal
