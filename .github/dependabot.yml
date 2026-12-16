@@ -1,0 +1,28 @@
+# Weekly update PRs. CI runs on each one; merge when it is green.
+version: 2
+updates:
+  # requirements.txt (the pins the image and CI install). When merging one of these,
+  # put the same pin in pyproject.toml and run `uv lock` (see README, Development).
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python-packages:
+        patterns: ["*"]
+
+  # actions/checkout, docker/build-push-action, ... in .github/workflows
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  # The python:3.11-slim base image in the Dockerfile. A new Python minor version
+  # (3.11 -> 3.12) also needs python-version in ci.yml and a test run: merge it on purpose.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
