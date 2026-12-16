@@ -225,3 +225,19 @@ def test_bulk_edit_heading_with_markdown_channel_name():
     assert "Bulk Edit" in text
     assert "Cats\\*and\\_dogs" in text
     assert _mode(user) == BotStates.WAITING_BULK_EDIT_INPUT
+
+
+# --- 13. the unreachable recur_* setup chain is gone --------------------------------------------
+
+def test_no_unreachable_recur_setup_chain():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = ""
+    for name in os.listdir(os.path.join(root, 'bot', 'handlers')):
+        if name.endswith('.py'):
+            with open(os.path.join(root, 'bot', 'handlers', name), encoding='utf-8') as f:
+                src += f.read()
+    for gone in ("setup_individual_recurring_post_with_channel", "recur_channel_", "recur_count_",
+                 "recur_date_", "recur_never_", "recur_custom", '"recur_"',
+                 # no button builds select_channel_ either; its handler only knew remove_channel_
+                 '"select_channel_"'):
+        assert gone not in src, gone

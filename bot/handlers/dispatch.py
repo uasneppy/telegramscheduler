@@ -287,10 +287,6 @@ async def _dispatch_callback(query, user, data, context):
         post_id = int(data.replace("editposts_cancel_", ""))
         await handle_editposts_cancel(query, user, post_id)
     # Recurring posts management callbacks
-    elif data.startswith("recur_count_") or data.startswith("recur_date_") or data.startswith("recur_never_") or data.startswith("recur_channel_"):
-        # End-condition / channel buttons emit bare "recur_*" data; handle_recurring_callback
-        # strips a "recurring_" prefix before matching, so re-add it here
-        await handle_recurring_callback(query, user, "recurring_" + data, context)
     elif data.startswith("recur_manage_ch_"):
         channel_id = data.replace("recur_manage_ch_", "")
         await handle_recurring_channel_posts(query, user, channel_id)
