@@ -327,6 +327,23 @@ def init_database():
         pass
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_backup_key ON posts(user_id, backup_key)')
 
+    # --- Board round 3: evergreen (reuse old posts when a channel's queue runs low) -------
+    # posts.evergreen: the owner marked the post for reuse (its files are kept after
+    # publishing). user_channels.evergreen_*: the channel's opt-in, the queue size that
+    # triggers a refill, and the fewest days between two publications of one post.
+    evergreen_columns = [
+        ('posts', 'evergreen', 'INTEGER DEFAULT 0'),
+        ('user_channels', 'evergreen_enabled', 'INTEGER DEFAULT 0'),
+        ('user_channels', 'evergreen_threshold', 'INTEGER DEFAULT 3'),
+        ('user_channels', 'evergreen_min_days', 'INTEGER DEFAULT 30'),
+    ]
+    for table, column_name, column_def in evergreen_columns:
+        try:
+            cursor.execute(f'ALTER TABLE {table} ADD COLUMN {column_name} {column_def}')
+            logger.info(f"Added {column_name} column to {table} table")
+        except sqlite3.OperationalError:
+            pass
+
     # Indexes for the hot query patterns (scheduler polling, per-user views)
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_time)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_status ON posts(user_id, status)')
@@ -3001,6 +3018,7 @@ class Database:
         'file_path', 'media_type', 'description', 'caption_entities', 'media_bundle_json',
         'scheduled_time', 'mode', 'channel_id', 'is_recurring', 'recurring_interval_hours',
         'recurring_end_date', 'recurring_count', 'recurring_posted_count', 'batch_id', 'sort_key',
+        'evergreen',
     )
 
     # A post in one of these states is "in the schedule": restoring it again would duplicate it

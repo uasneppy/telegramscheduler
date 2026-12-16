@@ -20,6 +20,7 @@ from telegram.error import (BadRequest, ChatMigrated, Forbidden, NetworkError, R
 from telegram.request import HTTPXRequest
 
 import config
+from . import evergreen
 from .database import Database
 from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
                     cleanup_empty_directories, message_link)
@@ -1449,8 +1450,52 @@ class PostScheduler:
         except Exception as e:
             logger.error(f"Error sending daily digests: {e}")
 
+    async def _refill_evergreen_queues(self):
+        """Put published posts marked for reuse back into channels whose queue runs low.
+
+        Runs at the start of the hourly reminder check, so a refilled channel does not
+        also get a low-queue reminder. Tells the owner what went back; never raises.
+        """
+        try:
+            channels = await asyncio.to_thread(evergreen.enabled_channels)
+        except Exception as e:
+            logger.error(f"Evergreen: could not read the channels: {e}")
+            return
+        for channel in channels:
+            user_id, channel_id = channel['user_id'], channel['channel_id']
+            if not _user_allowed(user_id):
+                continue
+            try:
+                result = await asyncio.to_thread(evergreen.refill_queue, user_id, channel_id)
+            except Exception as e:
+                logger.error(f"Evergreen: refill failed for channel {channel_id}: {e}")
+                continue
+            post_ids = result['post_ids']
+            if not post_ids:
+                continue
+            count = len(post_ids)
+            posts_word = "older post" if count == 1 else "older posts"
+            left = result['upcoming']
+            text = (
+                f"♻️ <b>Queue refilled: {html.escape(str(result['channel_name']))}</b>\n\n"
+                f"Only {left} {'post was' if left == 1 else 'posts were'} left to go, so I put "
+                f"{count} {posts_word} back in the queue: "
+                f"{', '.join(f'#{post_id}' for post_id in post_ids)}.\n"
+                f"They wait in the queue until you schedule them."
+            )
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("📅 Schedule now", callback_data="upload_done")],
+                [InlineKeyboardButton("♻️ Reuse settings", callback_data=f"evg_ch_{channel_id}")],
+            ])
+            try:
+                await self.bot.send_message(chat_id=user_id, text=text, parse_mode='HTML',
+                                            reply_markup=keyboard)
+            except Exception as e:
+                logger.warning(f"Evergreen: could not tell user {user_id}: {e}")
+
     async def _check_and_send_reminders(self):
         """Check for users with low post counts and send reminders"""
+        await self._refill_evergreen_queues()
         try:
             logger.info("Checking for users who need post reminders...")
             

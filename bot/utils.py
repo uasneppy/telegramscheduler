@@ -78,6 +78,7 @@ def cleanup_old_media_files():
         WHERE status = 'posted'
         AND posted_at < ?
         AND cleanup_date IS NULL
+        AND COALESCE(evergreen, 0) = 0
     ''', (cleanup_cutoff,))
 
     cleanup_candidates = cursor.fetchall()
@@ -85,8 +86,12 @@ def cleanup_old_media_files():
     now_iso = serialize_dt(current_time)
 
     # Files that a post not yet published (or a deleted one that can be restored)
-    # still uses stay: rows can share a file after a backup restore
-    cursor.execute("SELECT file_path, media_bundle_json FROM posts WHERE status != 'posted'")
+    # still uses stay: rows can share a file after a backup restore. So do the
+    # files of published posts marked for reuse (evergreen), which may go out again
+    cursor.execute(
+        "SELECT file_path, media_bundle_json FROM posts "
+        "WHERE status != 'posted' OR COALESCE(evergreen, 0) = 1"
+    )
     still_needed = {
         Database._media_path_key(path)
         for row in cursor.fetchall()
