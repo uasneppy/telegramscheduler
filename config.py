@@ -46,8 +46,11 @@ try:
 except ValueError:
     WEB_PORT = 8080
 
-# Timezone settings
-TIMEZONE = "Europe/Kiev"  # Kyiv timezone
+# Timezone settings. "Europe/Kyiv" is the current IANA name; "Europe/Kiev" is the
+# deprecated alias of the same zone (bot/utils.py falls back to it on a pytz too old
+# to know the new name).
+TIMEZONE = "Europe/Kyiv"
+LEGACY_TIMEZONE = "Europe/Kiev"
 
 # Default scheduling settings
 DEFAULT_START_HOUR = 10  # 10 AM

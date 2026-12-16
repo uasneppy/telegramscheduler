@@ -9,13 +9,19 @@ from datetime import datetime, timedelta
 import pytz
 import calendar
 from typing import List, Tuple, Dict, Optional
-from config import UPLOADS_DIR, TIMEZONE
+from config import UPLOADS_DIR, TIMEZONE, LEGACY_TIMEZONE
 
 logger = logging.getLogger(__name__)
 
 def get_kyiv_timezone():
     """Get Kyiv timezone object"""
-    return pytz.timezone(TIMEZONE)
+    try:
+        return pytz.timezone(TIMEZONE)
+    except pytz.UnknownTimeZoneError:
+        # pytz before 2022b knows only the old name of the same zone
+        if TIMEZONE != "Europe/Kyiv":
+            raise
+        return pytz.timezone(LEGACY_TIMEZONE)
 
 def get_current_kyiv_time():
     """Get current time in Kyiv timezone"""

@@ -90,7 +90,7 @@ flowchart LR
     H -->|"downloaded media"| FS[/"DATA_DIR/uploads/"/]
     H -->|"add / cancel jobs"| J1
 
-    subgraph SCH["bot/scheduler.py - PostScheduler (APScheduler, Europe/Kiev)"]
+    subgraph SCH["bot/scheduler.py - PostScheduler (APScheduler, Europe/Kyiv)"]
         direction TB
         J1["post_N<br/>one date job per scheduled post"]
         J2["post_monitor<br/>every 5 min"]
@@ -167,7 +167,7 @@ stateDiagram-v2
 |---|---|
 | Language | Python 3.11 (Docker image `python:3.11-slim`; `requires-python >= 3.11`) |
 | Telegram | [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) 22.8 (async, long polling, HTTPX with 50-connection pool and 5-minute read/write timeouts; different users' updates run concurrently, each user's in order) |
-| Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kiev` |
+| Scheduling | [APScheduler](https://github.com/agronholm/apscheduler) 3.11 `AsyncIOScheduler`, timezone `Europe/Kyiv` |
 | Storage | SQLite (stdlib `sqlite3`, WAL mode, foreign keys on) and media files on local disk |
 | Web board | Optional. [aiohttp](https://github.com/aio-libs/aiohttp) 3.x server inside the bot process, [Pillow](https://github.com/python-pillow/Pillow) for thumbnails, plain JavaScript and CSS with no build step |
 | Timezones | `pytz` (+ `tzdata` in the Docker image) |
@@ -258,7 +258,7 @@ All configuration comes from environment variables, which are read in [`config.p
 
 | Setting | Value | Where |
 |---|---|---|
-| Timezone for all times (input, display, scheduling) | `Europe/Kiev` | `config.TIMEZONE` |
+| Timezone for all times (input, display, scheduling) | `Europe/Kyiv` | `config.TIMEZONE` |
 | Default daily window and interval for new users | 10:00–20:00, every 2 h | `config.DEFAULT_START_HOUR / DEFAULT_END_HOUR / DEFAULT_INTERVAL_HOURS` |
 | Bot-side file-size limit | none (Telegram's limits apply) | `config.MAX_FILE_SIZE` |
 | Misfire grace for late jobs | 3600 s | `bot/scheduler.py` (`MISFIRE_GRACE_SECONDS`) |
@@ -658,7 +658,7 @@ The bot uses the standard cloud Bot API, which lets bots download files up to **
 <details>
 <summary><b>Which timezone are times in?</b></summary>
 
-All times you type and see are **Kyiv time** (`Europe/Kiev`), including across DST changes. To use a different zone, change `TIMEZONE` in `config.py`.
+All times you type and see are **Kyiv time** (`Europe/Kyiv`), including across DST changes. To use a different zone, change `TIMEZONE` in `config.py`.
 </details>
 
 <details>

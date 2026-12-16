@@ -83,7 +83,7 @@ def test_offsets():
     summer = parse_local_time("2030-07-15T10:00", NOW)
     assert winter.utcoffset() == timedelta(hours=2)
     assert summer.utcoffset() == timedelta(hours=3)
-    assert winter.tzinfo.zone == "Europe/Kiev"
+    assert winter.tzinfo.zone == "Europe/Kyiv"
     assert winter.strftime("%Y-%m-%dT%H:%M") == "2030-01-15T10:00"
 
 
