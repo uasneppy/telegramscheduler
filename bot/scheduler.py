@@ -3,6 +3,7 @@ Post scheduler for handling automatic posting
 """
 
 import asyncio
+import contextlib
 import html
 import json
 import logging
@@ -20,6 +21,8 @@ from telegram.error import (BadRequest, ChatMigrated, Forbidden, NetworkError, R
 from telegram.request import HTTPXRequest
 
 import config
+from .content import (TEXT_MEDIA_TYPE, album_item_source, file_id_rejected, local_media_path,
+                      post_send_markup, text_limit)
 from .database import Database
 from .utils import (get_kyiv_timezone, get_current_kyiv_time, cleanup_old_media_files,
                     cleanup_empty_directories, message_link)
@@ -214,6 +217,16 @@ def _message_count(post: dict) -> int:
         if isinstance(items, list) and items:
             return min(len(items), 10)
     return 1
+
+
+@contextlib.contextmanager
+def _media_input(file_id, path):
+    """What a send method takes as its media: the Telegram file id, else the open local file."""
+    if file_id:
+        yield file_id
+        return
+    with open(path, 'rb') as media_file:
+        yield media_file
 
 
 def _sent_messages(sent) -> list:
@@ -646,10 +659,14 @@ class PostScheduler:
         user_id = None
         file_path = None
         album_media = None
+        # Sent by Telegram file id until Telegram refuses the id; then from the local file
+        id_refused = False
+        sending_by_id = False
 
         while True:
             state['phase'] = 'waiting'
             send_started = False
+            sending_by_id = False
             try:
                 # Get complete post details from database using new get_post_by_id method
                 post_data = Database.get_post_by_id(post_id)
@@ -703,10 +720,29 @@ class PostScheduler:
                 if signature:
                     base = description or ""
                     combined = f"{base}\n\n{signature}" if base else signature
-                    if len(combined) <= 1024:
+                    if len(combined) <= text_limit(media_type):
                         description = combined
                     else:
-                        logger.warning(f"Post {post_id}: signature skipped (caption would exceed 1024 chars)")
+                        logger.warning(f"Post {post_id}: signature skipped (text would exceed "
+                                       f"{text_limit(media_type)} chars)")
+
+                # Link buttons under the post (none on albums)
+                markup = post_send_markup(post_data)
+
+                if media_type == TEXT_MEDIA_TYPE:
+                    if not description:
+                        await self._fail_and_notify(
+                            post_id, user_id, "Text post has no text",
+                            self.bot.send_message(chat_id=user_id,
+                                                  text=f"❌ Post #{post_id} failed: the text post is empty."))
+                        return
+                    if not await self._wait_to_send(post_id, target_channel, 1, state):
+                        return
+                    logger.info(f"Post {post_id}: Sending text to {target_channel}")
+                    send_started = True
+                    sent = await self.bot.send_message(chat_id=target_channel, text=description,
+                                                       entities=caption_entities, reply_markup=markup)
+                    break
 
                 # Albums go out with sendMediaGroup; failures before the send are
                 # recorded there, a failed send is handled below like a single post's.
@@ -714,25 +750,42 @@ class PostScheduler:
                 if media_type == 'album' and media_bundle_json:
                     if album_media is None:
                         album_media = await self._prepare_album(post_id, media_bundle_json, description,
-                                                                user_id, caption_entities)
+                                                                user_id, caption_entities, by_id=not id_refused)
                         if album_media is None:
                             return
                     if not await self._wait_to_send(post_id, target_channel, len(album_media), state):
                         return
                     logger.info(f"Post {post_id}: Sending album with {len(album_media)} items to {target_channel}")
                     send_started = True
+                    sending_by_id = any(isinstance(item.media, str) for item in album_media)
                     sent = await self.bot.send_media_group(chat_id=target_channel, media=album_media)
                     break  # sent: record it below, like a single post
 
+                # The Telegram file id, until Telegram refuses it
+                file_id = None if id_refused else post_data.get('file_id')
+
                 # Convert stored relative paths to absolute data paths
                 # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
-                if not os.path.isabs(file_path):
+                if not file_path:
+                    actual_file_path = None
+                elif not os.path.isabs(file_path):
                     actual_file_path = os.path.join(DATA_DIR, file_path)
                 else:
                     actual_file_path = file_path
 
+                if not file_id and id_refused and not local_media_path(file_path):
+                    await self._fail_and_notify(
+                        post_id, user_id, "Telegram refused the file id and there is no local copy",
+                        self.bot.send_message(
+                            chat_id=user_id,
+                            text=(f"❌ Post #{post_id} failed: Telegram no longer accepts its file and the bot "
+                                  f"has no copy of it (files over 20 MB are kept only on Telegram). "
+                                  f"Upload the file again."))
+                    )
+                    return
+
                 # Check if file exists before trying to open it
-                if not os.path.exists(actual_file_path):
+                if not file_id and (not actual_file_path or not os.path.exists(actual_file_path)):
                     logger.error(f"File not found for post {post_id}: {actual_file_path}")
                     await self._fail_and_notify(
                         post_id, user_id, f"File not found: {actual_file_path}",
@@ -748,10 +801,11 @@ class PostScheduler:
                 # Send media to channel based on type
                 # Use caption_entities for native Telegram formatting (bold/italic from menu)
                 # No parse_mode when entities are absent to avoid HTML parsing issues with special chars like </3
-                with open(actual_file_path, 'rb') as media_file:
+                with _media_input(file_id, actual_file_path) as media_file:
                     send_started = True
+                    sending_by_id = bool(file_id)
                     common = {'chat_id': target_channel, 'caption': description,
-                              'caption_entities': caption_entities}
+                              'caption_entities': caption_entities, 'reply_markup': markup}
                     logger.info(f"Post {post_id}: Sending {media_type} to {target_channel}")
                     if media_type == 'photo':
                         sent = await self.bot.send_photo(photo=media_file, **common)
@@ -798,6 +852,15 @@ class PostScheduler:
                     # Before the send only the failure notices above call Telegram,
                     # and the post's outcome is already stored
                     return
+
+                if sending_by_id and not id_refused and file_id_rejected(e):
+                    # Telegram refused the file id itself, so nothing was posted:
+                    # send the local file instead (not counted as a retry)
+                    logger.warning(f"Post {post_id}: Telegram refused the file id ({error_msg}); "
+                                   f"sending the local file")
+                    id_refused = True
+                    album_media = None
+                    continue
 
                 # Diagnose the error and determine if retry is needed
                 diagnosis = await self._diagnose_telegram_error(e, post_id)
@@ -1544,10 +1607,11 @@ class PostScheduler:
         return True
 
     async def _prepare_album(self, post_id: int, media_bundle_json: str, description: str,
-                             user_id: int, caption_entities=None):
+                             user_id: int, caption_entities=None, by_id: bool = True):
         """The InputMedia list for an album post, or None after recording why it can't be sent.
 
-        The files' contents are read into the InputMedia objects here, so the
+        Photos and videos with a Telegram file id are sent by id (by_id); the other
+        items' file contents are read into the InputMedia objects here, so the
         same list can be sent again when a send is retried.
         """
         import json
@@ -1573,17 +1637,15 @@ class PostScheduler:
         media_group = []
         missing_files = []
         for media_item in media_bundle:
-            file_path = media_item['file_path']
+            file_path = media_item.get('file_path')
             media_type = media_item['media_type']
 
-            # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
-            if not os.path.isabs(file_path):
-                actual_file_path = os.path.join(DATA_DIR, file_path)
-            else:
-                actual_file_path = file_path
-
-            if not os.path.exists(actual_file_path):
-                missing_files.append(actual_file_path)
+            source = album_item_source(media_item, by_id)
+            if source is None:
+                # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
+                if file_path and not os.path.isabs(file_path):
+                    file_path = os.path.join(DATA_DIR, file_path)
+                missing_files.append(file_path or "(a file over 20 MB kept only on Telegram)")
                 continue
 
             # Caption only on the first item; no parse_mode, so text like </3 is sent as is
@@ -1595,7 +1657,14 @@ class PostScheduler:
             else:
                 logger.warning(f"Unsupported media type for album: {media_type}, skipping")
                 continue
-            with open(actual_file_path, 'rb') as f:
+            if source[0] == 'id':
+                media_group.append(media_cls(
+                    media=source[1],
+                    caption=description if first else None,
+                    caption_entities=caption_entities if first else None
+                ))
+                continue
+            with open(source[1], 'rb') as f:
                 media_group.append(media_cls(
                     media=f,  # read here, with its file name
                     caption=description if first else None,
