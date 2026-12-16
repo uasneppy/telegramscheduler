@@ -124,6 +124,9 @@ async def _dispatch_callback(query, user, data, context):
     # Remove this obsolete channel selection - posts already have channels assigned
     elif data.startswith("channels_"):
         await handle_channel_callback(query, user, data, context)
+    elif data.startswith("evg_"):
+        # Reuse old posts when a channel's queue runs low
+        await handle_evergreen_callback(query, user, data)
     elif data.startswith("remove_channel_"):
         await handle_channel_selection(query, user, data, context)
     elif data.startswith("reset_"):
@@ -340,6 +343,7 @@ from .channels import (
     handle_mode_channel_selection, handle_preview_channel_selection,
     handle_preview_navigation_for_channel, stats_channel_details_handler, stats_channels_handler,
 )
+from .evergreen import handle_evergreen_callback
 from .editing import (
     edit_mode2_posts_handler, edit_post_description_handler, edit_post_handler,
     edit_post_schedule_handler, handle_delete_captions_callback, handle_edit_caption_callback,

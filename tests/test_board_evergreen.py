@@ -291,7 +291,10 @@ def test_unmarking_lets_cleanup_remove_the_file():
     assert not os.path.exists(path)
 
 
-def test_a_reused_post_is_published_again_and_keeps_its_mark():
+def test_a_reused_post_is_published_again_and_keeps_its_mark(monkeypatch):
+    async def instant(seconds, *args, **kwargs):
+        return None
+    monkeypatch.setattr(asyncio, "sleep", instant)
     _turn_on(threshold=1)
     post_id = _published(days_ago=40)
     evergreen.refill_queue(USER, CHANNEL, now=NOW)

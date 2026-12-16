@@ -27,6 +27,10 @@ from .utils import get_current_kyiv_time
 
 logger = logging.getLogger(__name__)
 
+# The per-post toggle under the "published" notice (callback evg_post_<id>)
+REUSE_BUTTON_OFF = "♻️ Reuse this post later"
+REUSE_BUTTON_ON = "✅ Marked for reuse (tap to undo)"
+
 THRESHOLD_CHOICES = (1, 2, 3, 5, 10, 20)
 MIN_DAYS_CHOICES = (7, 14, 30, 60, 90, 180)
 DEFAULT_THRESHOLD = 3
@@ -101,6 +105,30 @@ def enabled_channels() -> List[Dict]:
 
 
 # --- marking posts --------------------------------------------------------------------
+
+
+def notice_toggle(user_id: int, post_id: int, channel_id, is_recurring) -> Optional[bool]:
+    """For the "published" notice: None when it carries no reuse toggle (the channel has
+    reuse off, or the post is recurring), else whether the post is marked for reuse."""
+    if is_recurring or not channel_id:
+        return None
+    settings = get_settings(user_id, channel_id)
+    if not settings or not settings['enabled']:
+        return None
+    return post_reuse(user_id, post_id)
+
+
+def post_reuse(user_id: int, post_id: int) -> Optional[bool]:
+    """Whether one of the user's posts is marked for reuse; None when it is not theirs or is deleted."""
+    conn = Database.get_connection()
+    try:
+        row = conn.execute(
+            "SELECT COALESCE(evergreen, 0) FROM posts WHERE id = ? AND user_id = ? AND status != 'deleted'",
+            (post_id, user_id),
+        ).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else bool(row[0])
 
 
 def set_post_reuse(user_id: int, post_id: int, on: bool) -> Optional[bool]:
@@ -204,7 +232,7 @@ def _ready(candidates: List[Dict], min_days: int, now: datetime) -> List[Dict]:
 
 
 def channel_summary(user_id: int, channel_id: str, now: Optional[datetime] = None) -> Dict:
-    """{marked, ready, waiting, upcoming} for the channel's settings screen.
+    """{marked, ready, upcoming} for the channel's settings screen.
 
     marked: published posts marked for reuse; ready: those that could go back now;
     upcoming: the channel's posts still to go (queued, scheduled or being sent).

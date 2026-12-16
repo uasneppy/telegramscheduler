@@ -266,7 +266,8 @@ async def channels_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         keyboard.append([InlineKeyboardButton("📋 View All Channels", callback_data="channels_list")])
         keyboard.append([InlineKeyboardButton("➕ Add New Channel", callback_data="channels_add"),
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
-        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures")])
+        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
+                         InlineKeyboardButton("♻️ Reuse old posts", callback_data="evg_menu")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     
@@ -698,7 +699,8 @@ async def channels_handler_inline(query, user):
         keyboard.append([InlineKeyboardButton("📋 View All Channels", callback_data="channels_list")])
         keyboard.append([InlineKeyboardButton("➕ Add New Channel", callback_data="channels_add"),
                          InlineKeyboardButton("🗑️ Remove Channel", callback_data="channels_remove")])
-        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures")])
+        keyboard.append([InlineKeyboardButton("✍️ Caption signatures", callback_data="channels_signatures"),
+                         InlineKeyboardButton("♻️ Reuse old posts", callback_data="evg_menu")])
     else:
         keyboard.append([InlineKeyboardButton("➕ Add Your First Channel", callback_data="channels_add")])
     

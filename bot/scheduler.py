@@ -231,6 +231,20 @@ def _as_chat_ref(channel_id):
     return int(text) if text.lstrip('-').isdigit() else text
 
 
+async def _reuse_toggle(user_id, post_id, post_data, is_recurring) -> dict:
+    """reply_markup for the "published" notice: a reuse toggle when the channel has reuse on."""
+    try:
+        marked = await asyncio.to_thread(evergreen.notice_toggle, user_id, post_id,
+                                         post_data.get('channel_id'), is_recurring)
+        if marked is not None:
+            label = evergreen.REUSE_BUTTON_ON if marked else evergreen.REUSE_BUTTON_OFF
+            button = InlineKeyboardButton(label, callback_data=f"evg_post_{post_id}")
+            return {'reply_markup': InlineKeyboardMarkup([[button]])}
+    except Exception as e:
+        logger.warning(f"Post {post_id}: could not check the reuse setting: {e}")
+    return {}
+
+
 def _user_allowed(user_id) -> bool:
     """Whether ALLOWED_USER_IDS (read now, not at import) lets this user use the bot."""
     allowed = config.ALLOWED_USER_IDS
@@ -889,7 +903,8 @@ class PostScheduler:
                 text = f"✅ Post #{post_id} has been successfully published to the channel!{recurring_text}"
                 if link:
                     text += f"\n🔗 {link}"
-                await self.bot.send_message(chat_id=user_id, text=text)
+                await self.bot.send_message(chat_id=user_id, text=text,
+                                            **await _reuse_toggle(user_id, post_id, post_data, is_recurring))
         except Exception as e:
             logger.warning(f"Could not notify user {user_id}: {e}")
 
