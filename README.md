@@ -261,7 +261,9 @@ All configuration comes from environment variables, which are read in [`config.p
 |---|---|---|---|
 | `BOT_TOKEN` | **yes** | — | Bot token from @BotFather. Docker Compose refuses to start without it. |
 | `ALLOWED_USER_IDS` | strongly recommended | *(empty)* | Comma-separated numeric Telegram user IDs allowed to use the bot, e.g. `123456789,987654321`. **If empty, anyone who finds the bot can use it** (a warning is logged at startup). A non-numeric entry stops startup with an error. |
-| `ADMIN_CHAT_ID` | no | *(unset)* | Chat (e.g. your own user ID) that receives the last 1,500 characters of the traceback for any unhandled error. [Web board](#-web-board) errors answered with `500` go there too, rate limited to one message per 30 seconds. When unset, errors only go to the log. |
+| `ADMIN_CHAT_ID` | no | *(unset)* | Chat (e.g. your own user ID) that receives the last 1,500 characters of the traceback for any unhandled error. [Web board](#-web-board) errors answered with `500` go there too, rate limited to one message per 30 seconds. When unset, errors only go to the log. It also receives the [nightly database backup](#nightly-database-backup). |
+| `NIGHTLY_DB_BACKUP` | no | `true` | Once a night, send a compressed copy of the database to `ADMIN_CHAT_ID` (only when that is set). `false`, `0`, `no` or `off` turns it off. |
+| `NIGHTLY_DB_BACKUP_HOUR` | no | `4` | Hour (0-23, Kyiv time) the nightly database backup runs. Any other value falls back to `4`. |
 | `DATA_DIR` | no | `/data` | Directory for `bot_data.db` and `uploads/`. The Dockerfile sets it to `/data`. Set it to a writable path when running natively. |
 | `MAX_USER_STORAGE_MB` | no | `2048` | Per-user quota for stored media, in MB. `0` = unlimited. A non-integer value falls back to `2048`. |
 | `TELEGRAM_CHANNEL_ID` | no | *(unset)* | Legacy. `config.py` still reads it, but nothing uses it: channels are managed per user via `/channels`. |
@@ -269,7 +271,7 @@ All configuration comes from environment variables, which are read in [`config.p
 | `WEB_PORT` | no | `8080` | Port the board listens on (inside the container). A non-integer value falls back to `8080`. |
 | `WEB_HOST` | no | `0.0.0.0` | Address the board binds to. `docker-compose.yml` does not pass it into the container, so it only matters for a native run, e.g. `127.0.0.1` to listen on loopback only. |
 
-`docker-compose.yml` passes `BOT_TOKEN`, `ALLOWED_USER_IDS`, `ADMIN_CHAT_ID`, `MAX_USER_STORAGE_MB`, `WEB_BASE_URL` and `WEB_PORT` from `.env` into the container.
+`docker-compose.yml` passes `BOT_TOKEN`, `ALLOWED_USER_IDS`, `ADMIN_CHAT_ID`, `NIGHTLY_DB_BACKUP`, `NIGHTLY_DB_BACKUP_HOUR`, `MAX_USER_STORAGE_MB`, `WEB_BASE_URL` and `WEB_PORT` from `.env` into the container.
 
 <details>
 <summary><b>Built-in constants (edit the code to change)</b></summary>
@@ -414,13 +416,13 @@ These open from **Schedule now**, `/schedule`, or the end of guided captioning.
 <summary><b>Back up and restore your schedule</b></summary>
 
 1. `/backup` (needs at least one scheduled post) → **Create New Backup** → send a name (max 50 characters; reusing a name overwrites that backup).
-   The backup is a JSON snapshot of all your **pending** posts (queued and scheduled), stored in the `post_backups` table.
+   The backup is a JSON snapshot of all your **pending** posts (queued and scheduled), stored in the `post_backups` table: albums with every file and its type, captions with their formatting, recurring settings and queue order.
 2. `/restore` → pick a backup → choose:
-   - **Replace**: deletes all your current pending posts first. **Add**: keeps them.
-   - **+ Include Missing Files**: also restores posts whose media file is gone, marked as `failed`. Without it, those posts are skipped.
-3. Posts for channels you no longer own are skipped. The 5-minute monitor picks up the restored posts and schedules them. Any that are already overdue are sent shortly.
+   - **Replace**: deletes all your current pending posts first, and their media files that no other post uses. **Add**: keeps them.
+   - **+ Include Missing Files**: also restores posts whose media file (or any album file) is gone, marked as `failed`. Without it, those posts are skipped.
+3. Posts already in your schedule (pending, sending or failed) are skipped and counted, so restoring the same backup twice adds nothing twice. Posts for channels you no longer own are skipped. Restored posts get their jobs right away; any that are already overdue are handled like other overdue posts.
 
-> Backups store post **metadata and file paths, not the media itself**. Album bundles and caption formatting entities are not included. To protect against disk loss, also back up `DATA_DIR` (see [Data & security model](#-data--security-model)).
+> Backups store post **metadata and file paths, not the media itself**. A post's files are deleted when it is deleted or cleaned up, even if a backup still lists it; restoring that post then finds its file missing. To protect against disk loss, also back up `DATA_DIR` (see [Data & security model](#-data--security-model)) or turn on the [nightly database backup](#nightly-database-backup). Backups made by older versions still restore; an album in one is restored whole only while its original post is still in the database.
 
 </details>
 
@@ -517,6 +519,15 @@ $DATA_DIR/                     # /data in Docker (./data on the host via compose
 - **Media cleanup:** the 03:00 job deletes the media file of posts published more than 7 days ago, and hard-deletes soft-deleted posts with their files. Clearing your queue or scheduled posts deletes their files immediately. The same job removes used or expired web sign-in tokens, expired web sessions and web thumbnails older than 14 days.
 - To back up the server, stop the bot and copy the whole `DATA_DIR`, including the `-wal`/`-shm` files.
 
+#### Nightly database backup
+
+When `ADMIN_CHAT_ID` is set, the bot sends a copy of its database there once a night, at `NIGHTLY_DB_BACKUP_HOUR`:00 Kyiv time (default 04:00), as a document named `bot_data-YYYY-MM-DD.db.gz`. `NIGHTLY_DB_BACKUP=false` turns it off.
+
+- The copy is taken with SQLite's online backup API while the bot runs, so it is consistent (WAL included) without stopping the bot. Unpack it with `gunzip` to get a plain `bot_data.db` (no `-wal`/`-shm` needed).
+- It holds the database only: every user's posts, channels, settings and backups, but **not the media files** in `uploads/`.
+- Telegram lets bots upload at most 50 MB. If the compressed copy is bigger, a message says so instead; copy `bot_data.db` from the server then.
+- A run that fails (the copy or the upload) is logged and reported to `ADMIN_CHAT_ID` when possible; the bot carries on and tries again the next night. A run missed by up to an hour (restart, busy moment) still happens.
+
 <details>
 <summary><b>Database tables</b></summary>
 
@@ -527,7 +538,7 @@ $DATA_DIR/                     # /data in Docker (./data on the host via compose
 | `scheduling_config` | Per-user daily window and interval, reminder settings, notification mode |
 | `user_sessions` | Current conversation step and scratch data per user |
 | `post_batches` | Named per-channel batches |
-| `post_backups` | Named backups (JSON snapshot of pending posts) |
+| `post_backups` | Named backups (JSON snapshot of pending posts). Each post in a backup has a stable key, stored in `posts.backup_key` when it is restored, so a second restore skips it. |
 | `schema_meta` | Markers for one-time data migrations |
 | `web_login_tokens` | Web board sign-in links: SHA-256 hash of the token, user, expiry, time used |
 | `web_sessions` | Web board browser sessions: SHA-256 hash of the session id, user, creation and expiry time |
@@ -566,8 +577,9 @@ telegramscheduler/
 │   ├── utils.py              # Kyiv-time helpers, schedule maths, media storage and quota, formatting
 │   ├── caption_recovery.py   # /recover_captions and /recover_interactive
 │   ├── heartbeat.py          # Heartbeat job for the Docker health check; run as a script, it is the check
+│   ├── db_backup.py          # Nightly compressed database copy sent to ADMIN_CHAT_ID
 │   ├── handlers/
-│   │   ├── __init__.py       # Merges all handler modules into one shared namespace
+│   │   ├── __init__.py       # Re-exports the handler modules' names (each module imports what it uses)
 │   │   ├── common.py         # Shared imports and constants
 │   │   ├── dispatch.py       # Router for every inline-button callback
 │   │   ├── menu.py           # /start dashboard, /help, /stats, /status
@@ -712,7 +724,6 @@ Yes. Each allowed user registers the channel separately (both must be channel ad
 - Changing the daily window (**⚙️ Change Settings** or typed `10 20 2`) resets your reminder and notification settings to their defaults.
 - Album media files are not removed by the 7-day cleanup.
 - `/reset` leaves your uploaded media files on disk, and your backups and batches in the database.
-- Backups don't include album bundles or caption formatting entities.
 - **Web board:** changing or clearing a post's time on the board within about one second after its scheduled job has fired can still publish the post at the old time. The job waits one second and then claims the post by id, without re-checking the stored time. Deleting the post in that window is safe.
 - **Web board:** the UI has only been tested in Chromium.
 

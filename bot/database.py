@@ -300,6 +300,15 @@ def init_database():
         )
     ''')
 
+    # --- Backups migration: a stable key per post, so restoring the same backup
+    # twice with "Add" finds the posts it already restored (NULL = "post-<id>").
+    try:
+        cursor.execute('ALTER TABLE posts ADD COLUMN backup_key TEXT')
+        logger.info("Added backup_key column to posts table")
+    except sqlite3.OperationalError:
+        pass
+    cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_backup_key ON posts(user_id, backup_key)')
+
     # Indexes for the hot query patterns (scheduler polling, per-user views)
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_status_sched ON posts(status, scheduled_time)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_posts_user_status ON posts(user_id, status)')
@@ -2973,259 +2982,401 @@ class Database:
         
         return updated_count
 
+    # --- Backups of scheduled posts (/backup, /restore) -------------------------------
+    # A backup is a JSON list with one entry per pending post. Since format 2 an entry
+    # holds every column in BACKUP_POST_FIELDS (albums' media bundle, caption entities,
+    # queue order, ...), the post's id and its stable key. Entries written before that
+    # carry only some of the fields and no key; they still restore, keyed by their id.
+    # Backups reference media files, they do not copy them.
+
+    BACKUP_FORMAT = 2
+
+    # Columns that make up a post's content and schedule. A column added for a new
+    # per-post option belongs here too, so backups keep it.
+    BACKUP_POST_FIELDS = (
+        'file_path', 'media_type', 'description', 'caption_entities', 'media_bundle_json',
+        'scheduled_time', 'mode', 'channel_id', 'is_recurring', 'recurring_interval_hours',
+        'recurring_end_date', 'recurring_count', 'recurring_posted_count', 'batch_id', 'sort_key',
+    )
+
+    # A post in one of these states is "in the schedule": restoring it again would duplicate it
+    BACKUP_PRESENT_STATUSES = ('pending', 'sending', 'failed')
+
+    MISSING_FILE_ON_RESTORE = "Media file missing when the backup was restored"
+
     @staticmethod
-    def create_backup(user_id: int, backup_name: str) -> bool:
-        """Create a backup of all scheduled posts for a user
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name for the backup
-            
-        Returns:
-            True if successful, False otherwise
+    def _posts_columns(conn) -> set:
+        return {row[1] for row in conn.execute("PRAGMA table_info(posts)").fetchall()}
+
+    @staticmethod
+    def _backup_key(post_id, backup_key) -> Optional[str]:
+        """A post's stable key: the key it was restored with, else one made from its id."""
+        if backup_key:
+            return backup_key
+        return f"post-{post_id}" if post_id is not None else None
+
+    @staticmethod
+    def save_backup(user_id: int, backup_name: str) -> Optional[Dict]:
+        """Back up all pending posts of a user under `backup_name` (replacing a backup of that name).
+
+        Returns {'id', 'name', 'post_count'}, or None on error. Opens its own
+        connection, so it can run in a worker thread.
         """
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
         try:
-            # Get all scheduled posts for the user
-            cursor.execute('''
-                SELECT id, file_path, media_type, description, scheduled_time, mode, channel_id,
-                       is_recurring, recurring_interval_hours, recurring_end_date, 
-                       recurring_count, recurring_posted_count, batch_id
-                FROM posts 
+            fields = [f for f in Database.BACKUP_POST_FIELDS if f in Database._posts_columns(conn)]
+            rows = conn.execute(f'''
+                SELECT id, backup_key, {', '.join(fields)}
+                FROM posts
                 WHERE user_id = ? AND status = 'pending'
-                ORDER BY scheduled_time ASC
-            ''', (user_id,))
-            
+                ORDER BY scheduled_time ASC, COALESCE(sort_key, id) ASC
+            ''', (user_id,)).fetchall()
+
             posts = []
-            for row in cursor.fetchall():
-                posts.append({
-                    'id': row[0],
-                    'file_path': row[1],
-                    'media_type': row[2],
-                    'description': row[3],
-                    'scheduled_time': row[4],
-                    'mode': row[5],
-                    'channel_id': row[6],
-                    'is_recurring': bool(row[7]) if row[7] is not None else False,
-                    'recurring_interval_hours': row[8],
-                    'recurring_end_date': row[9],
-                    'recurring_count': row[10],
-                    'recurring_posted_count': row[11],
-                    'batch_id': row[12]
-                })
-            
-            # Store backup data as JSON
-            backup_data = json.dumps(posts, default=str)
-            
-            # Insert or replace backup
-            cursor.execute('''
+            for post_id, backup_key, *values in rows:
+                entry = dict(zip(fields, values))
+                entry['is_recurring'] = bool(entry.get('is_recurring'))
+                entry['id'] = post_id
+                entry['key'] = Database._backup_key(post_id, backup_key)
+                entry['format'] = Database.BACKUP_FORMAT
+                posts.append(entry)
+
+            cursor = conn.execute('''
                 INSERT OR REPLACE INTO post_backups (user_id, backup_name, backup_data)
                 VALUES (?, ?, ?)
-            ''', (user_id, backup_name, backup_data))
-            
+            ''', (user_id, backup_name, json.dumps(posts, ensure_ascii=False, default=str)))
+            backup_id = cursor.lastrowid
             conn.commit()
-            logger.info(f"Created backup '{backup_name}' for user {user_id} with {len(posts)} posts")
-            return True
-            
+            logger.info(f"Created backup {backup_id} for user {user_id} with {len(posts)} posts")
+            return {'id': backup_id, 'name': backup_name, 'post_count': len(posts)}
         except Exception as e:
             logger.error(f"Error creating backup: {e}")
             conn.rollback()
-            return False
+            return None
         finally:
             conn.close()
 
     @staticmethod
-    def restore_backup(user_id: int, backup_name: str, replace_existing: bool = False, restore_missing_files: bool = False) -> tuple:
-        """Restore posts from a backup
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name of the backup to restore
-            replace_existing: Whether to clear existing scheduled posts first
-            restore_missing_files: Whether to restore posts even if files are missing
-            
-        Returns:
-            Tuple of (success: bool, restored_count: int, message: str)
+    def create_backup(user_id: int, backup_name: str) -> bool:
+        """Create a backup of all pending posts for a user; True if it was saved."""
+        return Database.save_backup(user_id, backup_name) is not None
+
+    @staticmethod
+    def _locate_backup_file(file_path) -> Tuple[Optional[str], bool]:
+        """(path to store, exists) for a media path from a backup.
+
+        A legacy relative path is checked under DATA_DIR, as the publisher reads it;
+        a file moved into the uploads folder is found there by name.
         """
+        if not isinstance(file_path, str) or not file_path:
+            return file_path, False
+        on_disk = Database._media_path_on_disk(file_path)
+        if on_disk and os.path.exists(on_disk):
+            return file_path, True
+        moved = os.path.join(UPLOADS_DIR, os.path.basename(file_path))
+        if os.path.exists(moved):
+            logger.info(f"Backup media found at new path: {moved}")
+            return moved, True
+        return file_path, False
+
+    @staticmethod
+    def restore_backup_detailed(user_id: int, backup_id: Optional[int] = None, backup_name: Optional[str] = None,
+                                replace_existing: bool = False, restore_missing_files: bool = False) -> Dict:
+        """Restore a backup (by id, or by name); returns what happened.
+
+        - Posts already in the schedule (same key, pending/sending/failed) are skipped.
+        - replace_existing deletes the user's pending posts first, then their media
+          files that no post uses afterwards (the restored posts included).
+        - A post whose file (or any album file) is missing is skipped, or restored
+          as failed with restore_missing_files.
+        - A post for a channel the user no longer has is skipped.
+        All rows change in one transaction; files are deleted after it commits.
+        Opens its own connection, so it can run in a worker thread.
+
+        Keys: ok, message, backup_id, backup_name, restored_ids, removed_ids, restored,
+        already_present, missing_skipped, missing_failed, channel_skipped,
+        error_skipped, albums_first_file_only, files_deleted.
+        """
+        result = {
+            'ok': False, 'message': '', 'backup_id': backup_id, 'backup_name': backup_name,
+            'restored_ids': [], 'removed_ids': [], 'restored': 0, 'already_present': 0,
+            'missing_skipped': 0, 'missing_failed': 0, 'channel_skipped': 0, 'error_skipped': 0,
+            'albums_first_file_only': 0, 'files_deleted': 0,
+        }
         conn = Database.get_connection()
-        cursor = conn.cursor()
-        
+        removed_rows = []
         try:
-            # Get backup data
-            cursor.execute('''
-                SELECT backup_data FROM post_backups 
-                WHERE user_id = ? AND backup_name = ?
-            ''', (user_id, backup_name))
-            
-            result = cursor.fetchone()
-            if not result:
-                return False, 0, f"Backup '{backup_name}' not found"
-            
-            backup_data = json.loads(result[0])
-            
+            if backup_id is not None:
+                row = conn.execute(
+                    'SELECT id, backup_name, backup_data FROM post_backups WHERE user_id = ? AND id = ?',
+                    (user_id, backup_id)).fetchone()
+            else:
+                row = conn.execute(
+                    'SELECT id, backup_name, backup_data FROM post_backups WHERE user_id = ? AND backup_name = ?',
+                    (user_id, backup_name)).fetchone()
+            if not row:
+                result['message'] = "Backup not found"
+                return result
+            result['backup_id'], result['backup_name'] = row[0], row[1]
+            try:
+                entries = json.loads(row[2])
+            except (ValueError, TypeError):
+                entries = None
+            if not isinstance(entries, list):
+                result['message'] = "This backup can't be read"
+                return result
+
+            columns = Database._posts_columns(conn)
+            channels = {r[0] for r in conn.execute(
+                'SELECT channel_id FROM user_channels WHERE user_id = ? AND is_active = TRUE', (user_id,))}
+            batches = {r[0] for r in conn.execute('SELECT id FROM post_batches WHERE user_id = ?', (user_id,))}
+
+            conn.execute('BEGIN IMMEDIATE')
             if replace_existing:
-                # Clear existing scheduled posts
-                cursor.execute('''
-                    DELETE FROM posts 
-                    WHERE user_id = ? AND status = 'pending'
-                ''', (user_id,))
-                logger.info(f"Cleared existing scheduled posts for user {user_id}")
-            
-            # Restore posts from backup
-            restored_count = 0
-            skipped_count = 0
-            missing_files_count = 0
-            
-            for post_data in backup_data:
+                removed_rows = conn.execute(
+                    "SELECT id, file_path, media_bundle_json FROM posts WHERE user_id = ? AND status = 'pending'",
+                    (user_id,)).fetchall()
+                conn.execute("DELETE FROM posts WHERE user_id = ? AND status = 'pending'", (user_id,))
+                result['removed_ids'] = [r[0] for r in removed_rows]
+
+            placeholders = ','.join('?' * len(Database.BACKUP_PRESENT_STATUSES))
+            present = {
+                Database._backup_key(r[0], r[1]) for r in conn.execute(
+                    f'SELECT id, backup_key FROM posts WHERE user_id = ? AND status IN ({placeholders})',
+                    (user_id, *Database.BACKUP_PRESENT_STATUSES))
+            }
+
+            for entry in entries:
                 try:
-                    # SECURITY: re-verify channel ownership at restore time -
-                    # the user may have lost the channel since the backup was made
-                    backup_channel = post_data.get('channel_id')
-                    if backup_channel and not Database.user_has_channel(user_id, backup_channel):
-                        skipped_count += 1
-                        logger.warning(
-                            f"Skipping restored post for user {user_id}: no longer owns channel {backup_channel}"
-                        )
+                    if not isinstance(entry, dict):
+                        raise ValueError(f"not a post: {entry!r}")
+                    key = entry.get('key') or Database._backup_key(entry.get('id'), None)
+                    if key in present:
+                        result['already_present'] += 1
                         continue
 
-                    # Check if file still exists
-                    file_path = post_data['file_path']
-                    file_exists = os.path.exists(file_path)
-                    
-                    # Try to find file with just filename if full path doesn't exist
-                    if not file_exists and '/' in file_path:
-                        filename = os.path.basename(file_path)
-                        new_path = os.path.join(UPLOADS_DIR, filename)
-                        if os.path.exists(new_path):
-                            file_path = new_path
-                            file_exists = True
-                            logger.info(f"Found file at new path: {new_path}")
-                    
-                    if not file_exists and not restore_missing_files:
-                        skipped_count += 1
-                        logger.warning(f"Skipping post - file not found: {post_data['file_path']}")
+                    # SECURITY: re-verify channel ownership at restore time -
+                    # the user may have lost the channel since the backup was made
+                    channel_id = entry.get('channel_id')
+                    if channel_id and channel_id not in channels:
+                        result['channel_skipped'] += 1
+                        logger.warning(f"Skipping restored post for user {user_id}: no longer owns channel {channel_id}")
                         continue
-                    
-                    # Determine status based on file existence
-                    status = 'pending' if file_exists else 'failed'
-                    if not file_exists:
-                        missing_files_count += 1
-                        logger.warning(f"Restoring post with missing file as failed: {post_data['file_path']}")
-                    
-                    cursor.execute('''
-                        INSERT INTO posts (
-                            user_id, file_path, media_type, description, scheduled_time, 
-                            mode, channel_id, is_recurring, recurring_interval_hours, 
-                            recurring_end_date, recurring_count, recurring_posted_count, 
-                            batch_id, status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ''', (
-                        user_id,
-                        file_path,  # Use the potentially corrected path
-                        post_data.get('media_type', 'photo'),
-                        post_data['description'],
-                        serialize_dt(post_data['scheduled_time']),
-                        post_data['mode'],
-                        post_data['channel_id'],
-                        post_data['is_recurring'],
-                        post_data.get('recurring_interval_hours'),
-                        post_data.get('recurring_end_date'),
-                        post_data.get('recurring_count'),
-                        post_data.get('recurring_posted_count', 0),
-                        post_data.get('batch_id'),
-                        status
-                    ))
-                    restored_count += 1
-                    
+
+                    values = Database._restored_post_values(conn, user_id, entry, batches, result,
+                                                           restore_missing_files)
+                    if values is None:  # a file is missing and missing files are not restored
+                        result['missing_skipped'] += 1
+                        continue
+                    values['backup_key'] = key
+                    names = [name for name in values if name in columns]
+                    cursor = conn.execute(
+                        f"INSERT INTO posts ({', '.join(names)}) VALUES ({', '.join('?' * len(names))})",
+                        [values[name] for name in names])
+                    result['restored_ids'].append(cursor.lastrowid)
+                    if key:
+                        present.add(key)
                 except Exception as post_error:
-                    logger.error(f"Error restoring individual post: {post_error}")
-                    skipped_count += 1
-            
+                    logger.error(f"Error restoring a post of backup {result['backup_id']}: {post_error}")
+                    result['error_skipped'] += 1
+
+            # Read inside the transaction: every row left is one that still needs its files
+            in_use = Database.media_paths_in_use(conn) if removed_rows else set()
             conn.commit()
-            
-            message = f"Restored {restored_count} posts"
-            if missing_files_count > 0:
-                message += f" ({missing_files_count} with missing files marked as failed)"
-            if skipped_count > 0:
-                message += f" ({skipped_count} skipped - files missing)"
-            
-            logger.info(f"Restored backup '{backup_name}' for user {user_id}: {message}")
-            return True, restored_count, message
-            
         except Exception as e:
             logger.error(f"Error restoring backup: {e}")
             conn.rollback()
-            return False, 0, f"Error restoring backup: {str(e)}"
+            result['restored_ids'], result['removed_ids'] = [], []
+            result['message'] = f"Error restoring backup: {e}"
+            return result
         finally:
             conn.close()
 
-    @staticmethod
-    def get_user_backups(user_id: int) -> List[Dict]:
-        """Get list of backups for a user
-        
-        Args:
-            user_id: The user ID
-            
-        Returns:
-            List of backup info dictionaries
-        """
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
-        cursor.execute('''
-            SELECT backup_name, created_at, backup_data
-            FROM post_backups 
-            WHERE user_id = ?
-            ORDER BY created_at DESC
-        ''', (user_id,))
-        
-        backups = []
-        for row in cursor.fetchall():
-            backup_data = json.loads(row[2])
-            backups.append({
-                'name': row[0],
-                'created_at': row[1],
-                'post_count': len(backup_data)
-            })
-        
-        conn.close()
-        return backups
+        if removed_rows:
+            result['files_deleted'] = Database._delete_unused_media(
+                [(file_path, bundle) for _id, file_path, bundle in removed_rows], in_use)
+        result['restored'] = len(result['restored_ids'])
+        result['ok'] = True
+        result['message'] = Database._restore_summary(result)
+        logger.info(f"Restored backup {result['backup_id']} for user {user_id}: {result['message']}")
+        return result
 
     @staticmethod
-    def delete_backup(user_id: int, backup_name: str) -> bool:
-        """Delete a backup
-        
-        Args:
-            user_id: The user ID
-            backup_name: Name of the backup to delete
-            
-        Returns:
-            True if successful, False otherwise
+    def _restored_post_values(conn, user_id: int, entry: Dict, batches: set, result: Dict,
+                              restore_missing_files: bool) -> Optional[Dict]:
+        """The posts row for one backup entry, or None to skip it (a file is missing)."""
+        media_type = entry.get('media_type') or 'photo'
+        bundle_json = entry.get('media_bundle_json')
+        caption_entities = entry.get('caption_entities')
+        file_path = entry.get('file_path')
+
+        if media_type == 'album' and not bundle_json:
+            # Written before backups kept albums: the original post, if it is still in the
+            # database, has the album's files; otherwise only the first file is known
+            original = None
+            if entry.get('id') is not None:
+                original = conn.execute(
+                    'SELECT media_bundle_json, caption_entities FROM posts WHERE id = ? AND user_id = ? AND file_path = ?',
+                    (entry['id'], user_id, file_path)).fetchone()
+            if original and original[0]:
+                bundle_json = original[0]
+                caption_entities = caption_entities or original[1]
+            else:
+                from .utils import get_media_type_from_extension
+                media_type = get_media_type_from_extension(file_path or '')
+                result['albums_first_file_only'] += 1
+
+        file_path, all_found = Database._locate_backup_file(file_path)
+        if bundle_json:
+            items = json.loads(bundle_json) if isinstance(bundle_json, str) else bundle_json
+            if not isinstance(items, list) or not items:
+                raise ValueError("unreadable album")
+            for item in items:
+                item['file_path'], found = Database._locate_backup_file(item.get('file_path'))
+                all_found = all_found and found
+            bundle_json = json.dumps(items)
+        if isinstance(caption_entities, (list, dict)):
+            caption_entities = json.dumps(caption_entities)
+
+        if not all_found and not restore_missing_files:
+            return None
+
+        batch_id = entry.get('batch_id')
+        values = {
+            'user_id': user_id,
+            'file_path': file_path,
+            'media_type': media_type,
+            'description': entry.get('description'),
+            'caption_entities': caption_entities,
+            'media_bundle_json': bundle_json,
+            'scheduled_time': serialize_dt(entry.get('scheduled_time')),
+            'mode': entry.get('mode') or 1,
+            'channel_id': entry.get('channel_id'),
+            'is_recurring': bool(entry.get('is_recurring')),
+            'recurring_interval_hours': entry.get('recurring_interval_hours'),
+            'recurring_end_date': serialize_dt(entry.get('recurring_end_date')),
+            'recurring_count': entry.get('recurring_count'),
+            'recurring_posted_count': entry.get('recurring_posted_count') or 0,
+            # A batch deleted since the backup is dropped, not left dangling
+            'batch_id': batch_id if batch_id in batches else None,
+            'sort_key': entry.get('sort_key'),
+            'status': 'pending',
+        }
+        # Fields a newer version added to BACKUP_POST_FIELDS come back as they were
+        for name in Database.BACKUP_POST_FIELDS:
+            if name not in values and name in entry:
+                values[name] = entry[name]
+        if not all_found:
+            values['status'] = 'failed'
+            values['failure_reason'] = Database.MISSING_FILE_ON_RESTORE
+            result['missing_failed'] += 1
+        return values
+
+    @staticmethod
+    def _restore_summary(result: Dict) -> str:
+        """One line on what a restore did, for the user."""
+        def posts(n):
+            return f"{n} post{'' if n == 1 else 's'}"
+
+        parts = [f"Restored {posts(result['restored'])}."]
+        if result['already_present']:
+            parts.append(f"{result['already_present']} already in your schedule (skipped).")
+        if result['missing_failed']:
+            parts.append(f"{posts(result['missing_failed'])} with missing files marked as failed.")
+        if result['missing_skipped']:
+            parts.append(f"{posts(result['missing_skipped'])} skipped: media files missing.")
+        if result['channel_skipped']:
+            parts.append(f"{posts(result['channel_skipped'])} skipped: channel no longer yours.")
+        if result['error_skipped']:
+            parts.append(f"{posts(result['error_skipped'])} skipped: unreadable.")
+        if result['albums_first_file_only']:
+            parts.append(f"{result['albums_first_file_only']} album(s) from an older backup restored "
+                         f"with their first file only.")
+        if result['removed_ids']:
+            removed = f"Removed {posts(len(result['removed_ids']))} that were in your schedule"
+            if result['files_deleted']:
+                removed += f" and deleted {result['files_deleted']} unused file{'' if result['files_deleted'] == 1 else 's'}"
+            parts.append(removed + ".")
+        return " ".join(parts)
+
+    @staticmethod
+    def restore_backup(user_id: int, backup_name: Optional[str] = None, replace_existing: bool = False,
+                       restore_missing_files: bool = False, backup_id: Optional[int] = None) -> tuple:
+        """Restore posts from a backup (by name, or by backup_id).
+
+        Returns (success, restored_count, message); restore_backup_detailed has the details.
         """
-        conn = Database.get_connection()
-        cursor = conn.cursor()
-        
+        result = Database.restore_backup_detailed(
+            user_id, backup_id=backup_id, backup_name=backup_name,
+            replace_existing=replace_existing, restore_missing_files=restore_missing_files)
+        return result['ok'], result['restored'], result['message']
+
+    @staticmethod
+    def _backup_info(row) -> Dict:
+        backup_id, name, created_at, post_count = row
+        created = parse_dt(created_at, naive_tz='utc')  # CURRENT_TIMESTAMP is UTC
+        return {
+            'id': backup_id,
+            'name': name,
+            'created_at': created.strftime('%Y-%m-%d %H:%M') if created else str(created_at or ''),
+            'post_count': post_count,
+        }
+
+    @staticmethod
+    def _backup_post_count(backup_data) -> int:
         try:
-            cursor.execute('''
-                DELETE FROM post_backups 
-                WHERE user_id = ? AND backup_name = ?
-            ''', (user_id, backup_name))
-            
+            entries = json.loads(backup_data)
+        except (ValueError, TypeError):
+            return 0
+        return len(entries) if isinstance(entries, list) else 0
+
+    @staticmethod
+    def get_user_backups(user_id: int) -> List[Dict]:
+        """A user's backups, newest first: {'id', 'name', 'created_at' (Kyiv, 'YYYY-MM-DD HH:MM'), 'post_count'}."""
+        conn = Database.get_connection()
+        try:
+            rows = conn.execute('''
+                SELECT id, backup_name, created_at, backup_data
+                FROM post_backups
+                WHERE user_id = ?
+                ORDER BY created_at DESC, id DESC
+            ''', (user_id,)).fetchall()
+        finally:
+            conn.close()
+        return [Database._backup_info((r[0], r[1], r[2], Database._backup_post_count(r[3]))) for r in rows]
+
+    @staticmethod
+    def get_backup(user_id: int, backup_id: int) -> Optional[Dict]:
+        """One of the user's backups by id (as in get_user_backups), or None."""
+        conn = Database.get_connection()
+        try:
+            row = conn.execute(
+                'SELECT id, backup_name, created_at, backup_data FROM post_backups WHERE user_id = ? AND id = ?',
+                (user_id, backup_id)).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        return Database._backup_info((row[0], row[1], row[2], Database._backup_post_count(row[3])))
+
+    @staticmethod
+    def delete_backup(user_id: int, backup_name: Optional[str] = None, backup_id: Optional[int] = None) -> bool:
+        """Delete one of the user's backups, by name or by backup_id; True if one was deleted."""
+        conn = Database.get_connection()
+        try:
+            if backup_id is not None:
+                cursor = conn.execute('DELETE FROM post_backups WHERE user_id = ? AND id = ?', (user_id, backup_id))
+            else:
+                cursor = conn.execute('DELETE FROM post_backups WHERE user_id = ? AND backup_name = ?',
+                                      (user_id, backup_name))
             success = cursor.rowcount > 0
             conn.commit()
-            
             if success:
-                logger.info(f"Deleted backup '{backup_name}' for user {user_id}")
-            
+                logger.info(f"Deleted backup {backup_id if backup_id is not None else backup_name!r} for user {user_id}")
             return success
-            
         except Exception as e:
             logger.error(f"Error deleting backup: {e}")
             conn.rollback()
             return False
         finally:
             conn.close()
-
-

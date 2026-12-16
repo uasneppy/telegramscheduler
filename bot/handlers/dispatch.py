@@ -207,7 +207,7 @@ async def _dispatch_callback(query, user, data, context):
     elif data.startswith("backup_") or data == "backup_menu":
         await handle_backup_callback(query, user, data)
     elif data.startswith("restore_"):
-        await handle_restore_callback(query, user, data)
+        await handle_restore_callback(query, user, data, context)
     elif data.startswith("overdue_"):
         await handle_overdue_callback(query, user, data, context)
     elif data.startswith("preview_nav_channel_"):
