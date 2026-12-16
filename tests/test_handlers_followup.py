@@ -348,6 +348,116 @@ def test_cleanup_of_old_published_media_keeps_a_file_a_pending_post_uses():
     assert not os.path.exists(own)
 
 
+# --- 9. albums follow the singles' retry policy -------------------------------------------------
+
+def _album_post(scheduled=None, **cols):
+    Database.add_user_channel(1, CH, "Alpha")
+    items = [_file(f"al{i}.jpg") for i in range(2)]
+    bundle = json.dumps([{'file_path': p, 'media_type': 'photo'} for p in items])
+    return Database.add_post(1, items[0], media_type='album', mode=2, channel_id=CH,
+                             scheduled_time=scheduled or get_current_kyiv_time(),
+                             media_bundle_json=bundle, **cols)
+
+
+ALBUM_NEVER_SENT = {
+    "flood control": lambda: RetryAfter(7),
+    "connect error": lambda: _error(NetworkError, httpx.ConnectError("refused"), "httpx.ConnectError: refused"),
+    "connect timeout": lambda: _error(TimedOut, httpx.ConnectTimeout("timed out")),
+}
+
+
+@pytest.mark.filterwarnings("ignore:.*retry_after")
+@pytest.mark.parametrize("failure", ALBUM_NEVER_SENT)
+def test_album_that_never_left_is_retried_and_published(sleeps, failure):
+    post_id = _album_post()
+    bot = ChannelBot([ALBUM_NEVER_SENT[failure]()])
+
+    asyncio.run(_publisher(bot)._post_to_channel(post_id))
+
+    assert bot.attempts == 2
+    assert _row(post_id)["status"] == "posted"
+    if failure == "flood control":
+        assert 8 in sleeps
+
+
+def test_album_read_timeout_is_not_resent(sleeps):
+    post_id = _album_post()
+    bot = ChannelBot([_error(TimedOut, httpx.ReadTimeout("timed out"))])
+
+    asyncio.run(_publisher(bot)._post_to_channel(post_id))
+
+    assert bot.attempts == 1
+    row = _row(post_id)
+    assert row["status"] == "failed"
+    assert "may already be in the channel" in row["failure_reason"]
+    [notice] = bot.messages
+    assert f"retry_post_{post_id}" in [b.callback_data for r in notice[2]["reply_markup"].inline_keyboard
+                                       for b in r]
+
+
+def test_recurring_album_is_rescheduled_after_sending(sleeps):
+    first = get_current_kyiv_time()
+    post_id = _album_post(first, is_recurring=True, recurring_interval_hours=24)
+    publisher = _publisher(ChannelBot())
+
+    asyncio.run(publisher._post_to_channel(post_id))
+
+    row = _row(post_id)
+    assert row["status"] == "pending"
+    assert row["scheduled_time"] > first
+    assert f"post_{post_id}" in publisher.scheduler.jobs
+
+
+# --- 10. a post stuck in 'sending' is never silently sent again ---------------------------------
+
+def _stuck_post(minutes_ago):
+    Database.add_user_channel(1, CH, "Alpha")
+    post_id = Database.add_post(1, _file("s.jpg"), mode=1, channel_id=CH,
+                                scheduled_time=get_current_kyiv_time() - timedelta(minutes=minutes_ago))
+    Database.claim_post_for_sending(post_id)
+    conn = Database.get_connection()
+    conn.execute("UPDATE posts SET last_retry_at = ? WHERE id = ?",
+                 (serialize_dt(get_current_kyiv_time() - timedelta(minutes=minutes_ago)), post_id))
+    conn.commit()
+    conn.close()
+    return post_id
+
+
+def test_monitor_fails_a_post_stuck_in_sending_and_tells_the_user(sleeps):
+    stuck = _stuck_post(45)
+    fresh = _stuck_post(5)
+    bot = ChannelBot()
+
+    asyncio.run(_publisher(bot)._monitor_scheduled_posts())
+
+    row = _row(stuck)
+    assert row["status"] == "failed"
+    assert "may already be in the channel" in row["failure_reason"]
+    assert "press Retry" in row["failure_reason"]
+    assert _row(fresh)["status"] == "sending"
+    assert bot.attempts == 0
+    [notice] = [m for m in bot.messages if f"#{stuck}" in m[1]]
+    assert notice[0] == 1
+    assert f"retry_post_{stuck}" in [b.callback_data for r in notice[2]["reply_markup"].inline_keyboard
+                                     for b in r]
+
+
+def test_startup_fails_posts_left_in_sending_and_tells_the_user(sleeps):
+    stuck = _stuck_post(1)
+    bot = ChannelBot()
+    publisher = _publisher(bot)
+
+    publisher._schedule_existing_posts()
+
+    assert _row(stuck)["status"] == "failed"
+    assert f"post_{stuck}" not in publisher.scheduler.jobs
+    notify = [j for j in publisher.scheduler.jobs.values() if not j.id.startswith("post_")]
+    assert len(notify) == 1
+    asyncio.run(notify[0].func(*notify[0].args, **notify[0].kwargs))
+    assert any(f"#{stuck}" in m[1] for m in bot.messages)
+    assert bot.attempts == 0
+
+
 # --- 13. the unreachable recur_* setup chain is gone --------------------------------------------
 
 def test_no_unreachable_recur_setup_chain():

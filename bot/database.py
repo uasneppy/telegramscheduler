@@ -572,27 +572,36 @@ class Database:
         return claimed
 
     @staticmethod
-    def reset_stale_sending_posts(max_age_minutes: int = 30) -> int:
-        """Return posts stuck in 'sending' (e.g. after a crash mid-upload) to 'pending'."""
+    def fail_stale_sending_posts(reason: str, max_age_minutes: int = 30) -> List[Tuple[int, int]]:
+        """Mark posts stuck in 'sending' as failed; returns their (post_id, user_id).
+
+        A post stays in 'sending' when the process died during the upload, or
+        when the result of a send could not be saved. Either way it may already
+        be in the channel, so it is never sent again on its own: the user checks
+        the channel and presses Retry.
+        """
         conn = Database.get_connection()
         cursor = conn.cursor()
 
         cutoff = (datetime.now(get_kyiv_timezone()) - timedelta(minutes=max_age_minutes)).isoformat()
         # last_retry_at doubles as the claim timestamp; fall back to scheduled_time
-        cursor.execute('''
-            UPDATE posts
-            SET status = 'pending'
-            WHERE status = 'sending'
-              AND COALESCE(last_retry_at, scheduled_time) < ?
-        ''', (cutoff,))
-
+        condition = "status = 'sending' AND COALESCE(last_retry_at, scheduled_time) < ?"
+        # One write transaction, so the posts reported are exactly the posts changed
+        cursor.execute('BEGIN IMMEDIATE')
+        cursor.execute(f'SELECT id, user_id FROM posts WHERE {condition}', (cutoff,))
+        stuck = [(row[0], row[1]) for row in cursor.fetchall()]
+        if stuck:
+            placeholders = ','.join('?' * len(stuck))
+            cursor.execute(f'''
+                UPDATE posts SET status = 'failed', failure_reason = ?
+                WHERE {condition} AND id IN ({placeholders})
+            ''', (reason, cutoff, *[post_id for post_id, _ in stuck]))
         conn.commit()
-        count = cursor.rowcount
         conn.close()
 
-        if count:
-            logger.warning(f"Reset {count} stale 'sending' posts back to pending")
-        return count
+        if stuck:
+            logger.warning(f"Marked {len(stuck)} posts stuck in 'sending' as failed: {[p for p, _ in stuck]}")
+        return stuck
 
     @staticmethod
     def reschedule_recurring_post(post_id: int, next_time: datetime):

@@ -44,6 +44,13 @@ UNCERTAIN_DELIVERY_REASON = (
 )
 
 
+# Why a post found stuck in 'sending' is marked failed instead of being sent again
+STUCK_SENDING_REASON = (
+    "Sending was interrupted and the post may already be in the channel "
+    "- check, then press Retry"
+)
+
+
 def _request_never_sent(error: Exception) -> bool:
     """Whether a network error certainly happened before the request reached Telegram.
 
@@ -185,10 +192,40 @@ class PostScheduler:
         self.scheduler.shutdown()
         logger.info("Post scheduler stopped")
     
+    def _fail_stuck_sending_posts(self, max_age_minutes: int):
+        """Mark posts stuck in 'sending' failed (never resent); returns their (post_id, user_id)."""
+        return Database.fail_stale_sending_posts(STUCK_SENDING_REASON, max_age_minutes=max_age_minutes)
+
+    async def _notify_stuck_posts(self, stuck):
+        """Tell each owner that a post stuck in 'sending' needs a check before Retry."""
+        diagnosis = {
+            'retry_possible': False,
+            'wait_time': 0,
+            'error_message': STUCK_SENDING_REASON,
+            'solution': (
+                "Sending this post was interrupted, so it may already be in the channel. "
+                "It was not sent again automatically. Check the channel, then press Retry only if it's missing."
+            ),
+            'user_action_required': True,
+            'error_type': 'delivery_uncertain'
+        }
+        for post_id, user_id in stuck:
+            await self._notify_post_failure(post_id, user_id, diagnosis)
+
     def _schedule_existing_posts(self):
         """Schedule all existing pending posts from database"""
-        # A crash mid-send can leave posts stuck in 'sending' - rescue them first
-        Database.reset_stale_sending_posts(max_age_minutes=0)
+        # A crash mid-send leaves posts in 'sending': they may be in the channel
+        # already, so they are marked failed (not resent) and their owners told
+        stuck = self._fail_stuck_sending_posts(max_age_minutes=0)
+        if stuck:
+            self.scheduler.add_job(
+                self._notify_stuck_posts,
+                trigger=DateTrigger(run_date=get_current_kyiv_time() + timedelta(seconds=10)),
+                args=[stuck],
+                id='notify_stuck_sending',
+                replace_existing=True,
+                misfire_grace_time=MISFIRE_GRACE_SECONDS
+            )
 
         pending_posts = Database.get_pending_posts()
 
@@ -402,13 +439,17 @@ class PostScheduler:
                     else:
                         logger.warning(f"Post {post_id}: signature skipped (caption would exceed 1024 chars)")
 
-                # Handle album posts separately (it records the outcome itself and
-                # never sends twice)
+                # Albums go out with sendMediaGroup; failures before the send are
+                # recorded there, a failed send is handled below like a single post's
                 if media_type == 'album' and media_bundle_json:
+                    media_group = await self._prepare_album(post_id, media_bundle_json, description,
+                                                            user_id, caption_entities)
+                    if media_group is None:
+                        return
+                    logger.info(f"Post {post_id}: Sending album with {len(media_group)} items to {target_channel}")
                     send_started = True
-                    await self._post_album_to_channel(post_id, media_bundle_json, description,
-                                                      target_channel, user_id, caption_entities)
-                    return
+                    await self.bot.send_media_group(chat_id=target_channel, media=media_group)
+                    break  # sent: record it below, like a single post
 
                 # Convert stored relative paths to absolute data paths
                 # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
@@ -550,6 +591,13 @@ class PostScheduler:
                 logger.error(f"Post {post_id}: could not record the publish failure either: {db_err}")
             return
 
+        if media_type == 'album' and not is_recurring:
+            # As before: a published album's files are left out of the daily file cleanup
+            try:
+                Database.set_post_cleanup_date(post_id, get_current_kyiv_time() + timedelta(days=7))
+            except Exception as e:
+                logger.warning(f"Post {post_id}: could not set the cleanup date: {e}")
+
         # Notify user (only in 'all' mode - digest/errors-only users
         # get their summary from the daily digest instead)
         try:
@@ -665,8 +713,11 @@ class PostScheduler:
         try:
             logger.info("Running scheduled post monitoring...")
 
-            # Rescue posts stuck in 'sending' (e.g. process died mid-upload)
-            Database.reset_stale_sending_posts(max_age_minutes=30)
+            # Posts stuck in 'sending' (the upload died, or its result could not be
+            # saved) may be in the channel: fail them instead of sending again
+            stuck = self._fail_stuck_sending_posts(max_age_minutes=30)
+            if stuck:
+                await self._notify_stuck_posts(stuck)
 
             # Get posts that should have been posted but weren't
             overdue_posts = []
@@ -941,140 +992,86 @@ class PostScheduler:
             Database.mark_post_as_posted(post_id)
             logger.info(f"Recurring post {post_id} completed")
 
-    async def _post_album_to_channel(self, post_id: int, media_bundle_json: str, description: str,
-                                   target_channel: str, user_id: int, caption_entities=None):
-        """Post an album (multiple media) to channel using sendMediaGroup"""
-        open_files = []  # Track open file handles
-        
+    async def _prepare_album(self, post_id: int, media_bundle_json: str, description: str,
+                             user_id: int, caption_entities=None):
+        """The InputMedia list for an album post, or None after recording why it can't be sent.
+
+        The files' contents are read into the InputMedia objects here, so the
+        same list can be sent again when a send is retried.
+        """
+        import json
+        from telegram import InputMediaPhoto, InputMediaVideo
+
         try:
-            import json
-            from telegram import InputMediaPhoto, InputMediaVideo
-            
-            # Parse media bundle
             media_bundle = json.loads(media_bundle_json)
-            
-            if not media_bundle or len(media_bundle) == 0:
-                logger.error(f"Empty media bundle for album post {post_id}")
-                Database.mark_post_as_failed(post_id, "Empty media bundle")
-                return
-            
-            if len(media_bundle) > 10:
-                logger.error(f"Album post {post_id} has {len(media_bundle)} items, exceeding Telegram's 10-item limit")
-                Database.mark_post_as_failed(post_id, "Album too large (>10 items)")
-                return
-            
-            # Prepare media group for Telegram
-            media_group = []
-            missing_files = []
-            
-            for i, media_item in enumerate(media_bundle):
-                file_path = media_item['file_path']
-                media_type = media_item['media_type']
+        except (ValueError, TypeError) as e:
+            logger.error(f"Album post {post_id} has an unreadable media bundle: {e}")
+            Database.mark_post_as_failed(post_id, "Unreadable media bundle")
+            return None
 
-                # Convert stored relative paths to absolute data paths
-                # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
-                if not os.path.isabs(file_path):
-                    actual_file_path = os.path.join(DATA_DIR, file_path)
-                else:
-                    actual_file_path = file_path
+        if not media_bundle:
+            logger.error(f"Empty media bundle for album post {post_id}")
+            Database.mark_post_as_failed(post_id, "Empty media bundle")
+            return None
 
-                # Check if file exists
-                if not os.path.exists(actual_file_path):
-                    missing_files.append(actual_file_path)
-                    continue
+        if len(media_bundle) > 10:
+            logger.error(f"Album post {post_id} has {len(media_bundle)} items, exceeding Telegram's 10-item limit")
+            Database.mark_post_as_failed(post_id, "Album too large (>10 items)")
+            return None
 
-                # Open file and keep it open until after send_media_group
-                f = open(actual_file_path, 'rb')
-                open_files.append(f)
-                
-                # Determine InputMedia type for Telegram
-                # No parse_mode to avoid HTML parsing issues with special chars like </3
-                if media_type in ['photo', 'document_image']:
-                    media_obj = InputMediaPhoto(
-                        media=f,
-                        caption=description if i == 0 else None,  # Caption only on first item
-                        caption_entities=caption_entities if i == 0 else None
-                    )
-                elif media_type in ['video', 'document_video']:
-                    media_obj = InputMediaVideo(
-                        media=f,
-                        caption=description if i == 0 else None,  # Caption only on first item
-                        caption_entities=caption_entities if i == 0 else None
-                    )
-                else:
-                    logger.warning(f"Unsupported media type for album: {media_type}, skipping")
-                    f.close()  # Close the file since we're not using it
-                    open_files.pop()  # Remove from tracking
-                    continue
-                
-                media_group.append(media_obj)
-            
-            # Check for missing files
-            if missing_files:
-                error_msg = f"Missing files: {', '.join(missing_files)}"
-                logger.error(f"Album post {post_id}: {error_msg}")
-                Database.mark_post_as_failed(post_id, error_msg)
-                await self.bot.send_message(
-                    chat_id=user_id,
-                    text=f"❌ Album post #{post_id} failed: Some media files not found."
-                )
-                return
-            
-            # Check if we have any valid media
-            if not media_group:
-                logger.error(f"No valid media found for album post {post_id}")
-                Database.mark_post_as_failed(post_id, "No valid media files")
-                await self.bot.send_message(
-                    chat_id=user_id,
-                    text=f"❌ Album post #{post_id} failed: No valid media files found."
-                )
-                return
-            
-            # Send media group to channel
-            logger.info(f"Post {post_id}: Sending album with {len(media_group)} items to {target_channel}")
-            logger.info(f"Post {post_id}: Album caption='{description}' on first media")
-            
-            await self.bot.send_media_group(
-                chat_id=target_channel,
-                media=media_group
-            )
-            
-            # Mark post as successfully posted
-            Database.mark_post_as_posted(post_id)
+        media_group = []
+        missing_files = []
+        for media_item in media_bundle:
+            file_path = media_item['file_path']
+            media_type = media_item['media_type']
 
-            # Set cleanup date for media files (7 days from now, Kyiv-aware)
-            Database.set_post_cleanup_date(post_id, get_current_kyiv_time() + timedelta(days=7))
+            # Legacy posts stored "uploads/..." relative paths; new posts store absolute paths
+            if not os.path.isabs(file_path):
+                actual_file_path = os.path.join(DATA_DIR, file_path)
+            else:
+                actual_file_path = file_path
 
-            logger.info(f"Album post {post_id} sent successfully with {len(media_group)} items")
+            if not os.path.exists(actual_file_path):
+                missing_files.append(actual_file_path)
+                continue
 
-            # Notify user (same as the single-post path; respects notify mode)
-            try:
-                if Database.get_notify_mode(user_id) == 'all':
-                    await self.bot.send_message(
-                        chat_id=user_id,
-                        text=f"✅ Album post #{post_id} ({len(media_group)} items) has been successfully published to the channel!"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not notify user {user_id}: {e}")
-            
-        except Exception as e:
-            logger.error(f"Failed to post album {post_id}: {e}")
-            reason = f"Album posting error: {str(e)}"
-            if isinstance(e, NetworkError) and not isinstance(e, BadRequest) and not _request_never_sent(e):
-                # The album may be in the channel already - say so instead of inviting a blind retry
-                reason = _uncertain_delivery_diagnosis(e)['error_message']
-            Database.mark_post_as_failed(post_id, reason)
+            # Caption only on the first item; no parse_mode, so text like </3 is sent as is
+            first = not media_group
+            if media_type in ['photo', 'document_image']:
+                media_cls = InputMediaPhoto
+            elif media_type in ['video', 'document_video']:
+                media_cls = InputMediaVideo
+            else:
+                logger.warning(f"Unsupported media type for album: {media_type}, skipping")
+                continue
+            with open(actual_file_path, 'rb') as f:
+                media_group.append(media_cls(
+                    media=f,  # read here, with its file name
+                    caption=description if first else None,
+                    caption_entities=caption_entities if first else None
+                ))
+
+        if missing_files:
+            error_msg = f"Missing files: {', '.join(missing_files)}"
+            logger.error(f"Album post {post_id}: {error_msg}")
+            Database.mark_post_as_failed(post_id, error_msg)
             await self.bot.send_message(
                 chat_id=user_id,
-                text=f"❌ Album post #{post_id} failed: {reason}"
+                text=f"❌ Album post #{post_id} failed: Some media files not found."
             )
-        finally:
-            # Always close all opened files
-            for f in open_files:
-                try:
-                    f.close()
-                except Exception as e:
-                    logger.warning(f"Error closing file {f.name}: {e}")
+            return None
+
+        if not media_group:
+            logger.error(f"No valid media found for album post {post_id}")
+            Database.mark_post_as_failed(post_id, "No valid media files")
+            await self.bot.send_message(
+                chat_id=user_id,
+                text=f"❌ Album post #{post_id} failed: No valid media files found."
+            )
+            return None
+
+        logger.info(f"Post {post_id}: Album caption='{description}' on first media")
+        return media_group
 
     async def cancel_post_job(self, post_id: int):
         """Cancel a scheduled job for a specific post"""

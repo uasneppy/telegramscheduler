@@ -84,11 +84,13 @@ def test_claim_prevents_double_send():
     assert Database.claim_post_for_sending(pid) is False
 
 
-def test_stale_sending_posts_are_rescued():
+def test_stale_sending_posts_are_failed_not_resent():
+    """A post stuck in 'sending' may be in the channel: it is failed, never claimed again."""
     pid = _insert_post(scheduled=AWARE)
     Database.claim_post_for_sending(pid)
-    assert Database.reset_stale_sending_posts(max_age_minutes=0) == 1
-    assert Database.claim_post_for_sending(pid) is True
+    assert Database.fail_stale_sending_posts("check first", max_age_minutes=0) == [(pid, 1)]
+    assert Database.claim_post_for_sending(pid) is False
+    assert Database.get_post_by_id(pid)['failure_reason'] == "check first"
 
 
 def test_reschedule_recurring_returns_to_pending():
