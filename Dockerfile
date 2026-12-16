@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 # The bot runs as this unprivileged user. The entrypoint starts as root only to give
 # DATA_DIR to it (older deployments have a root-owned ./data) and then drops root.
