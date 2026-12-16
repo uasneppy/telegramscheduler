@@ -10,7 +10,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
 
 from ..caption_recovery import handle_recover_captions_command, handle_recover_captions_interactive
-from ..database import Database
+from ..database import Database, serialize_dt
 from ..utils import get_current_kyiv_time, get_kyiv_timezone, get_media_icon
 from ..states import BotStates
 from .common import caption_length_error_html, discard_unused_upload, entities_to_json, logger
@@ -307,8 +307,11 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
         await update.message.reply_text(too_long, parse_mode='HTML')
         return
     
-    # Update post caption in database (the old formatting does not fit the new text)
-    Database.update_post_description(post_id, new_caption, None, user_id=user.id)
+    # Update post caption in database (the old formatting does not fit the new text),
+    # only while the post is still queued
+    if not update_pending_post(user.id, post_id, description=new_caption, caption_entities=None):
+        await refuse_stale_edit_input(update.message, user, post_id)
+        return
     
     # Reset user session before replying, so a failed reply cannot leave the state behind
     Database.update_user_session(user.id, BotStates.IDLE)
@@ -335,10 +338,14 @@ async def delete_post_from_preview(post_id: int, user_id: int):
     row = cursor.fetchone()
     
     if row:
-        # Delete the post from database
-        cursor.execute('DELETE FROM posts WHERE id = ? AND user_id = ?', (post_id, user_id))
-        in_use = Database.media_paths_in_use(conn)
-        conn.commit()
+        # Delete the post from database, unless it was published or is being sent
+        cursor.execute("DELETE FROM posts WHERE id = ? AND user_id = ? AND status IN ('pending', 'failed')",
+                       (post_id, user_id))
+        if cursor.rowcount == 0:
+            row = None
+        else:
+            in_use = Database.media_paths_in_use(conn)
+            conn.commit()
     
     conn.close()
     if row:
@@ -361,6 +368,15 @@ async def handle_preview_navigation(query, user, post_index: int):
 
 async def handle_edit_caption_callback(query, user, post_id: int):
     """Handle edit caption callback"""
+    
+    post = Database.get_post_by_id(post_id)
+    if not post or post['user_id'] != user.id:
+        await query.answer("❌ Post not found or access denied", show_alert=True)
+        return
+    reason = post_change_refusal(post)
+    if reason:
+        await query.answer(reason, show_alert=True)
+        return
     
     # Set user session to caption editing mode
     session_data = {'editing_post_id': post_id}
@@ -517,8 +533,9 @@ async def edit_post_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -590,8 +607,9 @@ async def edit_post_schedule_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -666,8 +684,9 @@ async def edit_post_description_handler(query, user, post_id):
         file_path, media_type, description, scheduled_time, channel_id, mode, status = row
         
         # Check if post can be edited
-        if status not in ['pending', 'failed']:
-            await query.edit_message_text("❌ Only pending or failed posts can be edited!")
+        reason = post_change_refusal({'status': status})
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Get channel name
@@ -1067,39 +1086,35 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
             await update.message.reply_text(too_long, parse_mode='HTML')
             return
     
-    # Update the caption in database
-    success = Database.update_post_description(post_id, new_caption, user_id=user.id)
-    
-    if success:
-        # Show success message and move to next post
+    # Update the caption in database, only while the post is still queued
+    if not update_pending_post(user.id, post_id, description=new_caption, caption_entities=None):
+        await refuse_stale_edit_input(update.message, user, post_id)
+        return
+
+    # Show success message and move to next post
+    await update.message.reply_text(
+        f"✅ <b>Caption {action_text.title()}!</b>\n\n"
+        f"Post #{post_id} caption has been {action_text}.\n\n"
+        f"Moving to next post...",
+        parse_mode='HTML'
+    )
+
+    # Move to next post automatically
+    posts_list = Database.get_scheduled_posts_for_channel(user.id, channel_id)
+    next_index = post_index + 1
+
+    if next_index >= len(posts_list):
+        # We're done with all posts
+        Database.update_user_session(user.id, BotStates.IDLE)
         await update.message.reply_text(
-            f"✅ <b>Caption {action_text.title()}!</b>\n\n"
-            f"Post #{post_id} caption has been {action_text}.\n\n"
-            f"Moving to next post...",
+            "🎉 <b>All Done!</b>\n\n"
+            "You've finished editing captions for all scheduled posts in this channel!",
             parse_mode='HTML'
         )
-        
-        # Move to next post automatically
-        posts_list = Database.get_scheduled_posts_for_channel(user.id, channel_id)
-        next_index = post_index + 1
-        
-        if next_index >= len(posts_list):
-            # We're done with all posts
-            Database.update_user_session(user.id, BotStates.IDLE)
-            await update.message.reply_text(
-                "🎉 <b>All Done!</b>\n\n"
-                "You've finished editing captions for all scheduled posts in this channel!",
-                parse_mode='HTML'
-            )
-        else:
-            # Show next post for editing
-            await asyncio.sleep(1)  # Brief pause before showing next post
-            await show_post_for_caption_editing_via_message(update, user, channel_id, next_index, posts_list)
     else:
-        await update.message.reply_text(
-            f"❌ Error updating caption for post #{post_id}. Please try again.",
-            parse_mode='HTML'
-        )
+        # Show next post for editing
+        await asyncio.sleep(1)  # Brief pause before showing next post
+        await show_post_for_caption_editing_via_message(update, user, channel_id, next_index, posts_list)
 
 async def show_post_for_caption_editing_via_message(update, user, channel_id, post_index, posts_list=None):
     """Show post for caption editing via new message (not query edit)"""
@@ -1401,6 +1416,81 @@ def _end_post_edit(user_id):
         Database.update_user_session(user_id, BotStates.IDLE)
 
 
+# Why a post that is no longer queued can't be edited (Bug 10: stale buttons and prompts)
+_NOT_EDITABLE = {
+    'failed': "⚠️ This post failed to publish, so it can't be changed any more. "
+              "Use 🔄 Retry (/retry) to queue it again, then edit it.",
+    'sending': "⏳ This post is being published right now, so it can't be changed any more.",
+    'posted': "✅ This post has already been published, so it can't be changed any more.",
+}
+_NOT_DELETABLE = {
+    'sending': "⏳ This post is being published right now, so it can't be deleted.",
+    'posted': "✅ This post has already been published, so it can't be deleted here.",
+}
+
+
+def post_change_refusal(post, deleting=False):
+    """None if the post may still be changed (or deleted); else the reason to show the user.
+
+    Only a queued ('pending') post can be edited. A failed post can still be deleted,
+    but editing it needs Retry first; published, sending and deleted posts are final.
+    """
+    status = post.get('status') if post else None
+    if status == 'pending' or (deleting and status == 'failed'):
+        return None
+    if deleting:
+        return _NOT_DELETABLE.get(status, "🗑️ This post was already deleted.")
+    return _NOT_EDITABLE.get(status, "🗑️ This post was deleted, so it can't be changed any more.")
+
+
+def update_pending_post(user_id, post_id, **columns):
+    """Set columns of the user's post only while it is still pending; True if it was.
+
+    The status check is part of the UPDATE itself, so a post that was published,
+    deleted or claimed for sending after the caller looked is never changed.
+    """
+    if 'scheduled_time' in columns:
+        columns['scheduled_time'] = serialize_dt(columns['scheduled_time'])
+    assignments = ', '.join(f"{name} = ?" for name in columns)
+    conn = Database.get_connection()
+    try:
+        cursor = conn.execute(
+            f"UPDATE posts SET {assignments} WHERE id = ? AND user_id = ? AND status = 'pending'",
+            [*columns.values(), post_id, user_id])
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def delete_queued_post(user_id, post_id):
+    """Mark the user's pending or failed post deleted; False if it was published, sending or gone."""
+    conn = Database.get_connection()
+    try:
+        cursor = conn.execute(
+            "UPDATE posts SET status = 'deleted', deleted_from_status = NULL "
+            "WHERE id = ? AND user_id = ? AND status IN ('pending', 'failed')", (post_id, user_id))
+        conn.commit()
+        return cursor.rowcount > 0
+    finally:
+        conn.close()
+
+
+def stale_post_refusal(user_id, post_id, deleting=False):
+    """The reason the user's post can no longer be changed, read fresh from the database."""
+    post = Database.get_post_by_id(post_id)
+    if not post or post.get('user_id') != user_id:
+        return "❌ Post not found or access denied"
+    return post_change_refusal(post, deleting) or "❌ This post can't be changed any more."
+
+
+async def refuse_stale_edit_input(message, user, post_id):
+    """Answer edit input for a post that moved on (published, failed, deleted) and stop waiting for it."""
+    reason = stale_post_refusal(user.id, post_id)
+    _end_post_edit(user.id)
+    await message.reply_text(reason)
+
+
 async def handle_editposts_caption(query, user, post_id):
     """Start caption editing for a post"""
     try:
@@ -1408,6 +1498,10 @@ async def handle_editposts_caption(query, user, post_id):
         
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         # Store editing context in session
@@ -1440,6 +1534,10 @@ async def handle_editposts_media(query, user, post_id):
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
             return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
         
         # Store editing context in session
         _start_post_edit(user.id, post_id, 'media', BotStates.EDIT_POST_MEDIA)
@@ -1471,6 +1569,10 @@ async def handle_editposts_schedule(query, user, post_id):
         
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         scheduled_time = post.get('scheduled_time')
@@ -1519,11 +1621,15 @@ async def handle_editposts_post_next(query, user, post_id, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
 
-        new_time = get_current_kyiv_time() + timedelta(minutes=1)
-        success = Database.update_post_schedule(post_id, new_time, user_id=user.id)
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
 
-        if not success:
-            await query.answer("Failed to reschedule", show_alert=True)
+        new_time = get_current_kyiv_time() + timedelta(minutes=1)
+        if not update_pending_post(user.id, post_id, scheduled_time=new_time):
+            # It moved on (published, deleted, claimed for sending) since we looked
+            await query.answer(stale_post_refusal(user.id, post_id), show_alert=True)
             return
 
         scheduler = get_shared_scheduler(context)
@@ -1557,12 +1663,17 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
         
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+        
         # Calculate new time from now
         current_time = get_current_kyiv_time()
         new_time = current_time + timedelta(hours=hours)
         
-        # Update database
-        success = Database.update_post_schedule(post_id, new_time, user_id=user.id)
+        # Update database, only while the post is still queued
+        success = update_pending_post(user.id, post_id, scheduled_time=new_time)
         
         if success:
             # Update scheduler if available
@@ -1586,7 +1697,7 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
                 updated_post = Database.get_post_by_id(post_id)
                 await show_edit_post_details(query, user, updated_post, current_index, len(session_data['edit_post_ids']), channel_name)
         else:
-            await query.answer("Failed to update schedule", show_alert=True)
+            await query.answer(stale_post_refusal(user.id, post_id), show_alert=True)
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_schedule_quick: {e}", exc_info=True)
@@ -1596,6 +1707,15 @@ async def handle_editposts_schedule_quick(query, user, post_id, hours, context):
 async def handle_editposts_schedule_custom(query, user, post_id):
     """Start custom schedule input for a post"""
     try:
+        post = Database.get_post_by_id(post_id)
+        if not post or post['user_id'] != user.id:
+            await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+
         # Store editing context
         _start_post_edit(user.id, post_id, 'schedule', BotStates.EDIT_POST_SCHEDULE)
         
@@ -1622,6 +1742,10 @@ async def handle_editposts_delete(query, user, post_id):
         
         if not post or post['user_id'] != user.id:
             await query.edit_message_text("❌ Post not found or access denied")
+            return
+        reason = post_change_refusal(post, deleting=True)
+        if reason:
+            await query.answer(reason, show_alert=True)
             return
         
         description = post['description'] or 'No caption'
@@ -1654,18 +1778,19 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
             await query.answer("Post not found or access denied", show_alert=True)
             return
         
-        # Delete the post
-        success = Database.delete_post(post_id, user.id)
+        reason = post_change_refusal(post, deleting=True)
+        if reason:
+            await query.answer(reason, show_alert=True)
+            return
+        
+        # Delete the post, only while it is still queued or failed
+        success = delete_queued_post(user.id, post_id)
         
         if success:
-            # Remove from scheduler if available
-            if context and context.application and context.application.bot_data:
-                scheduler = context.application.bot_data.get('scheduler')
-                if scheduler:
-                    try:
-                        scheduler.scheduler.remove_job(f"post_{post_id}")
-                    except:
-                        pass  # Job might not exist
+            # Remove its job from the scheduler if available
+            scheduler = get_shared_scheduler(context)
+            if scheduler:
+                await scheduler.cancel_post_job(post_id)
             
             # The row is only marked deleted: its media file stays until the daily
             # purge, which also keeps files that another post still uses
@@ -1706,7 +1831,7 @@ async def handle_editposts_confirm_delete(query, user, post_id, context):
                     
                     await show_edit_post_details(query, user, next_post, current_index, len(post_ids), channel_name)
         else:
-            await query.answer("Failed to delete post", show_alert=True)
+            await query.answer(stale_post_refusal(user.id, post_id, deleting=True), show_alert=True)
         
     except Exception as e:
         logger.error(f"Error in handle_editposts_confirm_delete: {e}", exc_info=True)
@@ -1816,8 +1941,12 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
             await update.message.reply_text(too_long, parse_mode='HTML')
             return True
         
-        # Update the post
-        success = Database.update_post_description(editing_post_id, new_caption, caption_entities_json, user_id=user.id)
+        # Update the post, only while it is still queued
+        success = update_pending_post(user.id, editing_post_id, description=new_caption,
+                                      caption_entities=caption_entities_json)
+        if not success:
+            await refuse_stale_edit_input(update.message, user, editing_post_id)
+            return True
         
         if success:
             # Stop waiting for caption input before replying
@@ -1854,8 +1983,11 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
                 )
                 return True
             
-            # Update the post
-            success = Database.update_post_schedule(editing_post_id, new_time, user_id=user.id)
+            # Update the post, only while it is still queued
+            success = update_pending_post(user.id, editing_post_id, scheduled_time=new_time)
+            if not success:
+                await refuse_stale_edit_input(update.message, user, editing_post_id)
+                return True
             
             if success:
                 # Stop waiting for time input before anything else can fail
@@ -2172,17 +2304,18 @@ async def handle_editposts_media_input(update: Update, user, file_path: str, med
             except (ValueError, TypeError):
                 pass
     
-    # Update the post with new media
-    success = bool(post) and Database.update_post_media(editing_post_id, file_path, media_type, user_id=user.id)
+    # Update the post with new media, only while it is still queued; a single
+    # media post now, so the scheduler must not send the old album
+    success = bool(post) and update_pending_post(user.id, editing_post_id, file_path=file_path,
+                                                 media_type=media_type, media_bundle_json=None)
+    
+    if not success and post and post.get('user_id') == user.id:
+        # It was published, failed or deleted meanwhile: the new file was never attached
+        discard_unused_upload(file_path)
+        await refuse_stale_edit_input(update.message, user, editing_post_id)
+        return True
     
     if success:
-        if post.get('media_bundle_json'):
-            # The post is a single media post now; the scheduler must not send the old album
-            conn = Database.get_connection()
-            conn.execute('UPDATE posts SET media_bundle_json = NULL WHERE id = ? AND user_id = ?',
-                         (editing_post_id, user.id))
-            conn.commit()
-            conn.close()
         
         # Delete the old files no post uses any more
         for old_path in dict.fromkeys(p for p in old_paths if p and p != file_path):

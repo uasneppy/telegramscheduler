@@ -27,11 +27,8 @@ async def handle_delete_post_callback(query, user, post_id: int):
             parse_mode='HTML'
         )
     else:
-        await query.edit_message_text(
-            f"❌ <b>Delete Failed</b>\n\n"
-            f"Could not delete post #{post_id}. It may have already been removed.",
-            parse_mode='HTML'
-        )
+        # Published, being sent, already deleted or not the user's: say which
+        await query.answer(stale_post_refusal(user.id, post_id, deleting=True), show_alert=True)
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE,
                             user, mode: str, session_data: dict):
@@ -157,11 +154,9 @@ async def handle_individual_post_edit(update: Update, user, text: str, post_id: 
             )
             return
         
-        # Update the post schedule in database
-        success = Database.update_post_schedule(post_id, scheduled_dt, user_id=user.id)
-        
-        if not success:
-            await update.message.reply_text("❌ Failed to update post schedule. Please try again.")
+        # Update the post schedule in database, only while the post is still queued
+        if not update_pending_post(user.id, post_id, scheduled_time=scheduled_dt):
+            await refuse_stale_edit_input(update.message, user, post_id)
             return
         
         # Update the scheduler
@@ -387,11 +382,9 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
             await update.message.reply_text(too_long, parse_mode='HTML')
             return
         
-        # Update the post description in database
-        success = Database.update_post_description(post_id, new_description, user_id=user.id)
-        
-        if not success:
-            await update.message.reply_text("❌ Failed to update post description. Please try again.")
+        # Update the post description in database, only while the post is still queued
+        if not update_pending_post(user.id, post_id, description=new_description, caption_entities=None):
+            await refuse_stale_edit_input(update.message, user, post_id)
             return
         
         # Reset user session before replying, so a failed reply cannot leave the state behind
@@ -1345,7 +1338,7 @@ from .channels import handle_channel_input, handle_channel_signature_input
 from .editing import (
     delete_post_from_preview, handle_album_caption_input, handle_caption_edit_input,
     handle_early_album_caption, handle_editposts_input, handle_mode3_caption_input,
-    handle_new_caption_input,
+    handle_new_caption_input, refuse_stale_edit_input, stale_post_refusal, update_pending_post,
 )
 from .recurring import (
     handle_recurring_caption_input, handle_recurring_count_input, handle_recurring_date_input,
