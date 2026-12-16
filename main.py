@@ -25,6 +25,7 @@ from bot.handlers import (
     edit_captions_handler, editposts_handler, status_handler
 )
 from bot.database import init_database
+from bot.db_backup import schedule_nightly_db_backup
 from bot.scheduler import PostScheduler
 from bot.update_processor import PerUserUpdateProcessor
 from bot.web.command import web_command
@@ -66,6 +67,9 @@ async def post_init(application):
     scheduler.start()
     # Store scheduler in application context
     application.bot_data['scheduler'] = scheduler
+
+    # Nightly off-site database backup to ADMIN_CHAT_ID (NIGHTLY_DB_BACKUP=false turns it off)
+    schedule_nightly_db_backup(scheduler, application.bot)
 
     # Web board (opt-in via WEB_BASE_URL). The web server module, and with it aiohttp,
     # is imported only when the board is switched on, so a deployment without the board

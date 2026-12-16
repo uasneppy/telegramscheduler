@@ -28,6 +28,32 @@ ALLOWED_USER_IDS = _parse_allowed_user_ids(os.getenv("ALLOWED_USER_IDS"))
 # Telegram user ID). Unset = errors only go to the log.
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID") or None
 
+
+def _parse_bool(raw, default):
+    """An on/off env switch: false/0/no/off is off, true/1/yes/on is on, unset or empty is the default."""
+    value = (raw or "").strip().lower()
+    if value in ("false", "0", "no", "off"):
+        return False
+    if value in ("true", "1", "yes", "on"):
+        return True
+    return default
+
+
+def _parse_hour(raw, default):
+    """An hour of the day (0-23); anything else is the default."""
+    try:
+        hour = int((raw or "").strip())
+    except ValueError:
+        return default
+    return hour if 0 <= hour <= 23 else default
+
+
+# Nightly off-site backup: once a night a compressed copy of the database is sent to
+# ADMIN_CHAT_ID as a document (only when ADMIN_CHAT_ID is set). NIGHTLY_DB_BACKUP=false
+# turns it off; NIGHTLY_DB_BACKUP_HOUR is the hour it runs, Kyiv time (default 4).
+NIGHTLY_DB_BACKUP = _parse_bool(os.getenv("NIGHTLY_DB_BACKUP"), default=True)
+NIGHTLY_DB_BACKUP_HOUR = _parse_hour(os.getenv("NIGHTLY_DB_BACKUP_HOUR"), default=4)
+
 # Channel configuration (optional - bot supports multi-channel)
 CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", None)
 
