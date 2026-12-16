@@ -111,7 +111,7 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
     
     # Format post details
     media_icon = get_media_icon(post['media_type'])
-    description_text = f'"{post["description"]}"' if post.get('description') else "_No caption_"
+    description_text = f'"{escape_markdown(post["description"])}"' if post.get('description') else "_No caption_"
     
     # Get channel name
     channel_name = "Unknown"
@@ -132,7 +132,7 @@ async def show_post_preview(update_or_query, user_id: int, post_index: int, post
 👁️ *Post Preview* ({post_index + 1}/{len(posts_list)})
 
 {media_icon} *Media:* {post['media_type'].title()}
-📺 *Channel:* {channel_name}
+📺 *Channel:* {escape_markdown(channel_name)}
 📝 *Caption:* {description_text}
 {scheduled_text}
 
@@ -288,28 +288,25 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
         await update.message.reply_text("❌ No post being edited. Please start again.")
         return
     
-    # Update post caption in database
-    conn = Database.get_connection()
-    cursor = conn.cursor()
+    new_caption = text.strip()
+    too_long = caption_length_error(new_caption)
+    if too_long:
+        # Keep waiting for a shorter caption
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
     
-    cursor.execute('''
-        UPDATE posts 
-        SET description = ? 
-        WHERE id = ? AND user_id = ?
-    ''', (text.strip(), post_id, user.id))
+    # Update post caption in database (the old formatting does not fit the new text)
+    Database.update_post_description(post_id, new_caption, None, user_id=user.id)
     
-    conn.commit()
-    conn.close()
+    # Reset user session before replying, so a failed reply cannot leave the state behind
+    Database.update_user_session(user.id, BotStates.IDLE)
     
     await update.message.reply_text(
         f"✅ Caption updated successfully!\n\n"
-        f"*New caption:* {text}\n\n"
+        f"*New caption:* {escape_markdown(new_caption)}\n\n"
         f"Use /preview to see your updated post.",
         parse_mode='Markdown'
     )
-    
-    # Reset user session
-    Database.update_user_session(user.id, BotStates.IDLE)
 
 async def delete_post_from_preview(post_id: int, user_id: int):
     """Delete a post from preview"""
@@ -433,7 +430,7 @@ async def edit_mode2_posts_handler(query, user, channel_id):
             reply_markup = InlineKeyboardMarkup(keyboard)
             
             await query.edit_message_text(
-                f"*✏️ Edit Captioned Posts - {channel['channel_name']}*\n\n"
+                f"*✏️ Edit Captioned Posts* - {escape_markdown(channel['channel_name'])}\n\n"
                 "No Mode 2 scheduled posts found for editing.",
                 reply_markup=reply_markup,
                 parse_mode='Markdown'
@@ -441,7 +438,7 @@ async def edit_mode2_posts_handler(query, user, channel_id):
             return
         
         # Build post list with edit buttons
-        message = f"*✏️ Edit Captioned Posts - {channel['channel_name']}*\n\n"
+        message = f"*✏️ Edit Captioned Posts* - {escape_markdown(channel['channel_name'])}\n\n"
         message += f"Select a post to edit its schedule:\n\n"
         
         keyboard = []
@@ -541,9 +538,9 @@ async def edit_post_handler(query, user, post_id):
         media_icon = {'photo': '📸', 'video': '🎥', 'audio': '🎵', 'animation': '🎬', 'document': '📄'}.get(media_type, '📁')
         
         message = f"*✏️ Edit Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {channel_name}\n"
+        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
         message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Description:* {description or 'No description'}\n"
+        message += f"*📝 Description:* {escape_markdown(description or 'No description')}\n"
         message += f"*⏰ Current Schedule:* {time_str}\n\n"
         message += "*What would you like to edit?*"
         
@@ -618,9 +615,9 @@ async def edit_post_schedule_handler(query, user, post_id):
         Database.update_user_session(user.id, BotStates.WAITING_DATE_INPUT, {'editing_post_id': post_id})
         
         message = f"*⏰ Edit Schedule - Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {channel_name}\n"
+        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
         message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Description:* {description or 'No description'}\n"
+        message += f"*📝 Description:* {escape_markdown(description or 'No description')}\n"
         message += f"*⏰ Current Schedule:* {time_str}\n\n"
         message += "*Enter new date and time:*\n"
         message += "`YYYY-MM-DD HH:MM`\n\n"
@@ -694,9 +691,9 @@ async def edit_post_description_handler(query, user, post_id):
         Database.update_user_session(user.id, BotStates.WAITING_DESCRIPTION_INPUT, {'editing_post_id': post_id})
         
         message = f"*📝 Edit Description - Post #{post_id}*\n\n"
-        message += f"*📺 Channel:* {channel_name}\n"
+        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
         message += f"*📁 Type:* {media_icon} {media_type.title()}\n"
-        message += f"*📝 Current Description:* {description or 'No description'}\n"
+        message += f"*📝 Current Description:* {escape_markdown(description or 'No description')}\n"
         message += f"*⏰ Schedule:* {time_str}\n\n"
         message += "*Enter new description:*\n"
         message += "Type your new description or send 'skip' to remove description."
@@ -803,9 +800,9 @@ async def delete_all_captions_handler(update: Update, context: ContextTypes.DEFA
         confirmation_message = f"""
 ⚠️ *Delete All Captions*
 
-You currently have **{posts_with_captions}** posts with captions.
+You currently have *{posts_with_captions}* posts with captions.
 
-**This action will:**
+*This action will:*
 • Remove ALL captions from ALL your posts
 • Keep your media files and schedule intact
 • Cannot be undone automatically
@@ -838,7 +835,7 @@ async def handle_delete_captions_callback(query, user, data):
             message = f"""
 ✅ *Captions Deleted Successfully*
 
-**{deleted_count}** captions have been removed from your posts.
+*{deleted_count}* captions have been removed from your posts.
 
 Your media files and schedules remain intact. You can use `/recover_captions` or `/recover_interactive` if you need to restore any captions later.
 """
@@ -953,7 +950,7 @@ async def show_post_for_caption_editing(query, user, channel_id, post_index, pos
     message = f"""
 ✏️ *Edit Captions* - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {channel_name}
+📺 *Channel:* {escape_markdown(channel_name)}
 {media_icon} *Post #{post['id']}*
 📅 *Scheduled:* {time_str}
 
@@ -1018,16 +1015,16 @@ async def prompt_caption_input(query, user, channel_id, post_index):
     message = f"""
 ✏️ *Edit Caption* - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {channel_name}
+📺 *Channel:* {escape_markdown(channel_name)}
 {media_icon} *Post #{post['id']}*
 
 *Current Caption:*
 {current_caption}
 
 *Type your new caption:*
-Send your new caption as a text message. It can be as long or short as you want.
+Send your new caption as a text message (up to 1024 characters).
 
-To remove the caption entirely, send: **REMOVE**
+To remove the caption entirely, send: *REMOVE*
 """
     
     # Set user state to await caption input
@@ -1058,6 +1055,11 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
     else:
         new_caption = text
         action_text = "updated"
+        too_long = caption_length_error(new_caption)
+        if too_long:
+            # Keep waiting for a shorter caption
+            await update.message.reply_text(too_long, parse_mode='Markdown')
+            return
     
     # Update the caption in database
     success = Database.update_post_description(post_id, new_caption, user_id=user.id)
@@ -1159,7 +1161,7 @@ async def show_post_for_caption_editing_via_message(update, user, channel_id, po
     message = f"""
 ✏️ *Edit Captions* - Post {post_index + 1}/{len(posts_list)}
 
-📺 *Channel:* {channel_name}
+📺 *Channel:* {escape_markdown(channel_name)}
 {media_icon} *Post #{post['id']}*
 📅 *Scheduled:* {time_str}
 
@@ -1252,7 +1254,7 @@ async def show_edit_post_details(query, user, post, current_index, total_posts, 
         display_desc = description[:100] + "..." if len(description) > 100 else description
         
         message = f"✏️ *Edit Post {current_index + 1}/{total_posts}*\n\n"
-        message += f"*📺 Channel:* {channel_name}\n"
+        message += f"*📺 Channel:* {escape_markdown(channel_name)}\n"
         message += f"*📁 Type:* {media_icon} {media_type.replace('document_', '').title()}\n"
         message += f"*📝 Caption:* {escape_markdown(display_desc)}\n"
         message += f"*⏰ Scheduled:* {time_str}\n\n"
@@ -2000,6 +2002,12 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
         await update.message.reply_text("❌ Error: Invalid media index.")
         return
     
+    too_long = caption_length_error(text)
+    if too_long:
+        # Stay on this item until a shorter caption arrives
+        await update.message.reply_text(too_long, parse_mode='Markdown')
+        return
+    
     item = media_items[index]
     file_path = item['file_path']
     media_type = item['media_type']
@@ -2114,7 +2122,7 @@ async def finish_mode3_captioning(query_or_message, user, session_data: dict):
     message_text = (
         f"✅ *All Captions Added!*\n\n"
         f"*Media:* {len(saved_posts)} items\n"
-        f"*Channel:* {channel_name}\n\n"
+        f"*Channel:* {escape_markdown(channel_name or '')}\n\n"
         f"Tap *Schedule Posts* to set posting times."
     )
     
