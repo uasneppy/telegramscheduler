@@ -70,7 +70,8 @@ def test_round2_database_upgrades_in_place():
         new_columns = [row[1] for row in conn.execute("PRAGMA table_info(posts)")]
         # Every old column, in the same order, then the new ones
         assert new_columns[:len(old_columns)] == old_columns
-        assert new_columns[len(old_columns):] == ["file_id", "file_unique_id", "buttons_json"]
+        # other features add their own columns too; these three are content's
+            assert {"file_id", "file_unique_id", "buttons_json"} <= set(new_columns[len(old_columns):])
         rows = conn.execute(f"SELECT {', '.join(old_columns)} FROM posts ORDER BY id").fetchall()
         assert rows == old_rows
         # Every index and trigger is back, unchanged
