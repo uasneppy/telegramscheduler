@@ -26,6 +26,7 @@ from bot.handlers import (
 )
 from bot.database import init_database
 from bot.scheduler import PostScheduler
+from bot.heartbeat import start_heartbeat
 from bot.update_processor import PerUserUpdateProcessor
 from bot.web.command import web_command
 import config
@@ -64,6 +65,8 @@ async def post_init(application):
     # Reuse the application's bot (and its HTTP pool) instead of a second Bot
     scheduler = PostScheduler(bot=application.bot)
     scheduler.start()
+    # Liveness heartbeat in DATA_DIR for the Docker health check (bot/heartbeat.py)
+    start_heartbeat(scheduler, config.DATA_DIR)
     # Store scheduler in application context
     application.bot_data['scheduler'] = scheduler
 
