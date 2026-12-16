@@ -10,7 +10,9 @@ from telegram.ext import ContextTypes
 from ..database import Database
 from ..utils import get_current_kyiv_time
 from ..states import BotStates
-from .common import caption_length_error_html, discard_session_uploads, logger, NOTIFY_MODE_LABELS
+from .common import (
+    caption_length_error_html, discard_session_uploads, logger, NOTIFY_MODE_LABELS, signature_skip_note,
+)
 
 
 async def handle_delete_post_callback(query, user, post_id: int):
@@ -414,7 +416,8 @@ async def handle_individual_post_description_edit(update: Update, user, text: st
                 f"✅ <b>Post Description Updated Successfully!</b>\n\n"
                 f"<b>Post #{post_id}:</b> {html.escape(channel_name)}\n"
                 f"<b>New Description:</b> {html.escape(desc_text)}\n\n"
-                "The post description has been updated.",
+                "The post description has been updated."
+                f"{signature_skip_note(user.id, channel_id, description)}",
                 parse_mode='HTML'
             )
         else:

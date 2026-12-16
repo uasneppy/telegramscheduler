@@ -48,6 +48,35 @@ def caption_length_error_html(text):
     return _caption_length_message(text, "<b>", "</b>")
 
 
+def signature_fits(caption, signature):
+    """True if the channel signature can be appended to caption within the caption limit.
+
+    Mirrors the publisher (PostScheduler), which appends "\n\n" + signature to
+    the caption and skips the signature when the result would be too long.
+    """
+    if not signature:
+        return True
+    combined = f"{caption}\n\n{signature}" if caption else signature
+    return len(combined) <= CAPTION_MAX_LENGTH
+
+
+def signature_skip_note(user_id, channel_id, caption):
+    """An HTML line for a caption saved for a channel whose signature it leaves no room for, else ""."""
+    signature = Database.get_channel_signature(user_id, channel_id) if channel_id else None
+    if signature_fits(caption, signature):
+        return ""
+    room = CAPTION_MAX_LENGTH - len(signature) - 2
+    return (f"\n\n⚠️ With the channel's signature this caption would be over {CAPTION_MAX_LENGTH} "
+            f"characters, so the post will be published without the signature. "
+            f"Keep it to {room} characters to include it.")
+
+
+def signature_skip_note_for_post(user_id, post_id, caption):
+    """signature_skip_note for a saved post's channel."""
+    post = Database.get_post_by_id(post_id)
+    return signature_skip_note(user_id, post.get('channel_id'), caption) if post else ""
+
+
 def entities_to_json(entities):
     """Serialize Telegram message entities for the posts.caption_entities column (None if none)."""
     if not entities:

@@ -14,7 +14,10 @@ from ..caption_recovery import handle_recover_captions_command, handle_recover_c
 from ..database import Database, serialize_dt
 from ..utils import get_current_kyiv_time, get_kyiv_timezone, get_media_icon
 from ..states import BotStates
-from .common import caption_length_error_html, discard_unused_upload, entities_to_json, logger
+from .common import (
+    caption_length_error_html, discard_unused_upload, entities_to_json, logger, signature_skip_note,
+    signature_skip_note_for_post,
+)
 
 
 def _typed_caption_entities(message, text):
@@ -88,7 +91,8 @@ async def handle_album_caption_input(update: Update, user, text: str, session_da
         f"✅ <b>Caption saved!</b>\n\n"
         f'📝 Caption: "{escaped_text}"\n'
         f"{size_line}\n"
-        f"📤 Send more media or use /schedule when ready.",
+        f"📤 Send more media or use /schedule when ready."
+        f"{signature_skip_note(user.id, session_data.get('selected_channel_id'), text)}",
         parse_mode='HTML'
     )
 
@@ -320,7 +324,8 @@ async def handle_caption_edit_input(update: Update, user, text: str, session_dat
     await update.message.reply_text(
         f"✅ Caption updated successfully!\n\n"
         f"<b>New caption:</b> {html.escape(new_caption)}\n\n"
-        f"Use /preview to see your updated post.",
+        f"Use /preview to see your updated post."
+        f"{signature_skip_note_for_post(user.id, post_id, new_caption)}",
         parse_mode='HTML'
     )
 
@@ -1096,7 +1101,8 @@ async def handle_new_caption_input(update: Update, user, text: str, session_data
     await update.message.reply_text(
         f"✅ <b>Caption {action_text.title()}!</b>\n\n"
         f"Post #{post_id} caption has been {action_text}.\n\n"
-        f"Moving to next post...",
+        f"Moving to next post..."
+        f"{signature_skip_note(user.id, channel_id, new_caption)}",
         parse_mode='HTML'
     )
 
@@ -1956,7 +1962,8 @@ async def handle_editposts_input(update: Update, user, session_data: dict, conte
             await update.message.reply_text(
                 f"✅ <b>Caption Updated Successfully!</b>\n\n"
                 f"<b>Post #{editing_post_id}</b> has been updated.\n"
-                f"Use /editposts to continue editing.",
+                f"Use /editposts to continue editing."
+                f"{signature_skip_note_for_post(user.id, editing_post_id, new_caption)}",
                 parse_mode='HTML'
             )
         else:
@@ -2195,6 +2202,10 @@ async def handle_mode3_caption_input(update: Update, user, session_data: dict, c
     session_data['current_caption_index'] = index + 1
     session_data['media_items'] = media_items
     Database.update_user_session(user.id, BotStates.MODE3_CAPTIONING, session_data)
+    
+    note = signature_skip_note(user.id, selected_channel_id, text)
+    if note:
+        await update.message.reply_text(note.strip(), parse_mode='HTML')
     
     # Show next media or finish
     await show_mode3_caption_prompt(update.message, user, session_data, index + 1)

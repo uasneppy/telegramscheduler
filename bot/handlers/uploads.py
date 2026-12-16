@@ -14,7 +14,7 @@ from ..utils import generate_unique_filename, save_media
 from ..states import BotStates
 from .common import (
     caption_length_error, caption_length_error_html, CAPTION_MAX_LENGTH, discard_unused_upload, entities_to_json,
-    is_storage_quota_error, logger,
+    is_storage_quota_error, logger, signature_skip_note,
 )
 
 
@@ -541,6 +541,7 @@ async def handle_mode2_media(update: Update, user, file_path: str, media_type: s
     
     progress_text += _queued_total_note(user.id, selected_channel_id, len(media_items))
     progress_text += "\n📤 Send more media or use /schedule when ready."
+    progress_text += signature_skip_note(user.id, selected_channel_id, caption)
     
     await update.message.reply_text(
         progress_text,
@@ -836,6 +837,9 @@ async def _save_media_group(context, user, session_data, messages, media_group_i
             lines.append(caption_note.rstrip())
         if caption:
             lines.append(f'📝 Caption: "{html.escape(caption)}"')
+            note = signature_skip_note(user.id, selected_channel_id, caption)
+            if note:
+                lines.append(note.strip())
         if still_uploading:
             lines.append("💬 Send a caption now to " + ("replace this one" if caption else "add one")
                          + ", or use /schedule when ready.")

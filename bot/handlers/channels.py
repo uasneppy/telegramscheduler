@@ -9,7 +9,7 @@ from telegram.ext import ContextTypes
 from ..database import Database
 from ..utils import get_media_icon
 from ..states import BotStates
-from .common import discard_session_uploads, logger
+from .common import CAPTION_MAX_LENGTH, discard_session_uploads, logger, signature_fits
 
 
 async def show_preview_channel_selection(query, user, channels):
@@ -292,9 +292,19 @@ async def handle_channel_signature_input(update: Update, user, text: str, sessio
          InlineKeyboardButton("🏠 Menu", callback_data="back_to_main")]
     ])
     if signature:
+        # Captions with no room left for it are published without it: say how many are queued
+        too_long = sum(1 for post in Database.get_pending_posts(user.id, channel_id=channel_id,
+                                                                 unscheduled_only=False)
+                       if not signature_fits(post.get('description'), signature))
+        note = ""
+        if too_long:
+            note = (f"\n\n⚠️ {too_long} queued post{'s have captions' if too_long != 1 else ' has a caption'} "
+                    f"too long to add it within Telegram's {CAPTION_MAX_LENGTH}-character limit, so "
+                    f"{'they' if too_long != 1 else 'it'} will be published without the signature. "
+                    "Shorten the caption with /editposts to include it.")
         await update.message.reply_text(
             f"✅ <b>Signature saved!</b>\n\nEvery post to this channel will now end with:\n\n"
-            f"{html.escape(signature)}",
+            f"{html.escape(signature)}{note}",
             reply_markup=nav, parse_mode='HTML'
         )
     else:
