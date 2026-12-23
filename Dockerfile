@@ -1,7 +1,7 @@
 # The official python:3.11-slim image, pulled from Docker's mirror on Amazon ECR Public.
 # GitHub's runners keep getting refused by Docker Hub's sign-in service (429 / 401),
 # which failed every CI build before any step ran; this mirror needs no sign-in.
-FROM public.ecr.aws/docker/library/python:3.11-slim
+FROM public.ecr.aws/docker/library/python:3.15-slim
 
 # The bot runs as this unprivileged user. The entrypoint starts as root only to give
 # DATA_DIR to it (older deployments have a root-owned ./data) and then drops root.
