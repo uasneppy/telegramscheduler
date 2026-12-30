@@ -6,7 +6,7 @@ requires-python = ">=3.11"
 # Same pins as requirements.txt (the source the Dockerfile and CI install from)
 dependencies = [
     "python-telegram-bot==22.8",
-    "apscheduler==3.11.3",
+    "apscheduler==3.11.4",
     "pytz==2026.6",
     "tzdata==2026.6",
     "pillow==13.0.0",
